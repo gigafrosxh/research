@@ -1,0 +1,17 @@
+# Build-Ausgaben
+/target
+/dist
+
+# Geheimnisse und lokale Umgebung: niemals einchecken
+.env
+.env.*
+*.pem
+*.key
+*.p12
+secrets/
+
+# Editor und System
+.DS_Store
+.idea/
+.vscode/
+*.swp
