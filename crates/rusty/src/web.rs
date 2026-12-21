@@ -1,0 +1,412 @@
+//! Web-Ansicht auf Basis der Servo-Engine.
+//!
+//! Jeder Web-Tab bekommt eine eigene Servo-`WebView`, die in einen
+//! Software-Renderkontext zeichnet. Das fertige Bild wird ausgelesen und als
+//! Textur in der egui-Oberfläche angezeigt. Das ist für den Prototyp einfach
+//! und plattformunabhängig; ein direkter GPU-Pfad folgt in Issue #9.
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+
+use dpi::PhysicalSize;
+use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
+use servo::{
+    DeviceIntRect, DevicePoint, EventLoopWaker, InputEvent, Key, KeyState, KeyboardEvent,
+    LoadStatus, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
+    NamedKey, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
+    WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+};
+use url::Url;
+
+/// Weckt die egui-Ereignisschleife, wenn Servo Arbeit hat.
+#[derive(Clone)]
+struct EguiWaker(egui::Context);
+
+impl EventLoopWaker for EguiWaker {
+    fn clone_box(&self) -> Box<dyn EventLoopWaker> {
+        Box::new(self.clone())
+    }
+
+    fn wake(&self) {
+        self.0.request_repaint();
+    }
+}
+
+/// Eine gemeinsame Servo-Instanz für alle Tabs.
+pub struct Engine {
+    servo: Servo,
+    ctx: egui::Context,
+}
+
+impl Engine {
+    pub fn new(ctx: &egui::Context) -> Self {
+        let servo = ServoBuilder::default()
+            .event_loop_waker(Box::new(EguiWaker(ctx.clone())))
+            .build();
+        servo.setup_logging();
+        Self {
+            servo,
+            ctx: ctx.clone(),
+        }
+    }
+
+    /// Lässt Servo anstehende Arbeit erledigen. Einmal pro Frame aufrufen.
+    pub fn spin(&self) {
+        self.servo.spin_event_loop();
+    }
+
+    /// Öffnet eine neue Web-Ansicht für `url`.
+    pub fn open(&self, url: Url) -> Option<WebTab> {
+        let size = PhysicalSize::new(1024, 768);
+        let rendering_context = match SoftwareRenderingContext::new(size) {
+            Ok(rc) => Rc::new(rc),
+            Err(err) => {
+                eprintln!("Rusty: Renderkontext konnte nicht erstellt werden: {err:?}");
+                return None;
+            }
+        };
+        let _ = rendering_context.make_current();
+
+        let state = Rc::new(PageState::new(self.ctx.clone(), url.clone()));
+        let webview = WebViewBuilder::new(&self.servo, rendering_context.clone())
+            .url(url)
+            .delegate(state.clone())
+            .build();
+        webview.show();
+        webview.set_focused(true);
+
+        Some(WebTab {
+            webview,
+            rendering_context,
+            state,
+            texture: None,
+            size,
+        })
+    }
+}
+
+/// Zustand einer Seite, den Servo über den Delegate meldet.
+pub struct PageState {
+    ctx: egui::Context,
+    pub title: RefCell<Option<String>>,
+    pub url: RefCell<Url>,
+    pub loading: Cell<bool>,
+    pub can_go_back: Cell<bool>,
+    pub can_go_forward: Cell<bool>,
+    frame_ready: Cell<bool>,
+}
+
+impl PageState {
+    fn new(ctx: egui::Context, url: Url) -> Self {
+        Self {
+            ctx,
+            title: RefCell::new(None),
+            url: RefCell::new(url),
+            loading: Cell::new(true),
+            can_go_back: Cell::new(false),
+            can_go_forward: Cell::new(false),
+            frame_ready: Cell::new(false),
+        }
+    }
+}
+
+impl WebViewDelegate for PageState {
+    fn notify_new_frame_ready(&self, _webview: WebView) {
+        self.frame_ready.set(true);
+        self.ctx.request_repaint();
+    }
+
+    fn notify_url_changed(&self, _webview: WebView, url: Url) {
+        *self.url.borrow_mut() = url;
+        self.ctx.request_repaint();
+    }
+
+    fn notify_page_title_changed(&self, _webview: WebView, title: Option<String>) {
+        *self.title.borrow_mut() = title.filter(|t| !t.trim().is_empty());
+        self.ctx.request_repaint();
+    }
+
+    fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
+        self.loading.set(!matches!(status, LoadStatus::Complete));
+        self.ctx.request_repaint();
+    }
+
+    fn notify_history_changed(&self, _webview: WebView, entries: Vec<Url>, current: usize) {
+        self.can_go_back.set(current > 0);
+        self.can_go_forward.set(current + 1 < entries.len());
+        self.ctx.request_repaint();
+    }
+}
+
+/// Ein Tab mit einer Webseite.
+pub struct WebTab {
+    webview: WebView,
+    rendering_context: Rc<SoftwareRenderingContext>,
+    pub state: Rc<PageState>,
+    texture: Option<TextureHandle>,
+    size: PhysicalSize<u32>,
+}
+
+impl WebTab {
+    pub fn title(&self) -> String {
+        self.state.title.borrow().clone().unwrap_or_else(|| {
+            self.state
+                .url
+                .borrow()
+                .host_str()
+                .unwrap_or("Neue Seite")
+                .to_owned()
+        })
+    }
+
+    pub fn url(&self) -> Url {
+        self.state.url.borrow().clone()
+    }
+
+    pub fn load(&self, url: Url) {
+        self.webview.load(url);
+    }
+
+    pub fn reload(&self) {
+        self.webview.reload();
+    }
+
+    pub fn back(&self) {
+        if self.webview.can_go_back() {
+            self.webview.go_back(1);
+        }
+    }
+
+    pub fn forward(&self) {
+        if self.webview.can_go_forward() {
+            self.webview.go_forward(1);
+        }
+    }
+
+    pub fn set_active(&self, active: bool) {
+        if active {
+            self.webview.show();
+        } else {
+            self.webview.hide();
+        }
+        self.webview.set_focused(active);
+    }
+
+    /// Zeichnet die Seite in `ui` und leitet Maus und Tastatur an Servo weiter.
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.available_rect_before_wrap();
+        let ppp = ui.ctx().pixels_per_point();
+        let wanted = PhysicalSize::new(
+            ((rect.width() * ppp).round() as u32).max(1),
+            ((rect.height() * ppp).round() as u32).max(1),
+        );
+        if wanted != self.size {
+            self.size = wanted;
+            let _ = self.rendering_context.make_current();
+            self.webview.resize(wanted);
+            self.webview.set_hidpi_scale_factor(euclid::Scale::new(ppp));
+        }
+
+        if self.state.frame_ready.replace(false) || self.texture.is_none() {
+            self.repaint_texture(ui.ctx());
+        }
+
+        let response = ui.allocate_rect(rect, egui::Sense::click_and_drag());
+        if let Some(texture) = &self.texture {
+            ui.painter().image(
+                texture.id(),
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                egui::Color32::WHITE,
+            );
+        } else {
+            ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
+        }
+
+        if response.clicked() || response.drag_started() {
+            response.request_focus();
+        }
+        self.forward_input(ui, &response, rect, ppp);
+
+        if self.state.loading.get() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    fn repaint_texture(&mut self, ctx: &egui::Context) {
+        let _ = self.rendering_context.make_current();
+        self.webview.paint();
+        let size = self.rendering_context.size();
+        let source =
+            DeviceIntRect::from_size(euclid::Size2D::new(size.width as i32, size.height as i32));
+        if let Some(image) = self.rendering_context.read_to_image(source) {
+            let color = ColorImage::from_rgba_unmultiplied(
+                [image.width() as usize, image.height() as usize],
+                image.as_raw(),
+            );
+            match &mut self.texture {
+                Some(texture) => texture.set(color, TextureOptions::LINEAR),
+                None => {
+                    self.texture =
+                        Some(ctx.load_texture("rusty-web", color, TextureOptions::LINEAR))
+                }
+            }
+        }
+        self.rendering_context.present();
+    }
+
+    fn forward_input(&self, ui: &egui::Ui, response: &egui::Response, rect: egui::Rect, ppp: f32) {
+        let to_point = |pos: egui::Pos2| {
+            let local = (pos - rect.min) * ppp;
+            WebViewPoint::Device(DevicePoint::new(local.x, local.y))
+        };
+        let focused = response.has_focus();
+        let hovered = response.hovered() || response.contains_pointer();
+
+        let events = ui.input(|i| i.events.clone());
+        for event in events {
+            match event {
+                egui::Event::PointerMoved(pos) if rect.contains(pos) => {
+                    self.webview
+                        .notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(to_point(
+                            pos,
+                        ))));
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } if rect.contains(pos) => {
+                    let button = match button {
+                        egui::PointerButton::Primary => MouseButton::Primary,
+                        egui::PointerButton::Secondary => MouseButton::Secondary,
+                        egui::PointerButton::Middle => MouseButton::Auxiliary,
+                        egui::PointerButton::Extra1 => MouseButton::Back,
+                        egui::PointerButton::Extra2 => MouseButton::Forward,
+                    };
+                    let action = if pressed {
+                        MouseButtonAction::Down
+                    } else {
+                        MouseButtonAction::Up
+                    };
+                    self.webview.notify_input_event(InputEvent::MouseButton(
+                        MouseButtonEvent::new(action, button, to_point(pos)),
+                    ));
+                }
+                egui::Event::MouseWheel {
+                    delta, modifiers, ..
+                } if hovered => {
+                    let pos = ui.input(|i| i.pointer.hover_pos()).unwrap_or(rect.center());
+                    let wheel = WheelDelta {
+                        x: (delta.x * ppp) as f64,
+                        y: (delta.y * ppp) as f64,
+                        z: 0.0,
+                        mode: WheelMode::DeltaPixel,
+                    };
+                    self.webview
+                        .notify_input_event(InputEvent::Wheel(WheelEvent::new(
+                            wheel,
+                            to_point(pos),
+                            convert_modifiers(modifiers),
+                        )));
+                }
+                egui::Event::Text(text) if focused => {
+                    for ch in text.chars() {
+                        let key = Key::Character(ch.to_string());
+                        self.send_key(KeyState::Down, key.clone());
+                        self.send_key(KeyState::Up, key);
+                    }
+                }
+                egui::Event::Key { key, pressed, .. } if focused => {
+                    if let Some(named) = convert_key(key) {
+                        let state = if pressed {
+                            KeyState::Down
+                        } else {
+                            KeyState::Up
+                        };
+                        self.send_key(state, Key::Named(named));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn send_key(&self, state: KeyState, key: Key) {
+        self.webview
+            .notify_input_event(InputEvent::Keyboard(KeyboardEvent::from_state_and_key(
+                state, key,
+            )));
+    }
+}
+
+fn convert_modifiers(m: egui::Modifiers) -> Modifiers {
+    let mut out = Modifiers::empty();
+    out.set(Modifiers::SHIFT, m.shift);
+    out.set(Modifiers::CONTROL, m.ctrl);
+    out.set(Modifiers::ALT, m.alt);
+    out.set(Modifiers::META, m.mac_cmd);
+    out
+}
+
+fn convert_key(key: egui::Key) -> Option<NamedKey> {
+    use egui::Key as K;
+    Some(match key {
+        K::Enter => NamedKey::Enter,
+        K::Backspace => NamedKey::Backspace,
+        K::Delete => NamedKey::Delete,
+        K::Tab => NamedKey::Tab,
+        K::Escape => NamedKey::Escape,
+        K::ArrowUp => NamedKey::ArrowUp,
+        K::ArrowDown => NamedKey::ArrowDown,
+        K::ArrowLeft => NamedKey::ArrowLeft,
+        K::ArrowRight => NamedKey::ArrowRight,
+        K::Home => NamedKey::Home,
+        K::End => NamedKey::End,
+        K::PageUp => NamedKey::PageUp,
+        K::PageDown => NamedKey::PageDown,
+        _ => return None,
+    })
+}
+
+/// Macht aus einer Eingabe in der Adressleiste eine URL.
+///
+/// Gibt `None` zurück, wenn die Eingabe eher eine Suchanfrage ist.
+pub fn parse_address(input: &str) -> Option<Url> {
+    let input = input.trim();
+    if input.is_empty() || input.contains(' ') {
+        return None;
+    }
+    if let Ok(url) = Url::parse(input) {
+        if matches!(url.scheme(), "http" | "https" | "file" | "data" | "about") {
+            return Some(url);
+        }
+    }
+    let looks_like_host = input.contains('.') || input.starts_with("localhost");
+    if looks_like_host {
+        return Url::parse(&format!("https://{input}")).ok();
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_address;
+
+    #[test]
+    fn erkennt_urls_und_suchanfragen() {
+        assert_eq!(
+            parse_address("rust-lang.org").unwrap().as_str(),
+            "https://rust-lang.org/"
+        );
+        assert_eq!(
+            parse_address("http://example.com/a").unwrap().as_str(),
+            "http://example.com/a"
+        );
+        assert!(parse_address("wie schnell ist rust").is_none());
+        assert!(parse_address("rust").is_none());
+        assert!(parse_address("").is_none());
+    }
+}

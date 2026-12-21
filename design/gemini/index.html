@@ -1,0 +1,3038 @@
+<!DOCTYPE html>
+<html lang="de" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Rusty — Web, Dateien &amp; Suche für macOS</title>
+  <style>
+    :root {
+      --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Helvetica Neue", system-ui, sans-serif;
+      --font-mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+
+      --rust-primary: #CE422B;
+      --rust-bright: #F74C00;
+      --rust-glow: rgba(247, 76, 0, 0.22);
+      --rust-soft: rgba(206, 66, 43, 0.14);
+
+      --tag-red: #FF453A;
+      --tag-orange: #FF9F0A;
+      --tag-yellow: #FFD60A;
+      --tag-green: #30D158;
+      --tag-blue: #0A84FF;
+      --tag-purple: #BF5AF2;
+
+      --radius-window: 14px;
+      --radius-lg: 10px;
+      --radius-md: 8px;
+      --radius-sm: 6px;
+      --radius-pill: 999px;
+
+      --transition-fast: 140ms cubic-bezier(0.2, 0.8, 0.2, 1);
+      --transition-med: 220ms cubic-bezier(0.2, 0.8, 0.2, 1);
+    }
+
+    html[data-theme="dark"] {
+      --desktop-bg: radial-gradient(circle at 18% 15%, rgba(206, 66, 43, 0.22) 0%, transparent 45%),
+                    radial-gradient(circle at 84% 82%, rgba(247, 76, 0, 0.15) 0%, transparent 45%),
+                    linear-gradient(145deg, #0d0e11 0%, #15171c 55%, #0c0d10 100%);
+      --window-bg: #18191d;
+      --window-border: rgba(255, 255, 255, 0.12);
+      --window-inner-highlight: rgba(255, 255, 255, 0.06);
+      --window-shadow: 0 30px 90px rgba(0, 0, 0, 0.72), 0 8px 24px rgba(0, 0, 0, 0.45);
+
+      --toolbar-bg: rgba(30, 31, 36, 0.84);
+      --sidebar-bg: rgba(26, 27, 32, 0.74);
+      --surface-1: #1e2026;
+      --surface-2: #25272f;
+      --surface-3: #2d3039;
+      --surface-hover: rgba(255, 255, 255, 0.06);
+      --surface-active: rgba(247, 76, 0, 0.16);
+      --surface-selected: rgba(206, 66, 43, 0.22);
+
+      --border-hairline: rgba(255, 255, 255, 0.08);
+      --border-strong: rgba(255, 255, 255, 0.14);
+
+      --text-primary: #f2f3f5;
+      --text-secondary: #a1a6b3;
+      --text-muted: #6c7280;
+
+      --tab-bg: rgba(255, 255, 255, 0.04);
+      --tab-active-bg: #2a2c34;
+      --omnibox-bg: rgba(15, 16, 19, 0.72);
+      --omnibox-focus-bg: #121317;
+      --popover-bg: rgba(32, 34, 40, 0.94);
+
+      --code-bg: #121317;
+      --gear-watermark: rgba(255, 255, 255, 0.025);
+      --badge-bg: rgba(255, 255, 255, 0.08);
+      --web-card-bg: #202229;
+      --web-hero-bg: linear-gradient(135deg, rgba(206, 66, 43, 0.16) 0%, rgba(30, 32, 38, 0.9) 65%);
+    }
+
+    html[data-theme="light"] {
+      --desktop-bg: radial-gradient(circle at 18% 15%, rgba(247, 76, 0, 0.14) 0%, transparent 45%),
+                    radial-gradient(circle at 82% 85%, rgba(206, 66, 43, 0.11) 0%, transparent 45%),
+                    linear-gradient(145deg, #e4e6eb 0%, #eef0f4 52%, #dde0e7 100%);
+      --window-bg: #f6f7f9;
+      --window-border: rgba(0, 0, 0, 0.14);
+      --window-inner-highlight: rgba(255, 255, 255, 0.85);
+      --window-shadow: 0 28px 80px rgba(20, 22, 28, 0.22), 0 8px 22px rgba(20, 22, 28, 0.12);
+
+      --toolbar-bg: rgba(246, 247, 249, 0.82);
+      --sidebar-bg: rgba(235, 237, 242, 0.74);
+      --surface-1: #ffffff;
+      --surface-2: #f1f2f6;
+      --surface-3: #e7e9ef;
+      --surface-hover: rgba(0, 0, 0, 0.045);
+      --surface-active: rgba(206, 66, 43, 0.11);
+      --surface-selected: rgba(206, 66, 43, 0.14);
+
+      --border-hairline: rgba(0, 0, 0, 0.08);
+      --border-strong: rgba(0, 0, 0, 0.14);
+
+      --text-primary: #1a1c21;
+      --text-secondary: #585e6c;
+      --text-muted: #8a909e;
+
+      --tab-bg: rgba(0, 0, 0, 0.035);
+      --tab-active-bg: #ffffff;
+      --omnibox-bg: rgba(0, 0, 0, 0.055);
+      --omnibox-focus-bg: #ffffff;
+      --popover-bg: rgba(255, 255, 255, 0.94);
+
+      --code-bg: #f0f2f6;
+      --gear-watermark: rgba(206, 66, 43, 0.035);
+      --badge-bg: rgba(0, 0, 0, 0.06);
+      --web-card-bg: #ffffff;
+      --web-hero-bg: linear-gradient(135deg, rgba(247, 76, 0, 0.10) 0%, rgba(255, 255, 255, 0.95) 70%);
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      height: 100%;
+      width: 100%;
+      font-family: var(--font-sans);
+      color: var(--text-primary);
+      background: var(--desktop-bg);
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      overflow: hidden;
+      user-select: none;
+    }
+
+    /* macOS Desktop Canvas */
+    .desktop-stage {
+      height: 100%;
+      width: 100%;
+      padding: 16px 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      position: relative;
+    }
+
+    /* Subtle ambient Rust gear watermark on desktop */
+    .desktop-gear-bg {
+      position: fixed;
+      right: -120px;
+      bottom: -120px;
+      width: 520px;
+      height: 520px;
+      opacity: 0.35;
+      pointer-events: none;
+      color: var(--gear-watermark);
+      z-index: 0;
+    }
+
+    /* Main macOS Window */
+    .rusty-window {
+      position: relative;
+      z-index: 1;
+      width: 100%;
+      max-width: 1460px;
+      height: 100%;
+      max-height: 920px;
+      background: var(--window-bg);
+      border-radius: var(--radius-window);
+      border: 1px solid var(--window-border);
+      box-shadow: var(--window-shadow), inset 0 1px 0 var(--window-inner-highlight);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      transition: background var(--transition-med), border-color var(--transition-med);
+    }
+
+    /* Titlebar & Chrome */
+    .window-chrome {
+      background: var(--toolbar-bg);
+      backdrop-filter: blur(28px) saturate(180%);
+      -webkit-backdrop-filter: blur(28px) saturate(180%);
+      border-bottom: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      flex-shrink: 0;
+      z-index: 30;
+    }
+
+    /* Row 1: Traffic lights + Tabs + Window Actions */
+    .tab-strip-row {
+      height: 40px;
+      display: flex;
+      align-items: center;
+      padding: 0 12px;
+      gap: 10px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .traffic-lights {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 4px 0 2px;
+      flex-shrink: 0;
+    }
+
+    .traffic-btn {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      border: 0.5px solid rgba(0, 0, 0, 0.2);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 9px;
+      font-weight: 700;
+      color: transparent;
+      cursor: pointer;
+      transition: filter var(--transition-fast), color var(--transition-fast);
+      line-height: 1;
+    }
+
+    .traffic-lights:hover .traffic-btn {
+      color: rgba(0, 0, 0, 0.65);
+    }
+
+    .traffic-close { background: #FF5F57; }
+    .traffic-min { background: #FEBC2E; }
+    .traffic-max { background: #28C840; }
+
+    .brand-chip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 8px 3px 6px;
+      border-radius: var(--radius-sm);
+      background: var(--rust-soft);
+      border: 1px solid rgba(206, 66, 43, 0.25);
+      flex-shrink: 0;
+      cursor: pointer;
+    }
+
+    .brand-chip span {
+      font-size: 11.5px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+    }
+
+    .tabs-container {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      padding: 2px 0;
+    }
+
+    .tabs-container::-webkit-scrollbar { display: none; }
+
+    .browser-tab {
+      height: 28px;
+      min-width: 130px;
+      max-width: 220px;
+      flex: 0 1 185px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      padding: 0 8px 0 10px;
+      border-radius: 7px;
+      background: var(--tab-bg);
+      border: 1px solid transparent;
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all var(--transition-fast);
+      position: relative;
+    }
+
+    .browser-tab:hover {
+      background: var(--surface-hover);
+      color: var(--text-primary);
+    }
+
+    .browser-tab.active {
+      background: var(--tab-active-bg);
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+    }
+
+    .browser-tab.active::after {
+      content: "";
+      position: absolute;
+      bottom: -1px;
+      left: 10px;
+      right: 10px;
+      height: 2px;
+      border-radius: 2px;
+      background: linear-gradient(90deg, var(--rust-primary), var(--rust-bright));
+    }
+
+    .tab-icon {
+      width: 14px;
+      height: 14px;
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .tab-type-pill {
+      font-size: 9.5px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--badge-bg);
+      color: var(--text-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      flex-shrink: 0;
+    }
+
+    .browser-tab.active .tab-type-pill {
+      color: var(--rust-bright);
+      background: var(--rust-soft);
+    }
+
+    .tab-title {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .tab-close {
+      width: 16px;
+      height: 16px;
+      border-radius: 4px;
+      border: none;
+      background: transparent;
+      color: var(--text-muted);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      line-height: 1;
+      cursor: pointer;
+      opacity: 0;
+      transition: opacity var(--transition-fast), background var(--transition-fast);
+    }
+
+    .browser-tab:hover .tab-close,
+    .browser-tab.active .tab-close {
+      opacity: 0.85;
+    }
+
+    .tab-close:hover {
+      background: var(--surface-hover);
+      color: var(--text-primary);
+      opacity: 1;
+    }
+
+    .new-tab-btn {
+      width: 26px;
+      height: 26px;
+      border-radius: 6px;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+      transition: background var(--transition-fast), color var(--transition-fast);
+    }
+
+    .new-tab-btn:hover {
+      background: var(--surface-hover);
+      color: var(--text-primary);
+    }
+
+    /* Row 2: Navigation + Omnibox + Mode Switcher + Theme */
+    .toolbar-row {
+      height: 44px;
+      display: flex;
+      align-items: center;
+      padding: 0 12px;
+      gap: 10px;
+    }
+
+    .toolbar-group {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .icon-btn {
+      height: 28px;
+      min-width: 28px;
+      padding: 0 7px;
+      border-radius: var(--radius-sm);
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all var(--transition-fast);
+    }
+
+    .icon-btn:hover:not(:disabled) {
+      background: var(--surface-hover);
+      color: var(--text-primary);
+    }
+
+    .icon-btn.active {
+      background: var(--surface-active);
+      color: var(--rust-bright);
+      border-color: rgba(247, 76, 0, 0.28);
+    }
+
+    .icon-btn:disabled {
+      opacity: 0.35;
+      cursor: default;
+    }
+
+    /* Omnibox (Address + Search) */
+    .omnibox-wrap {
+      flex: 1;
+      max-width: 680px;
+      margin: 0 auto;
+      position: relative;
+    }
+
+    .omnibox {
+      height: 30px;
+      width: 100%;
+      background: var(--omnibox-bg);
+      border: 1px solid var(--border-hairline);
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      padding: 0 8px 0 10px;
+      gap: 8px;
+      transition: all var(--transition-fast);
+    }
+
+    .omnibox:focus-within {
+      background: var(--omnibox-focus-bg);
+      border-color: var(--rust-bright);
+      box-shadow: 0 0 0 3px var(--rust-glow);
+    }
+
+    .omnibox-badge {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--rust-bright);
+      padding: 2px 6px;
+      border-radius: 5px;
+      background: var(--rust-soft);
+      flex-shrink: 0;
+    }
+
+    .omnibox input {
+      flex: 1;
+      border: none;
+      outline: none;
+      background: transparent;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      min-width: 0;
+    }
+
+    .omnibox input::placeholder {
+      color: var(--text-muted);
+    }
+
+    .omnibox-shortcut {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--text-muted);
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--badge-bg);
+      flex-shrink: 0;
+    }
+
+    /* Omnibox Dropdown */
+    .omnibox-dropdown {
+      position: absolute;
+      top: calc(100% + 6px);
+      left: 0;
+      right: 0;
+      background: var(--popover-bg);
+      backdrop-filter: blur(24px);
+      -webkit-backdrop-filter: blur(24px);
+      border: 1px solid var(--border-strong);
+      border-radius: 10px;
+      box-shadow: 0 16px 40px rgba(0, 0, 0, 0.35);
+      padding: 6px;
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+      z-index: 100;
+    }
+
+    .omnibox-dropdown.open {
+      display: flex;
+    }
+
+    .omni-item {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 7px 10px;
+      border-radius: 7px;
+      cursor: pointer;
+      font-size: 12.5px;
+      color: var(--text-primary);
+      transition: background var(--transition-fast);
+    }
+
+    .omni-item:hover {
+      background: var(--surface-active);
+    }
+
+    .omni-item-sub {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+      margin-left: auto;
+    }
+
+    /* Segmented View Switcher */
+    .segmented-control {
+      display: inline-flex;
+      align-items: center;
+      background: var(--omnibox-bg);
+      border: 1px solid var(--border-hairline);
+      border-radius: 8px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .seg-btn {
+      height: 24px;
+      padding: 0 10px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      cursor: pointer;
+      transition: all var(--transition-fast);
+    }
+
+    .seg-btn:hover {
+      color: var(--text-primary);
+    }
+
+    .seg-btn.active {
+      background: var(--tab-active-bg);
+      color: var(--text-primary);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+    }
+
+    .seg-btn.active .seg-dot {
+      background: var(--rust-bright);
+    }
+
+    .seg-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--text-muted);
+    }
+
+    /* Main Workspace Body */
+    .window-body {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      position: relative;
+    }
+
+    /* Translucent macOS Sidebar */
+    .sidebar {
+      width: 224px;
+      flex-shrink: 0;
+      background: var(--sidebar-bg);
+      backdrop-filter: blur(32px) saturate(170%);
+      -webkit-backdrop-filter: blur(32px) saturate(170%);
+      border-right: 1px solid var(--border-hairline);
+      display: flex;
+      flex-direction: column;
+      padding: 12px 10px;
+      gap: 14px;
+      overflow-y: auto;
+      transition: width var(--transition-med), padding var(--transition-med), opacity var(--transition-med);
+    }
+
+    .sidebar.collapsed {
+      width: 0;
+      padding-left: 0;
+      padding-right: 0;
+      opacity: 0;
+      border-right: none;
+      overflow: hidden;
+    }
+
+    .sidebar-section-title {
+      font-size: 10.5px;
+      font-weight: 600;
+      color: var(--text-muted);
+      letter-spacing: 0.03em;
+      padding: 0 8px 4px;
+      text-transform: uppercase;
+    }
+
+    .sidebar-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .sidebar-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 8px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      font-weight: 450;
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: all var(--transition-fast);
+      border: 1px solid transparent;
+    }
+
+    .sidebar-item:hover {
+      background: var(--surface-hover);
+      color: var(--text-primary);
+    }
+
+    .sidebar-item.active {
+      background: var(--surface-active);
+      color: var(--text-primary);
+      border-color: rgba(247, 76, 0, 0.22);
+      font-weight: 500;
+    }
+
+    .sidebar-item-label {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .sidebar-count {
+      font-size: 10.5px;
+      font-family: var(--font-mono);
+      color: var(--text-muted);
+    }
+
+    .tag-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      box-shadow: inset 0 -1px 1px rgba(0, 0, 0, 0.25);
+    }
+
+    .sidebar-footer {
+      margin-top: auto;
+      padding: 10px 8px 2px;
+      border-top: 1px solid var(--border-hairline);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    /* Main Content Viewport */
+    .viewport {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--window-bg);
+      position: relative;
+      overflow: hidden;
+    }
+
+    .view-panel {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    .view-panel.active {
+      display: flex;
+    }
+
+    /* ==========================================
+       VIEW (a): WEBPAGE VIEW
+       ========================================== */
+    .web-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 28px 36px 48px;
+    }
+
+    .web-container {
+      max-width: 940px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 24px;
+    }
+
+    .web-subnav {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 14px;
+      border-bottom: 1px solid var(--border-hairline);
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .web-site-brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 650;
+      font-size: 15px;
+      letter-spacing: -0.01em;
+    }
+
+    .web-nav-links {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .web-nav-pill {
+      padding: 5px 11px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      background: transparent;
+      border: 1px solid transparent;
+      cursor: pointer;
+      transition: all var(--transition-fast);
+    }
+
+    .web-nav-pill:hover {
+      background: var(--surface-hover);
+      color: var(--text-primary);
+    }
+
+    .web-nav-pill.active {
+      background: var(--rust-soft);
+      color: var(--rust-bright);
+      border-color: rgba(247, 76, 0, 0.25);
+    }
+
+    .web-hero {
+      background: var(--web-hero-bg);
+      border: 1px solid var(--border-hairline);
+      border-radius: 14px;
+      padding: 28px 30px;
+      display: grid;
+      grid-template-columns: 1.3fr 0.9fr;
+      gap: 24px;
+      align-items: center;
+    }
+
+    .web-kicker {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--rust-bright);
+      background: var(--rust-soft);
+      padding: 4px 10px;
+      border-radius: var(--radius-pill);
+      margin-bottom: 12px;
+    }
+
+    .web-hero h1 {
+      font-size: 28px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.15;
+      margin-bottom: 10px;
+    }
+
+    .web-hero p {
+      font-size: 14px;
+      line-height: 1.55;
+      color: var(--text-secondary);
+      margin-bottom: 18px;
+    }
+
+    .web-cta-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .btn-rust {
+      height: 32px;
+      padding: 0 14px;
+      border-radius: 8px;
+      border: none;
+      background: linear-gradient(135deg, var(--rust-primary), var(--rust-bright));
+      color: #fff;
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      box-shadow: 0 4px 14px rgba(206, 66, 43, 0.35);
+      transition: transform var(--transition-fast), filter var(--transition-fast);
+    }
+
+    .btn-rust:hover {
+      filter: brightness(1.08);
+      transform: translateY(-1px);
+    }
+
+    .btn-ghost {
+      height: 32px;
+      padding: 0 13px;
+      border-radius: 8px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface-1);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: background var(--transition-fast);
+    }
+
+    .btn-ghost:hover {
+      background: var(--surface-2);
+    }
+
+    .web-code-card {
+      background: var(--code-bg);
+      border: 1px solid var(--border-hairline);
+      border-radius: 10px;
+      padding: 14px 16px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.6;
+      color: var(--text-secondary);
+      overflow-x: auto;
+      user-select: text;
+    }
+
+    .web-grid {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+    }
+
+    .web-card {
+      background: var(--web-card-bg);
+      border: 1px solid var(--border-hairline);
+      border-radius: 12px;
+      padding: 16px 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      cursor: pointer;
+      transition: border-color var(--transition-fast), transform var(--transition-fast);
+    }
+
+    .web-card:hover {
+      border-color: rgba(247, 76, 0, 0.45);
+      transform: translateY(-1px);
+    }
+
+    .web-card h3 {
+      font-size: 14px;
+      font-weight: 600;
+    }
+
+    .web-card p {
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: var(--text-secondary);
+    }
+
+    /* ==========================================
+       VIEW (b): FILE EXPLORER (rustyfiles)
+       ========================================== */
+    .explorer-toolbar {
+      height: 40px;
+      padding: 0 14px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--surface-1);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .explorer-actions-left,
+    .explorer-actions-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .filter-pill {
+      height: 24px;
+      padding: 0 9px;
+      border-radius: var(--radius-pill);
+      background: var(--rust-soft);
+      border: 1px solid rgba(247, 76, 0, 0.3);
+      color: var(--rust-bright);
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      cursor: pointer;
+    }
+
+    .explorer-workspace {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+    }
+
+    .panes-container {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+    }
+
+    .file-pane {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      background: var(--window-bg);
+      position: relative;
+    }
+
+    .file-pane + .file-pane {
+      border-left: 1px solid var(--border-strong);
+    }
+
+    .file-pane.focused .pane-header {
+      background: var(--surface-2);
+    }
+
+    .file-pane.focused .pane-focus-bar {
+      opacity: 1;
+    }
+
+    .pane-focus-bar {
+      height: 2px;
+      background: linear-gradient(90deg, var(--rust-primary), var(--rust-bright));
+      opacity: 0;
+      transition: opacity var(--transition-fast);
+    }
+
+    .pane-header {
+      height: 34px;
+      padding: 0 12px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--surface-1);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .breadcrumbs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      overflow-x: auto;
+      scrollbar-width: none;
+      font-size: 12px;
+    }
+
+    .breadcrumbs::-webkit-scrollbar { display: none; }
+
+    .crumb-btn {
+      padding: 2px 6px;
+      border-radius: 5px;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      white-space: nowrap;
+    }
+
+    .crumb-btn:hover {
+      background: var(--surface-hover);
+      color: var(--text-primary);
+    }
+
+    .crumb-btn.current {
+      color: var(--text-primary);
+      font-weight: 600;
+    }
+
+    .crumb-btn.archive-crumb {
+      color: var(--rust-bright);
+      background: var(--rust-soft);
+    }
+
+    .crumb-sep {
+      color: var(--text-muted);
+      font-size: 11px;
+    }
+
+    .git-branch-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      background: var(--badge-bg);
+      color: var(--text-secondary);
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      flex-shrink: 0;
+    }
+
+    /* File Table */
+    .file-table-head {
+      display: grid;
+      grid-template-columns: minmax(190px, 1.8fr) 74px 82px 118px 80px;
+      align-items: center;
+      padding: 6px 14px;
+      border-bottom: 1px solid var(--border-hairline);
+      background: var(--surface-1);
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+
+    .sort-col {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .sort-col:hover { color: var(--text-primary); }
+    .sort-col.active { color: var(--rust-bright); }
+
+    .file-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 4px 6px;
+    }
+
+    .file-row {
+      display: grid;
+      grid-template-columns: minmax(190px, 1.8fr) 74px 82px 118px 80px;
+      align-items: center;
+      padding: 6px 8px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      cursor: pointer;
+      border: 1px solid transparent;
+      transition: background var(--transition-fast);
+    }
+
+    .file-row:hover {
+      background: var(--surface-hover);
+    }
+
+    .file-row.selected {
+      background: var(--surface-selected);
+      border-color: rgba(247, 76, 0, 0.32);
+    }
+
+    .file-name-cell {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+      padding-right: 8px;
+    }
+
+    .file-name-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-weight: 450;
+    }
+
+    .archive-chip {
+      font-size: 9.5px;
+      font-weight: 600;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--rust-soft);
+      color: var(--rust-bright);
+      flex-shrink: 0;
+    }
+
+    .row-tags {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .git-badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      height: 18px;
+      min-width: 22px;
+      padding: 0 5px;
+      border-radius: 4px;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 600;
+      width: fit-content;
+    }
+
+    .git-M { background: rgba(255, 159, 10, 0.16); color: #FF9F0A; }
+    .git-A { background: rgba(48, 209, 88, 0.16); color: #30D158; }
+    .git-U { background: rgba(142, 142, 147, 0.18); color: var(--text-secondary); }
+    .git-C { background: rgba(10, 132, 255, 0.14); color: #3898FF; }
+    .git-none { color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; }
+
+    .cell-mono {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .cell-right {
+      text-align: right;
+    }
+
+    /* Quick Look / Preview Panel */
+    .preview-panel {
+      width: 310px;
+      flex-shrink: 0;
+      border-left: 1px solid var(--border-hairline);
+      background: var(--surface-1);
+      display: flex;
+      flex-direction: column;
+      overflow-y: auto;
+      transition: width var(--transition-med), opacity var(--transition-med);
+    }
+
+    .preview-panel.hidden {
+      width: 0;
+      border-left: none;
+      opacity: 0;
+      overflow: hidden;
+    }
+
+    .preview-header {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .preview-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .preview-body {
+      padding: 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+
+    .preview-visual {
+      border-radius: 10px;
+      border: 1px solid var(--border-hairline);
+      background: var(--code-bg);
+      padding: 12px;
+      min-height: 150px;
+      max-height: 250px;
+      overflow: auto;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.55;
+      color: var(--text-secondary);
+      user-select: text;
+    }
+
+    .preview-meta-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      font-size: 12px;
+    }
+
+    .preview-meta-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding-bottom: 6px;
+      border-bottom: 1px solid var(--border-hairline);
+    }
+
+    .preview-meta-key { color: var(--text-muted); }
+    .preview-meta-val { color: var(--text-primary); font-weight: 500; font-family: var(--font-mono); font-size: 11.5px; }
+
+    .tag-editor {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .tag-chip-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 4px 8px;
+      border-radius: var(--radius-pill);
+      border: 1px solid var(--border-hairline);
+      background: var(--surface-2);
+      color: var(--text-secondary);
+      font-size: 11px;
+      cursor: pointer;
+      transition: all var(--transition-fast);
+    }
+
+    .tag-chip-btn.active {
+      border-color: var(--rust-bright);
+      color: var(--text-primary);
+      background: var(--surface-active);
+    }
+
+    /* ==========================================
+       VIEW (c): RUSTY SEARCH ENGINE
+       ========================================== */
+    .search-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 24px 36px 48px;
+    }
+
+    .search-shell {
+      max-width: 960px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .search-hero-bar {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 14px 18px;
+      background: var(--surface-1);
+      border: 1px solid var(--border-hairline);
+      border-radius: 12px;
+    }
+
+    .search-engine-input {
+      flex: 1;
+      height: 34px;
+      border: 1px solid var(--border-strong);
+      border-radius: 8px;
+      background: var(--omnibox-bg);
+      padding: 0 12px;
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      outline: none;
+    }
+
+    .search-engine-input:focus {
+      border-color: var(--rust-bright);
+      box-shadow: 0 0 0 3px var(--rust-glow);
+    }
+
+    .search-tabs {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      border-bottom: 1px solid var(--border-hairline);
+      padding-bottom: 10px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .search-filter-group {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .search-stats {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .search-columns {
+      display: grid;
+      grid-template-columns: 1.55fr 0.95fr;
+      gap: 20px;
+      align-items: start;
+    }
+
+    .results-list {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .result-card {
+      background: var(--surface-1);
+      border: 1px solid var(--border-hairline);
+      border-radius: 11px;
+      padding: 14px 16px;
+      cursor: pointer;
+      transition: all var(--transition-fast);
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+
+    .result-card:hover {
+      border-color: rgba(247, 76, 0, 0.45);
+      background: var(--surface-2);
+    }
+
+    .result-source-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-family: var(--font-mono);
+    }
+
+    .result-kind-badge {
+      font-family: var(--font-sans);
+      font-size: 10px;
+      font-weight: 600;
+      padding: 1px 6px;
+      border-radius: 4px;
+      background: var(--rust-soft);
+      color: var(--rust-bright);
+      text-transform: uppercase;
+    }
+
+    .result-kind-badge.local {
+      background: rgba(48, 209, 88, 0.14);
+      color: #30D158;
+    }
+
+    .result-kind-badge.archive {
+      background: rgba(255, 159, 10, 0.16);
+      color: #FF9F0A;
+    }
+
+    .result-title {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text-primary);
+    }
+
+    .result-card:hover .result-title {
+      color: var(--rust-bright);
+    }
+
+    .result-snippet {
+      font-size: 12.5px;
+      line-height: 1.5;
+      color: var(--text-secondary);
+    }
+
+    .instant-box {
+      background: var(--surface-1);
+      border: 1px solid var(--border-hairline);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      position: sticky;
+      top: 12px;
+    }
+
+    /* Status Bar */
+    .status-bar {
+      height: 24px;
+      padding: 0 14px;
+      border-top: 1px solid var(--border-hairline);
+      background: var(--surface-1);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--text-muted);
+      flex-shrink: 0;
+    }
+
+    .status-left, .status-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .kbd {
+      font-family: var(--font-mono);
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--badge-bg);
+      border: 1px solid var(--border-hairline);
+      color: var(--text-secondary);
+    }
+
+    /* Syntax colors */
+    .syn-kw { color: #F74C00; font-weight: 600; }
+    .syn-fn { color: #5AC8FA; }
+    .syn-str { color: #30D158; }
+    .syn-com { color: var(--text-muted); font-style: italic; }
+    .syn-type { color: #FF9F0A; }
+
+    /* Responsive adjustments */
+    @media (max-width: 1020px) {
+      .desktop-stage { padding: 8px; }
+      .sidebar { width: 190px; }
+      .web-hero { grid-template-columns: 1fr; }
+      .web-grid { grid-template-columns: 1fr; }
+      .search-columns { grid-template-columns: 1fr; }
+      .preview-panel { width: 260px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="desktop-stage">
+    <!-- Subtle Rust Gear Watermark -->
+    <svg class="desktop-gear-bg" viewBox="0 0 200 200" fill="currentColor" aria-hidden="true">
+      <path d="M100 18l8 16 17-5 3 18 18 1-3 18 16 7-9 16 13 13-14 11 8 16-17 5-3 18-18 1-3 18-17-7-10 15-16-8-14 11-12-13-16 6-7-16-17-1-3-18-17-5 8-16-14-11 13-13-9-16 16-7-3-18 18-1 3-18 17 5 8-16 16 7 15-8zm0 42a40 40 0 100 80 40 40 0 000-80z"/>
+    </svg>
+
+    <div class="rusty-window" role="application" aria-label="Rusty Desktop Browser">
+      <!-- TOP CHROME -->
+      <header class="window-chrome">
+        <!-- Row 1: Traffic lights + Brand + Tab Bar -->
+        <div class="tab-strip-row">
+          <div class="traffic-lights" title="Fenstersteuerung">
+            <button class="traffic-btn traffic-close" aria-label="Schließen" onclick="toast('Fenster schließen (Entwurf)')">×</button>
+            <button class="traffic-btn traffic-min" aria-label="Minimieren" onclick="toast('Im Dock ablegen')">−</button>
+            <button class="traffic-btn traffic-max" aria-label="Vollbild" onclick="toast('Vollbildmodus umschalten')">+</button>
+          </div>
+
+          <div class="brand-chip" onclick="openSpecialTab('search')" title="Rusty Start &amp; Suche">
+            <!-- Rusty Crab + Gear Logo SVG -->
+            <svg width="16" height="16" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <defs>
+                <linearGradient id="rustGrad" x1="0" y1="0" x2="32" y2="32">
+                  <stop offset="0%" stop-color="#CE422B"/>
+                  <stop offset="100%" stop-color="#F74C00"/>
+                </linearGradient>
+              </defs>
+              <path d="M16 3l2.2 3.4 3.9-.8.6 3.9 3.8 1.2-1.2 3.8 2.9 2.6-2.6 2.9 1.2 3.8-3.8 1.2-.6 3.9-3.9-.8L16 29l-2.2-3.4-3.9.8-.6-3.9-3.8-1.2 1.2-3.8L3.8 16l2.6-2.9-1.2-3.8 3.8-1.2.6-3.9 3.9.8L16 3z" stroke="url(#rustGrad)" stroke-width="2" fill="rgba(247,76,0,0.12)"/>
+              <!-- Subtle Crab Claws & Shell -->
+              <ellipse cx="16" cy="17.5" rx="6.2" ry="4.4" fill="url(#rustGrad)"/>
+              <path d="M10 13.5c-1.8-1.6-2.2-3.8-.8-4.7 1-.6 2.2.2 2.4 1.6" stroke="#F74C00" stroke-width="1.8" stroke-linecap="round"/>
+              <path d="M22 13.5c1.8-1.6 2.2-3.8.8-4.7-1-.6-2.2.2-2.4 1.6" stroke="#F74C00" stroke-width="1.8" stroke-linecap="round"/>
+              <circle cx="13.8" cy="16.4" r="0.9" fill="#18191D"/>
+              <circle cx="18.2" cy="16.4" r="0.9" fill="#18191D"/>
+            </svg>
+            <span>Rusty</span>
+          </div>
+
+          <div class="tabs-container" id="tabsContainer"></div>
+
+          <button class="new-tab-btn" id="newTabBtn" title="Neuer Tab (⌘T)" aria-label="Neuer Tab">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+              <path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+
+        <!-- Row 2: Navigation + Omnibox + View Switcher + Theme -->
+        <div class="toolbar-row">
+          <div class="toolbar-group">
+            <button class="icon-btn" id="sidebarToggleBtn" title="Seitenleiste ein-/ausblenden" aria-label="Seitenleiste">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none">
+                <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/>
+                <path d="M5.5 2.5v11" stroke="currentColor" stroke-width="1.3"/>
+              </svg>
+            </button>
+            <button class="icon-btn" id="backBtn" title="Zurück" aria-label="Zurück">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <path d="M10 3.5L5.5 8 10 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+            <button class="icon-btn" id="forwardBtn" title="Vorwärts" aria-label="Vorwärts">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                <path d="M6 3.5L10.5 8 6 12.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </button>
+          </div>
+
+          <!-- Address & Search Omnibox -->
+          <div class="omnibox-wrap">
+            <div class="omnibox">
+              <span class="omnibox-badge" id="omniboxBadge">WEB</span>
+              <input id="omniboxInput" type="text" spellcheck="false" autocomplete="off"
+                     placeholder="URL, Pfad (~/Projekte) oder Suchbegriff eingeben…"
+                     aria-label="Adress- und Suchleiste" />
+              <span class="omnibox-shortcut">⌘L</span>
+            </div>
+            <div class="omnibox-dropdown" id="omniboxDropdown"></div>
+          </div>
+
+          <!-- Switchable 3 Core Views -->
+          <div class="segmented-control" role="tablist" aria-label="Ansicht wechseln">
+            <button class="seg-btn" data-view="web" onclick="switchView('web')" title="Ansicht (a): Webseite">
+              <span class="seg-dot"></span>Webseite
+            </button>
+            <button class="seg-btn" data-view="files" onclick="switchView('files')" title="Ansicht (b): Datei-Explorer (rustyfiles)">
+              <span class="seg-dot"></span>Dateien
+            </button>
+            <button class="seg-btn" data-view="search" onclick="switchView('search')" title="Ansicht (c): Eigene Suchmaschine">
+              <span class="seg-dot"></span>Suche
+            </button>
+          </div>
+
+          <div class="toolbar-group">
+            <button class="icon-btn" id="themeToggleBtn" title="Hell- / Dunkelmodus wechseln" aria-label="Erscheinungsbild wechseln">
+              <span id="themeIcon"></span>
+              <span id="themeLabel">Dunkel</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      <!-- MAIN BODY -->
+      <div class="window-body">
+        <!-- Translucent macOS Sidebar -->
+        <aside class="sidebar" id="sidebar">
+          <div>
+            <div class="sidebar-section-title">Favoriten</div>
+            <div class="sidebar-list" id="sidebarFavorites"></div>
+          </div>
+
+          <div>
+            <div class="sidebar-section-title">Orte</div>
+            <div class="sidebar-list" id="sidebarLocations"></div>
+          </div>
+
+          <div>
+            <div class="sidebar-section-title">Tags</div>
+            <div class="sidebar-list" id="sidebarTags"></div>
+          </div>
+
+          <div class="sidebar-footer">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+              <circle cx="12" cy="12" r="4" stroke="#F74C00" stroke-width="1.8"/>
+              <path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M19.1 4.9L17 7M7 17l-2.1 2.1" stroke="#CE422B" stroke-width="1.8" stroke-linecap="round"/>
+            </svg>
+            <span>Rusty Core · Index aktiv</span>
+          </div>
+        </aside>
+
+        <!-- VIEWPORT -->
+        <main class="viewport">
+          <!-- (a) WEBPAGE VIEW -->
+          <section class="view-panel" id="view-web" aria-label="Webseiten-Ansicht">
+            <div class="web-scroll" id="webContent"></div>
+          </section>
+
+          <!-- (b) FILE EXPLORER VIEW (rustyfiles) -->
+          <section class="view-panel" id="view-files" aria-label="Datei-Explorer rustyfiles">
+            <div class="explorer-toolbar">
+              <div class="explorer-actions-left">
+                <button class="icon-btn" id="upDirBtn" title="Übergeordneter Ordner">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                    <path d="M8 12.5V3.5M4 7l4-4 4 4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                  </svg>
+                  Hoch
+                </button>
+                <div id="activeTagFilterArea"></div>
+              </div>
+
+              <div class="explorer-actions-right">
+                <button class="icon-btn" id="dualPaneBtn" title="Doppelansicht ein-/ausschalten">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                    <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/>
+                    <path d="M8 2.5v11" stroke="currentColor" stroke-width="1.3"/>
+                  </svg>
+                  Doppelansicht
+                </button>
+                <button class="icon-btn" id="previewToggleBtn" title="Vorschau-Panel (Leertaste)">
+                  <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                    <path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8s-2.5 4.5-6.5 4.5S1.5 8 1.5 8z" stroke="currentColor" stroke-width="1.3"/>
+                    <circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.3"/>
+                  </svg>
+                  Vorschau <span class="kbd">Leertaste</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="explorer-workspace">
+              <div class="panes-container" id="panesContainer"></div>
+
+              <aside class="preview-panel" id="previewPanel" aria-label="Vorschau-Panel">
+                <div class="preview-header">
+                  <span class="preview-title">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none">
+                      <path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8s-2.5 4.5-6.5 4.5S1.5 8 1.5 8z" stroke="#F74C00" stroke-width="1.4"/>
+                      <circle cx="8" cy="8" r="2" stroke="#F74C00" stroke-width="1.4"/>
+                    </svg>
+                    Vorschau (Quick Look)
+                  </span>
+                  <button class="icon-btn" onclick="togglePreview(false)" title="Schließen">×</button>
+                </div>
+                <div class="preview-body" id="previewBody"></div>
+              </aside>
+            </div>
+          </section>
+
+          <!-- (c) SEARCH ENGINE VIEW -->
+          <section class="view-panel" id="view-search" aria-label="Rusty Suchmaschine">
+            <div class="search-scroll">
+              <div class="search-shell">
+                <div class="search-hero-bar">
+                  <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
+                    <path d="M16 3l2.2 3.4 3.9-.8.6 3.9 3.8 1.2-1.2 3.8 2.9 2.6-2.6 2.9 1.2 3.8-3.8 1.2-.6 3.9-3.9-.8L16 29l-2.2-3.4-3.9.8-.6-3.9-3.8-1.2 1.2-3.8L3.8 16l2.6-2.9-1.2-3.8 3.8-1.2.6-3.9 3.9.8L16 3z" stroke="#F74C00" stroke-width="2" fill="rgba(247,76,0,0.12)"/>
+                    <ellipse cx="16" cy="17.5" rx="6.2" ry="4.4" fill="#CE422B"/>
+                  </svg>
+                  <div style="min-width: 112px;">
+                    <div style="font-size: 14px; font-weight: 700; letter-spacing: -0.01em;">Rusty Suche</div>
+                    <div style="font-size: 11px; color: var(--text-muted);">Web · Dateien · Archive</div>
+                  </div>
+                  <input id="searchPageInput" class="search-engine-input" type="text"
+                         placeholder="Im Web, lokalen Projekten und Archiven suchen…" />
+                  <button class="btn-rust" onclick="runSearchFromPage()">Suchen</button>
+                </div>
+
+                <div class="search-tabs">
+                  <div class="search-filter-group" id="searchFilterGroup"></div>
+                  <div class="search-stats" id="searchStats"></div>
+                </div>
+
+                <div class="search-columns">
+                  <div class="results-list" id="searchResultsList"></div>
+                  <div class="instant-box" id="searchInstantBox"></div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </main>
+      </div>
+
+      <!-- STATUS BAR -->
+      <footer class="status-bar">
+        <div class="status-left" id="statusLeft">Bereit</div>
+        <div class="status-right">
+          <span><span class="kbd">Leertaste</span> Vorschau</span>
+          <span><span class="kbd">⌘L</span> Adressleiste</span>
+          <span>Rusty v0.9 · macOS</span>
+        </div>
+      </footer>
+    </div>
+  </div>
+
+  <script>
+    // =========================================================
+    // VIRTUAL FILESYSTEM (inkl. Archive wie Ordner & Git-Status)
+    // =========================================================
+    const TAG_META = {
+      red:    { label: "Wichtig", color: "#FF453A" },
+      orange: { label: "Rust",    color: "#FF9F0A" },
+      yellow: { label: "Review",  color: "#FFD60A" },
+      green:  { label: "Fertig",  color: "#30D158" },
+      blue:   { label: "Doku",    color: "#0A84FF" },
+      purple: { label: "Design",  color: "#BF5AF2" }
+    };
+
+    const VFS = {
+      "~": {
+        branch: null,
+        items: [
+          { id: "proj", name: "Projekte", kind: "folder", size: "—", date: "Heute, 14:20", git: "", tags: ["orange"], target: "~/Projekte" },
+          { id: "dl",   name: "Downloads", kind: "folder", size: "—", date: "Heute, 11:05", git: "", tags: ["blue"], target: "~/Downloads" },
+          { id: "docs", name: "Dokumente", kind: "folder", size: "—", date: "Gestern, 18:42", git: "", tags: ["green"], target: "~/Dokumente" },
+          { id: "rc",   name: ".rustyrc.toml", kind: "file", ext: "toml", size: "1,8 KB", date: "19. Dez, 09:14", git: "C", tags: ["orange"],
+            preview: `<span class="syn-com"># Rusty Browser &amp; Engine Konfiguration</span>\n[appearance]\ntheme = <span class="syn-str">"macOS-auto"</span>\naccent = <span class="syn-str">"#F74C00"</span>\ntranslucent_sidebar = <span class="syn-kw">true</span>\n\n[search]\nindex_local_files = <span class="syn-kw">true</span>\nindex_archives = <span class="syn-kw">true</span>` }
+        ]
+      },
+      "~/Projekte": {
+        branch: null,
+        items: [
+          { id: "rb", name: "rusty-browser", kind: "folder", size: "—", date: "Heute, 14:22", git: "M", tags: ["orange", "red"], target: "~/Projekte/rusty-browser" },
+          { id: "rf", name: "rustyfiles", kind: "folder", size: "—", date: "Gestern, 21:10", git: "C", tags: ["orange", "green"], target: "~/Projekte/rustyfiles" },
+          { id: "kit", name: "ferris-ui-kit.crate", kind: "archive", size: "482 KB", date: "17. Dez, 16:30", git: "U", tags: ["purple"], target: "~/Projekte/ferris-ui-kit.crate" }
+        ]
+      },
+      "~/Projekte/rusty-browser": {
+        branch: "main",
+        items: [
+          { id: "src", name: "src", kind: "folder", size: "—", date: "Heute, 14:22", git: "M", tags: ["orange"], target: "~/Projekte/rusty-browser/src" },
+          { id: "cargo", name: "Cargo.toml", kind: "file", ext: "toml", size: "2,4 KB", date: "Heute, 13:50", git: "M", tags: ["orange", "red"],
+            preview: `<span class="syn-com">[package]</span>\nname = <span class="syn-str">"rusty-browser"</span>\nversion = <span class="syn-str">"0.9.4"</span>\nedition = <span class="syn-str">"2024"</span>\n\n<span class="syn-com">[dependencies]</span>\nrustyfiles = <span class="syn-str">"0.4.2"</span>\nferris-search = <span class="syn-str">"0.3.1"</span>\ncocoa-vibrancy = <span class="syn-str">"0.8"</span>` },
+          { id: "readme", name: "README.md", kind: "file", ext: "md", size: "6,1 KB", date: "Gestern, 19:05", git: "C", tags: ["blue", "green"],
+            preview: `# Rusty für macOS\n\nEin natives All-in-One-Fenster:\n- Web-Engine mit Servo/WebKit-Brücke\n- Integrierter rustyfiles-Explorer\n- Hybride lokale & Web-Suche\n\nDrücke Leertaste für Quick Look.` },
+          { id: "logo", name: "ferris-gear.svg", kind: "image", ext: "svg", size: "4,9 KB", date: "18. Dez, 12:11", git: "A", tags: ["purple", "orange"],
+            preview: `SVG_PREVIEW` },
+          { id: "bench", name: "search_bench.rs", kind: "file", ext: "rs", size: "8,7 KB", date: "16. Dez, 15:40", git: "U", tags: ["yellow"],
+            preview: `<span class="syn-kw">pub fn</span> <span class="syn-fn">hybrid_query</span>(q: &amp;<span class="syn-type">str</span>) -> <span class="syn-type">Vec</span>&lt;<span class="syn-type">Hit</span>&gt; {\n    <span class="syn-kw">let</span> local = rustyfiles::scan_index(q);\n    <span class="syn-kw">let</span> web = ferris_search::fetch(q);\n    merge_ranked(local, web)\n}` },
+          { id: "rel", name: "rusty-0.9.4-macos.tar.gz", kind: "archive", size: "18,4 MB", date: "Heute, 10:02", git: "U", tags: ["green"], target: "~/Projekte/rusty-browser/rusty-0.9.4-macos.tar.gz" }
+        ]
+      },
+      "~/Projekte/rusty-browser/src": {
+        branch: "main",
+        items: [
+          { id: "mainrs", name: "main.rs", kind: "file", ext: "rs", size: "5,3 KB", date: "Heute, 14:22", git: "M", tags: ["orange", "red"],
+            preview: `<span class="syn-kw">fn</span> <span class="syn-fn">main</span>() -> <span class="syn-type">Result</span>&lt;()&gt; {\n    <span class="syn-kw">let</span> app = <span class="syn-type">RustyWindow</span>::macos_default();\n    app.enable_vibrancy(<span class="syn-str">"sidebar"</span>);\n    app.run()\n}` },
+          { id: "omnirs", name: "omnibox.rs", kind: "file", ext: "rs", size: "7,9 KB", date: "Heute, 12:08", git: "A", tags: ["orange"],
+            preview: `<span class="syn-kw">pub enum</span> <span class="syn-type">OmniboxIntent</span> {\n    WebUrl(<span class="syn-type">Url</span>),\n    LocalPath(<span class="syn-type">PathBuf</span>),\n    ArchiveEntry(<span class="syn-type">PathBuf</span>, <span class="syn-type">String</span>),\n    SearchQuery(<span class="syn-type">String</span>),\n}` },
+          { id: "splitrs", name: "dual_pane.rs", kind: "file", ext: "rs", size: "4,6 KB", date: "Gestern, 20:15", git: "C", tags: ["blue"],
+            preview: `<span class="syn-kw">pub struct</span> <span class="syn-type">DualPaneState</span> {\n    <span class="syn-kw">pub</span> left: <span class="syn-type">Pane</span>,\n    <span class="syn-kw">pub</span> right: <span class="syn-type">Pane</span>,\n    <span class="syn-kw">pub</span> active: <span class="syn-type">Side</span>,\n}` }
+        ]
+      },
+      "~/Projekte/rusty-browser/rusty-0.9.4-macos.tar.gz": {
+        isArchive: true,
+        branch: null,
+        items: [
+          { id: "arc-app", name: "Rusty.app", kind: "folder", size: "16,8 MB", date: "Heute, 10:01", git: "", tags: ["orange"], target: "~/Projekte/rusty-browser/rusty-0.9.4-macos.tar.gz/Rusty.app" },
+          { id: "arc-lic", name: "LICENSE-APACHE", kind: "file", ext: "txt", size: "10,8 KB", date: "Heute, 10:01", git: "", tags: ["blue"],
+            preview: `Apache License, Version 2.0\nCopyright Rusty Contributors\nAlle Komponenten ohne externe Abhängigkeiten gebündelt.` },
+          { id: "arc-man", name: "manifest.json", kind: "file", ext: "json", size: "1,1 KB", date: "Heute, 10:01", git: "", tags: ["green"],
+            preview: `{\n  <span class="syn-str">"bundle"</span>: <span class="syn-str">"dev.rusty.browser"</span>,\n  <span class="syn-str">"arch"</span>: <span class="syn-str">"arm64-apple-darwin"</span>,\n  <span class="syn-str">"rustyfiles"</span>: <span class="syn-str">"0.4.2"</span>\n}` }
+        ]
+      },
+      "~/Projekte/rusty-browser/rusty-0.9.4-macos.tar.gz/Rusty.app": {
+        isArchive: true,
+        branch: null,
+        items: [
+          { id: "arc-bin", name: "Contents/MacOS/rusty", kind: "file", ext: "bin", size: "14,2 MB", date: "Heute, 10:01", git: "", tags: ["red"],
+            preview: `Mach-O 64-bit executable arm64\nSignatur: Apple Silicon Universal\nGröße: 14,2 MB (komprimiert aus 29,4 MB)` },
+          { id: "arc-plist", name: "Contents/Info.plist", kind: "file", ext: "xml", size: "2,2 KB", date: "Heute, 10:01", git: "", tags: ["blue"],
+            preview: `&lt;key&gt;CFBundleName&lt;/key&gt;\n&lt;string&gt;Rusty&lt;/string&gt;\n&lt;key&gt;LSMinimumSystemVersion&lt;/key&gt;\n&lt;string&gt;14.0&lt;/string&gt;` }
+        ]
+      },
+      "~/Projekte/rustyfiles": {
+        branch: "feat/archive-vfs",
+        items: [
+          { id: "rf-vfs", name: "archive_vfs.rs", kind: "file", ext: "rs", size: "11,2 KB", date: "Gestern, 21:10", git: "M", tags: ["orange", "yellow"],
+            preview: `<span class="syn-com">// Transparente Archiv-Navigation für ZIP, TAR.GZ &amp; CRATE</span>\n<span class="syn-kw">impl</span> <span class="syn-type">VirtualDir</span> <span class="syn-kw">for</span> <span class="syn-type">ArchiveMount</span> {\n    <span class="syn-kw">fn</span> <span class="syn-fn">list_entries</span>(&amp;<span class="syn-kw">self</span>) -> <span class="syn-type">Vec</span>&lt;<span class="syn-type">FileNode</span>&gt; { ... }\n}` },
+          { id: "rf-git", name: "git_status.rs", kind: "file", ext: "rs", size: "6,4 KB", date: "Gestern, 17:44", git: "C", tags: ["green"],
+            preview: `<span class="syn-kw">pub enum</span> <span class="syn-type">GitBadge</span> {\n    Modified, Added, Untracked, Clean,\n}` }
+        ]
+      },
+      "~/Projekte/ferris-ui-kit.crate": {
+        isArchive: true,
+        branch: null,
+        items: [
+          { id: "kit-lib", name: "src/lib.rs", kind: "file", ext: "rs", size: "3,8 KB", date: "17. Dez, 16:30", git: "", tags: ["purple"],
+            preview: `<span class="syn-kw">pub mod</span> macos_vibrancy;\n<span class="syn-kw">pub mod</span> rust_palette;\n<span class="syn-kw">pub mod</span> quick_look;` },
+          { id: "kit-theme", name: "tokens/rust-dark.json", kind: "file", ext: "json", size: "1,9 KB", date: "17. Dez, 16:30", git: "", tags: ["orange", "purple"],
+            preview: `{\n  <span class="syn-str">"anthracite"</span>: <span class="syn-str">"#18191D"</span>,\n  <span class="syn-str">"rustPrimary"</span>: <span class="syn-str">"#CE422B"</span>,\n  <span class="syn-str">"rustBright"</span>: <span class="syn-str">"#F74C00"</span>\n}` }
+        ]
+      },
+      "~/Downloads": {
+        branch: null,
+        items: [
+          { id: "dl-zip", name: "ferris-assets-v2.zip", kind: "archive", size: "12,6 MB", date: "Heute, 11:05", git: "", tags: ["purple", "orange"], target: "~/Downloads/ferris-assets-v2.zip" },
+          { id: "dl-pdf", name: "Rust-Async-Architektur.pdf", kind: "file", ext: "pdf", size: "3,2 MB", date: "18. Dez, 14:19", git: "", tags: ["blue"],
+            preview: `PDF-Dokument · 42 Seiten\nThema: Tokio Work-Stealing Scheduler &amp; Zero-Copy I/O in Desktop-Browsern.` },
+          { id: "dl-dmg", name: "Rusty-Nightly.dmg", kind: "file", ext: "dmg", size: "31,0 MB", date: "15. Dez, 08:50", git: "", tags: ["yellow"],
+            preview: `macOS Disk Image (APFS)\nSigniert · 31,0 MB` }
+        ]
+      },
+      "~/Downloads/ferris-assets-v2.zip": {
+        isArchive: true,
+        branch: null,
+        items: [
+          { id: "z-svg", name: "rusty-crab-gear.svg", kind: "image", ext: "svg", size: "6,2 KB", date: "Heute, 11:04", git: "", tags: ["purple"], preview: `SVG_PREVIEW` },
+          { id: "z-pal", name: "farbpalette.txt", kind: "file", ext: "txt", size: "540 B", date: "Heute, 11:04", git: "", tags: ["orange"],
+            preview: `Anthrazit Dunkel: #18191D\nRust Primär: #CE422B\nRust Akzent: #F74C00` }
+        ]
+      },
+      "~/Dokumente": {
+        branch: null,
+        items: [
+          { id: "doc-notes", name: "UI-Konzept-Rusty.md", kind: "file", ext: "md", size: "4,4 KB", date: "Gestern, 18:42", git: "", tags: ["green", "blue"],
+            preview: `# Design-Prinzipien für Rusty\n1. macOS-Native-Haptik (SF Pro, Vibrancy, Traffic Lights)\n2. Ein Fenster für Web, Dateien und Suche\n3. Leertaste öffnet sofort die Vorschau` },
+          { id: "doc-spec", name: "Search-Ranking-Spec.md", kind: "file", ext: "md", size: "9,1 KB", date: "14. Dez, 10:15", git: "", tags: ["blue"],
+            preview: `Lokale Dateien und Git-Repositories erhalten einen Relevanz-Boost von +0.35 gegenüber generischen Webtreffern.` }
+        ]
+      }
+    };
+
+    // =========================================================
+    // SIMULATED WEBPAGES
+    // =========================================================
+    const WEB_PAGES = {
+      "https://rusty-browser.dev": {
+        title: "Rusty — Web, Dateien & Suche",
+        siteName: "rusty-browser.dev",
+        kicker: "macOS Native · Rust-Powered",
+        heading: "Ein Browser, der Web, Dateien und Suche vereint.",
+        subtitle: "Entwickelt in Rust für macOS. Surfe ablenkungsfrei im Web, navigiere durch Git-Repositories und Archive wie in rustyfiles, und finde alles mit deiner eigenen lokalen + Web-Suchmaschine.",
+        code: `<span class="syn-com">// Rusty Omnibox Routing</span>
+<span class="syn-kw">match</span> omnibox.parse(input) {
+  <span class="syn-type">Intent::Url</span>(u)    => tab.load_web(u),
+  <span class="syn-type">Intent::Path</span>(p)   => tab.open_rustyfiles(p),
+  <span class="syn-type">Intent::Search</span>(q) => tab.query_engine(q),
+}`,
+        cards: [
+          { title: "rustyfiles im Browser-Tab", desc: "Git-Status, macOS-Farb-Tags, Doppelansicht und Quick Look per Leertaste direkt im Arbeitsfenster.", actionLabel: "Projektordner öffnen", action: () => navigateToPath("~/Projekte/rusty-browser") },
+          { title: "Archive wie Ordner öffnen", desc: "Öffne .zip, .tar.gz und .crate-Dateien ohne Entpacken — inkl. Vorschau für Code und Assets.", actionLabel: "Archiv inspizieren", action: () => navigateToPath("~/Projekte/rusty-browser/rusty-0.9.4-macos.tar.gz") },
+          { title: "Eigene Hybrid-Suche", desc: "Durchsucht lokale Dokumente, Sourcecode und Web-Quellen in unter 12 ms auf Apple Silicon.", actionLabel: "Zur Rusty Suche", action: () => runSearch("rustyfiles") }
+        ]
+      },
+      "https://doc.rust-lang.org/book": {
+        title: "Rust Dokumentation",
+        siteName: "doc.rust-lang.org",
+        kicker: "Offizielle Rust-Dokumentation · Ausgabe 2024",
+        heading: "Systemprogrammierung mit Sicherheit & Geschwindigkeit.",
+        subtitle: "Ownership, Zero-Cost Abstractions und furchtlose Nebenläufigkeit — die technische Basis hinter Rusty Browser, rustyfiles und der integrierten Such-Engine.",
+        code: `<span class="syn-kw">use</span> std::path::PathBuf;
+
+<span class="syn-kw">fn</span> <span class="syn-fn">inspect_crate</span>(path: PathBuf) {
+    <span class="syn-kw">let</span> entries = rustyfiles::read_archive(&amp;path);
+    println!(<span class="syn-str">"{} Einträge indiziert"</span>, entries.len());
+}`,
+        cards: [
+          { title: "Ownership & Borrowing", desc: "Speichersicherheit zur Kompilierzeit ohne Garbage Collector für flüssige 120Hz-UI-Frames.", actionLabel: "Nach 'Ownership' suchen", action: () => runSearch("Ownership") },
+          { title: "Lokalen Code ansehen", desc: "Springe direkt in src/main.rs des Rusty-Projekts im Datei-Explorer.", actionLabel: "src/ öffnen", action: () => navigateToPath("~/Projekte/rusty-browser/src") },
+          { title: "Zurück zu rusty-browser.dev", desc: "Wechsle zurück zur Rusty Produkt- und Architekturseite.", actionLabel: "Seite öffnen", action: () => openWebPage("https://rusty-browser.dev") }
+        ]
+      },
+      "https://crates.io/crates/rustyfiles": {
+        title: "crates.io · rustyfiles",
+        siteName: "crates.io",
+        kicker: "Crate v0.4.2 · Apache-2.0",
+        heading: "rustyfiles — Schneller Datei-Explorer & VFS für Rust.",
+        subtitle: "Bietet Git-Status-Integration, virtuelle Archiv-Dateisysteme, macOS-Tag-Metadaten und Quick-Look-Hooks.",
+        code: `<span class="syn-com"># Cargo.toml</span>
+[dependencies]
+rustyfiles = <span class="syn-str">"0.4.2"</span>
+git2 = <span class="syn-str">"0.19"</span>`,
+        cards: [
+          { title: "Repository lokal öffnen", desc: "Wechsle in das lokale Repository ~/Projekte/rustyfiles.", actionLabel: "Im Explorer öffnen", action: () => navigateToPath("~/Projekte/rustyfiles") },
+          { title: "Release-Archiv prüfen", desc: "Sieh dir das komprimierte macOS-Release direkt wie einen Ordner an.", actionLabel: "tar.gz öffnen", action: () => navigateToPath("~/Projekte/rusty-browser/rusty-0.9.4-macos.tar.gz") },
+          { title: "Crate-Suche starten", desc: "Suche weitere Crates und lokale Dateien in Rusty Suche.", actionLabel: "Suche öffnen", action: () => runSearch("rustyfiles") }
+        ]
+      }
+    };
+
+    // =========================================================
+    // SEARCH INDEX DATA (Web + Lokal + Archive)
+    // =========================================================
+    const SEARCH_INDEX = [
+      {
+        kind: "local",
+        badge: "Lokal · Ordner",
+        title: "rusty-browser (Git: main · 2 Änderungen)",
+        source: "~/Projekte/rusty-browser",
+        snippet: "Lokales Rust-Projekt mit Cargo.toml, src/main.rs, ferris-gear.svg und dem gebündelten macOS-Release-Archiv.",
+        keywords: ["rust", "rusty", "browser", "git", "cargo", "projekt", "main"],
+        action: () => navigateToPath("~/Projekte/rusty-browser")
+      },
+      {
+        kind: "web",
+        badge: "Web",
+        title: "Rusty Browser — Architektur & macOS-Integration",
+        source: "https://rusty-browser.dev",
+        snippet: "Wie Rusty Web-Rendering, rustyfiles-Dateimanagement und hybride Suche in einem nativen macOS-Fenster vereint.",
+        keywords: ["rust", "rusty", "browser", "macos", "architektur", "web", "suche"],
+        action: () => openWebPage("https://rusty-browser.dev")
+      },
+      {
+        kind: "archive",
+        badge: "Archiv",
+        title: "rusty-0.9.4-macos.tar.gz › Rusty.app",
+        source: "~/Projekte/rusty-browser/rusty-0.9.4-macos.tar.gz",
+        snippet: "Komprimiertes macOS-App-Bundle (18,4 MB). Lässt sich in Rusty direkt wie ein regulärer Ordner durchsuchen.",
+        keywords: ["archiv", "tar.gz", "zip", "rusty", "macos", "release", "bundle"],
+        action: () => navigateToPath("~/Projekte/rusty-browser/rusty-0.9.4-macos.tar.gz")
+      },
+      {
+        kind: "local",
+        badge: "Lokal · Code",
+        title: "archive_vfs.rs — Transparente Archiv-Navigation",
+        source: "~/Projekte/rustyfiles/archive_vfs.rs",
+        snippet: "Implementiert VirtualDir für ArchiveMount: ZIP-, TAR.GZ- und CRATE-Dateien werden nahtlos als Ordner gemountet.",
+        keywords: ["rustyfiles", "archiv", "zip", "vfs", "code", "rust"],
+        action: () => { navigateToPath("~/Projekte/rustyfiles"); selectFileByName("archive_vfs.rs"); }
+      },
+      {
+        kind: "web",
+        badge: "Web · Crate",
+        title: "crates.io/crates/rustyfiles (v0.4.2)",
+        source: "https://crates.io/crates/rustyfiles",
+        snippet: "Rust-Bibliothek für schnelle Dateibaum-Indizierung, Git-Status-Badges, Farb-Tags und Doppelansicht.",
+        keywords: ["rustyfiles", "crate", "rust", "explorer", "git", "tags"],
+        action: () => openWebPage("https://crates.io/crates/rustyfiles")
+      },
+      {
+        kind: "web",
+        badge: "Web · Doku",
+        title: "The Rust Programming Language — Ownership & Concurrency",
+        source: "https://doc.rust-lang.org/book",
+        snippet: "Offizielles Rust-Handbuch: Speicher- und Thread-Sicherheit ohne Laufzeit-Overhead.",
+        keywords: ["rust", "ownership", "doku", "book", "async", "concurrency"],
+        action: () => openWebPage("https://doc.rust-lang.org/book")
+      },
+      {
+        kind: "archive",
+        badge: "Archiv",
+        title: "ferris-assets-v2.zip › rusty-crab-gear.svg",
+        source: "~/Downloads/ferris-assets-v2.zip",
+        snippet: "Vektorgrafiken, Krabben-/Zahnrad-Embleme und Anthrazit/Rust-Orange-Farbpaletten im ZIP-Archiv.",
+        keywords: ["ferris", "zip", "archiv", "design", "svg", "crab", "zahnrad", "assets"],
+        action: () => navigateToPath("~/Downloads/ferris-assets-v2.zip")
+      },
+      {
+        kind: "local",
+        badge: "Lokal · Doku",
+        title: "UI-Konzept-Rusty.md",
+        source: "~/Dokumente/UI-Konzept-Rusty.md",
+        snippet: "Design-Leitfaden für transluzente Seitenleisten, SF-Typografie, Ampel-Fensterknöpfe und Quick Look.",
+        keywords: ["ui", "design", "konzept", "macos", "rusty", "doku"],
+        action: () => { navigateToPath("~/Dokumente"); selectFileByName("UI-Konzept-Rusty.md"); }
+      }
+    ];
+
+    // =========================================================
+    // APPLICATION STATE
+    // =========================================================
+    const state = {
+      theme: "dark",
+      sidebarCollapsed: false,
+      activeTabId: "tab-1",
+      dualPane: false,
+      previewOpen: true,
+      activeTagFilter: null,
+      searchFilter: "all",
+      tabs: [
+        {
+          id: "tab-1",
+          type: "web",
+          title: "Rusty Browser",
+          url: "https://rusty-browser.dev",
+          history: ["https://rusty-browser.dev"],
+          historyIdx: 0
+        },
+        {
+          id: "tab-2",
+          type: "files",
+          title: "rusty-browser",
+          leftPath: "~/Projekte/rusty-browser",
+          rightPath: "~/Downloads/ferris-assets-v2.zip",
+          activePane: "left",
+          selectedId: "mainrs_placeholder",
+          selectedName: "Cargo.toml",
+          sortKey: "name",
+          sortAsc: true,
+          history: ["~/Projekte/rusty-browser"],
+          historyIdx: 0
+        },
+        {
+          id: "tab-3",
+          type: "search",
+          title: "Suche: rustyfiles",
+          query: "rustyfiles",
+          history: ["rusty://search?q=rustyfiles"],
+          historyIdx: 0
+        }
+      ]
+    };
+
+    let tabCounter = 4;
+
+    function getActiveTab() {
+      return state.tabs.find(t => t.id === state.activeTabId) || state.tabs[0];
+    }
+
+    // =========================================================
+    // RENDERING: TABS & CHROME
+    // =========================================================
+    function renderTabs() {
+      const container = document.getElementById("tabsContainer");
+      container.innerHTML = "";
+
+      state.tabs.forEach(tab => {
+        const el = document.createElement("div");
+        el.className = "browser-tab" + (tab.id === state.activeTabId ? " active" : "");
+        el.onclick = () => {
+          state.activeTabId = tab.id;
+          renderAll();
+        };
+
+        const iconSvg = tab.type === "web"
+          ? `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="1.3"/><path d="M2.5 8h11M8 2c1.8 2 1.8 10 0 12M8 2c-1.8 2-1.8 10 0 12" stroke="currentColor" stroke-width="1.1"/></svg>`
+          : tab.type === "files"
+          ? `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2 4.5A1.5 1.5 0 013.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0114 6v6a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 012 12V4.5z" stroke="#F74C00" stroke-width="1.3"/></svg>`
+          : `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="#F74C00" stroke-width="1.4"/><path d="M10.5 10.5L14 14" stroke="#F74C00" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+
+        const typeLabel = tab.type === "web" ? "Web" : tab.type === "files" ? "Ordner" : "Suche";
+
+        el.innerHTML = `
+          <span class="tab-icon">${iconSvg}</span>
+          <span class="tab-title">${escapeHtml(tab.title)}</span>
+          <span class="tab-type-pill">${typeLabel}</span>
+          <button class="tab-close" title="Tab schließen" aria-label="Tab schließen">×</button>
+        `;
+
+        el.querySelector(".tab-close").onclick = (e) => {
+          e.stopPropagation();
+          closeTab(tab.id);
+        };
+
+        container.appendChild(el);
+      });
+    }
+
+    function closeTab(id) {
+      if (state.tabs.length === 1) {
+        toast("Letzter Tab bleibt geöffnet");
+        return;
+      }
+      const idx = state.tabs.findIndex(t => t.id === id);
+      state.tabs.splice(idx, 1);
+      if (state.activeTabId === id) {
+        state.activeTabId = state.tabs[Math.max(0, idx - 1)].id;
+      }
+      renderAll();
+    }
+
+    function openSpecialTab(type) {
+      const id = "tab-" + (tabCounter++);
+      let newTab;
+      if (type === "web") {
+        newTab = { id, type: "web", title: "Rusty Browser", url: "https://rusty-browser.dev", history: ["https://rusty-browser.dev"], historyIdx: 0 };
+      } else if (type === "files") {
+        newTab = { id, type: "files", title: "Projekte", leftPath: "~/Projekte", rightPath: "~/Downloads", activePane: "left", selectedName: "rusty-browser", sortKey: "name", sortAsc: true, history: ["~/Projekte"], historyIdx: 0 };
+      } else {
+        newTab = { id, type: "search", title: "Rusty Suche", query: "rustyfiles", history: ["rusty://search?q=rustyfiles"], historyIdx: 0 };
+      }
+      state.tabs.push(newTab);
+      state.activeTabId = id;
+      renderAll();
+    }
+
+    // =========================================================
+    // RENDERING: OMNIBOX & VIEW SWITCHER
+    // =========================================================
+    function renderChromeState() {
+      const tab = getActiveTab();
+      const badge = document.getElementById("omniboxBadge");
+      const input = document.getElementById("omniboxInput");
+
+      if (tab.type === "web") {
+        badge.textContent = "HTTPS";
+        input.value = tab.url;
+      } else if (tab.type === "files") {
+        const currentPath = tab.activePane === "right" ? tab.rightPath : tab.leftPath;
+        const isArc = VFS[currentPath] && VFS[currentPath].isArchive;
+        badge.textContent = isArc ? "ARCHIV" : "PFAD";
+        input.value = currentPath;
+      } else {
+        badge.textContent = "SUCHE";
+        input.value = tab.query || "";
+      }
+
+      document.querySelectorAll(".seg-btn").forEach(btn => {
+        btn.classList.toggle("active", btn.dataset.view === tab.type);
+      });
+
+      document.querySelectorAll(".view-panel").forEach(p => {
+        p.classList.toggle("active", p.id === `view-${tab.type}`);
+      });
+
+      document.getElementById("backBtn").disabled = tab.historyIdx <= 0;
+      document.getElementById("forwardBtn").disabled = tab.historyIdx >= tab.history.length - 1;
+      document.getElementById("dualPaneBtn").classList.toggle("active", state.dualPane);
+      document.getElementById("previewToggleBtn").classList.toggle("active", state.previewOpen);
+      document.getElementById("previewPanel").classList.toggle("hidden", !state.previewOpen);
+    }
+
+    function switchView(viewType) {
+      const tab = getActiveTab();
+      if (tab.type === viewType) return;
+
+      // Convert or reuse existing tab of that type cleanly, or switch current tab's mode
+      if (viewType === "web") {
+        tab.type = "web";
+        tab.url = tab.url || "https://rusty-browser.dev";
+        tab.title = WEB_PAGES[tab.url]?.title || "Rusty Browser";
+        tab.history = tab.history || [tab.url];
+        tab.historyIdx = tab.history.length - 1;
+      } else if (viewType === "files") {
+        tab.type = "files";
+        tab.leftPath = tab.leftPath || "~/Projekte/rusty-browser";
+        tab.rightPath = tab.rightPath || "~/Downloads/ferris-assets-v2.zip";
+        tab.activePane = tab.activePane || "left";
+        tab.sortKey = tab.sortKey || "name";
+        tab.sortAsc = tab.sortAsc !== undefined ? tab.sortAsc : true;
+        tab.title = pathBasename(tab.leftPath);
+        tab.history = tab.history || [tab.leftPath];
+        tab.historyIdx = tab.history.length - 1;
+      } else {
+        tab.type = "search";
+        tab.query = tab.query || "rustyfiles";
+        tab.title = "Suche: " + tab.query;
+        tab.history = tab.history || ["rusty://search?q=" + tab.query];
+        tab.historyIdx = tab.history.length - 1;
+      }
+      renderAll();
+    }
+
+    // =========================================================
+    // RENDERING: SIDEBAR (Favoriten / Orte / Tags)
+    // =========================================================
+    function renderSidebar() {
+      const tab = getActiveTab();
+      const activePath = tab.type === "files" ? (tab.activePane === "right" ? tab.rightPath : tab.leftPath) : "";
+
+      const favorites = [
+        { label: "Rusty Suche", icon: "search", active: tab.type === "search", onClick: () => runSearch(tab.query || "rustyfiles") },
+        { label: "rusty-browser.dev", icon: "web", active: tab.type === "web" && tab.url === "https://rusty-browser.dev", onClick: () => openWebPage("https://rusty-browser.dev") },
+        { label: "Rust Doku", icon: "web", active: tab.type === "web" && tab.url === "https://doc.rust-lang.org/book", onClick: () => openWebPage("https://doc.rust-lang.org/book") },
+        { label: "crates.io/rustyfiles", icon: "web", active: tab.type === "web" && tab.url === "https://crates.io/crates/rustyfiles", onClick: () => openWebPage("https://crates.io/crates/rustyfiles") },
+        { label: "rusty-browser", icon: "folder", active: tab.type === "files" && activePath === "~/Projekte/rusty-browser", onClick: () => navigateToPath("~/Projekte/rusty-browser") }
+      ];
+
+      const locations = [
+        { label: "Benutzer (~)", icon: "home", path: "~" },
+        { label: "Projekte", icon: "folder", path: "~/Projekte" },
+        { label: "Downloads", icon: "folder", path: "~/Downloads" },
+        { label: "Dokumente", icon: "folder", path: "~/Dokumente" },
+        { label: "release-v0.9.4.tar.gz", icon: "archive", path: "~/Projekte/rusty-browser/rusty-0.9.4-macos.tar.gz" }
+      ];
+
+      const favEl = document.getElementById("sidebarFavorites");
+      favEl.innerHTML = "";
+      favorites.forEach(item => {
+        const div = document.createElement("div");
+        div.className = "sidebar-item" + (item.active ? " active" : "");
+        div.innerHTML = `${sidebarIcon(item.icon)}<span class="sidebar-item-label">${escapeHtml(item.label)}</span>`;
+        div.onclick = item.onClick;
+        favEl.appendChild(div);
+      });
+
+      const locEl = document.getElementById("sidebarLocations");
+      locEl.innerHTML = "";
+      locations.forEach(item => {
+        const div = document.createElement("div");
+        div.className = "sidebar-item" + (tab.type === "files" && activePath === item.path && !state.activeTagFilter ? " active" : "");
+        div.innerHTML = `${sidebarIcon(item.icon)}<span class="sidebar-item-label">${escapeHtml(item.label)}</span>`;
+        div.onclick = () => {
+          state.activeTagFilter = null;
+          navigateToPath(item.path);
+        };
+        locEl.appendChild(div);
+      });
+
+      const tagEl = document.getElementById("sidebarTags");
+      tagEl.innerHTML = "";
+      Object.entries(TAG_META).forEach(([key, meta]) => {
+        const count = countFilesWithTag(key);
+        const div = document.createElement("div");
+        div.className = "sidebar-item" + (state.activeTagFilter === key && tab.type === "files" ? " active" : "");
+        div.innerHTML = `
+          <span class="tag-dot" style="background:${meta.color}"></span>
+          <span class="sidebar-item-label">${meta.label}</span>
+          <span class="sidebar-count">${count}</span>
+        `;
+        div.onclick = () => {
+          state.activeTagFilter = state.activeTagFilter === key ? null : key;
+          if (getActiveTab().type !== "files") switchView("files");
+          else renderAll();
+        };
+        tagEl.appendChild(div);
+      });
+    }
+
+    function countFilesWithTag(tagKey) {
+      let count = 0;
+      Object.values(VFS).forEach(dir => {
+        dir.items.forEach(item => {
+          if (item.tags && item.tags.includes(tagKey)) count++;
+        });
+      });
+      return count;
+    }
+
+    function sidebarIcon(kind) {
+      if (kind === "search") return `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.5" stroke="#F74C00" stroke-width="1.4"/><path d="M10.5 10.5L14 14" stroke="#F74C00" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+      if (kind === "web") return `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.2"/><path d="M2.5 8h11M8 2.5c1.5 1.8 1.5 9.2 0 11" stroke="currentColor" stroke-width="1.1"/></svg>`;
+      if (kind === "home") return `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2.5 7.5L8 2.5l5.5 5v5.5a1 1 0 01-1 1h-9a1 1 0 01-1-1V7.5z" stroke="currentColor" stroke-width="1.3"/></svg>`;
+      if (kind === "archive") return `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="2.5" y="3" width="11" height="10" rx="1.8" stroke="#FF9F0A" stroke-width="1.3"/><path d="M6.5 3v10M6.5 6h3M6.5 9h3" stroke="#FF9F0A" stroke-width="1.3"/></svg>`;
+      return `<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M2 4.5A1.5 1.5 0 013.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0114 6v6a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 012 12V4.5z" stroke="#F74C00" stroke-width="1.3"/></svg>`;
+    }
+
+    // =========================================================
+    // VIEW (a): WEBPAGE RENDERING
+    // =========================================================
+    function openWebPage(url) {
+      const tab = getActiveTab();
+      tab.type = "web";
+      tab.url = url;
+      tab.title = WEB_PAGES[url]?.title || url;
+      if (tab.history[tab.historyIdx] !== url) {
+        tab.history = tab.history.slice(0, tab.historyIdx + 1);
+        tab.history.push(url);
+        tab.historyIdx = tab.history.length - 1;
+      }
+      renderAll();
+    }
+
+    function renderWebView() {
+      const tab = getActiveTab();
+      if (tab.type !== "web") return;
+      const page = WEB_PAGES[tab.url] || WEB_PAGES["https://rusty-browser.dev"];
+      const container = document.getElementById("webContent");
+
+      const pageKeys = Object.keys(WEB_PAGES);
+
+      container.innerHTML = `
+        <div class="web-container">
+          <div class="web-subnav">
+            <div class="web-site-brand">
+              <span style="width:10px;height:10px;border-radius:50%;background:linear-gradient(135deg,#CE422B,#F74C00);display:inline-block;"></span>
+              <span>${escapeHtml(page.siteName)}</span>
+            </div>
+            <div class="web-nav-links">
+              ${pageKeys.map(k => `
+                <button class="web-nav-pill ${k === tab.url ? "active" : ""}" onclick="openWebPage('${k}')">
+                  ${escapeHtml(WEB_PAGES[k].siteName)}
+                </button>
+              `).join("")}
+            </div>
+          </div>
+
+          <div class="web-hero">
+            <div>
+              <div class="web-kicker">${escapeHtml(page.kicker)}</div>
+              <h1>${escapeHtml(page.heading)}</h1>
+              <p>${escapeHtml(page.subtitle)}</p>
+              <div class="web-cta-row">
+                <button class="btn-rust" onclick="navigateToPath('~/Projekte/rusty-browser')">
+                  Im Datei-Explorer öffnen
+                </button>
+                <button class="btn-ghost" onclick="runSearch('rustyfiles')">
+                  Mit Rusty Suche suchen
+                </button>
+              </div>
+            </div>
+            <pre class="web-code-card">${page.code}</pre>
+          </div>
+
+          <div class="web-grid" id="webCardsGrid"></div>
+        </div>
+      `;
+
+      const grid = document.getElementById("webCardsGrid");
+      page.cards.forEach(c => {
+        const card = document.createElement("div");
+        card.className = "web-card";
+        card.innerHTML = `
+          <h3>${escapeHtml(c.title)}</h3>
+          <p>${escapeHtml(c.desc)}</p>
+          <div style="margin-top:auto;padding-top:8px;font-size:12px;font-weight:600;color:var(--rust-bright);">
+            ${escapeHtml(c.actionLabel)} →
+          </div>
+        `;
+        card.onclick = c.action;
+        grid.appendChild(card);
+      });
+    }
+
+    // =========================================================
+    // VIEW (b): FILE EXPLORER (rustyfiles)
+    // =========================================================
+    function navigateToPath(path, paneSide = null) {
+      const tab = getActiveTab();
+      tab.type = "files";
+      const side = paneSide || tab.activePane || "left";
+      tab.activePane = side;
+
+      if (side === "right") {
+        tab.rightPath = path;
+      } else {
+        tab.leftPath = path;
+      }
+
+      tab.title = pathBasename(path);
+      const dir = VFS[path];
+      if (dir && dir.items.length > 0) {
+        tab.selectedName = dir.items[0].name;
+      }
+
+      if (!tab.history) tab.history = [];
+      if (tab.history[tab.historyIdx] !== path) {
+        tab.history = tab.history.slice(0, tab.historyIdx + 1);
+        tab.history.push(path);
+        tab.historyIdx = tab.history.length - 1;
+      }
+
+      renderAll();
+    }
+
+    function selectFileByName(name) {
+      const tab = getActiveTab();
+      tab.selectedName = name;
+      renderFilesView();
+    }
+
+    function getItemsForPath(path, tab) {
+      if (state.activeTagFilter) {
+        const tagged = [];
+        Object.entries(VFS).forEach(([dirPath, dirObj]) => {
+          dirObj.items.forEach(item => {
+            if (item.tags && item.tags.includes(state.activeTagFilter)) {
+              tagged.push({ ...item, _origin: dirPath });
+            }
+          });
+        });
+        return sortItems(tagged, tab.sortKey, tab.sortAsc);
+      }
+
+      const dir = VFS[path];
+      if (!dir) return [];
+      return sortItems([...dir.items], tab.sortKey, tab.sortAsc);
+    }
+
+    function sortItems(items, key = "name", asc = true) {
+      return items.sort((a, b) => {
+        // Folders/archives first when sorting by name
+        if (key === "name") {
+          const aIsDir = a.kind === "folder" || a.kind === "archive";
+          const bIsDir = b.kind === "folder" || b.kind === "archive";
+          if (aIsDir !== bIsDir) return aIsDir ? -1 : 1;
+        }
+        let va = a[key] || "";
+        let vb = b[key] || "";
+        if (key === "size") {
+          va = parseSize(va);
+          vb = parseSize(vb);
+          return asc ? va - vb : vb - va;
+        }
+        return asc ? String(va).localeCompare(String(vb), "de") : String(vb).localeCompare(String(va), "de");
+      });
+    }
+
+    function parseSize(s) {
+      if (!s || s === "—") return -1;
+      const num = parseFloat(s.replace(",", "."));
+      if (s.includes("MB")) return num * 1024 * 1024;
+      if (s.includes("KB")) return num * 1024;
+      return num;
+    }
+
+    function renderFilesView() {
+      const tab = getActiveTab();
+      if (tab.type !== "files") return;
+
+      // Active tag filter indicator
+      const tagArea = document.getElementById("activeTagFilterArea");
+      if (state.activeTagFilter) {
+        const meta = TAG_META[state.activeTagFilter];
+        tagArea.innerHTML = `
+          <span class="filter-pill" onclick="state.activeTagFilter=null; renderAll();" title="Tag-Filter aufheben">
+            <span class="tag-dot" style="background:${meta.color}"></span>
+            Tag: ${meta.label} ×
+          </span>
+        `;
+      } else {
+        tagArea.innerHTML = "";
+      }
+
+      const panesContainer = document.getElementById("panesContainer");
+      panesContainer.innerHTML = "";
+
+      const sides = state.dualPane ? ["left", "right"] : ["left"];
+      sides.forEach(side => {
+        const path = side === "right" ? (tab.rightPath || "~/Downloads") : (tab.leftPath || "~");
+        const isFocused = (tab.activePane || "left") === side;
+        const paneEl = buildFilePane(tab, side, path, isFocused);
+        panesContainer.appendChild(paneEl);
+      });
+
+      renderPreviewPanel(tab);
+    }
+
+    function buildFilePane(tab, side, path, isFocused) {
+      const pane = document.createElement("div");
+      pane.className = "file-pane" + (isFocused ? " focused" : "");
+      pane.onclick = () => {
+        if (tab.activePane !== side) {
+          tab.activePane = side;
+          renderFilesView();
+          renderChromeState();
+          renderSidebar();
+        }
+      };
+
+      const dirInfo = VFS[path] || { branch: null, isArchive: false };
+      const items = getItemsForPath(path, tab);
+
+      // Build breadcrumbs
+      const crumbsHtml = buildBreadcrumbsHtml(path, side, state.activeTagFilter);
+
+      pane.innerHTML = `
+        <div class="pane-focus-bar"></div>
+        <div class="pane-header">
+          <div class="breadcrumbs">${crumbsHtml}</div>
+          ${dirInfo.branch ? `<span class="git-branch-pill">⎇ ${escapeHtml(dirInfo.branch)}</span>` : dirInfo.isArchive ? `<span class="git-branch-pill" style="color:var(--rust-bright);background:var(--rust-soft);">Archiv-Ordner</span>` : ""}
+        </div>
+        <div class="file-table-head">
+          <div class="sort-col ${tab.sortKey === 'name' ? 'active' : ''}" data-sort="name">Name ${sortArrow(tab, 'name')}</div>
+          <div>Tags</div>
+          <div class="sort-col ${tab.sortKey === 'git' ? 'active' : ''}" data-sort="git">Git-Status ${sortArrow(tab, 'git')}</div>
+          <div class="sort-col ${tab.sortKey === 'date' ? 'active' : ''}" data-sort="date">Datum ${sortArrow(tab, 'date')}</div>
+          <div class="sort-col cell-right ${tab.sortKey === 'size' ? 'active' : ''}" style="justify-content:flex-end;" data-sort="size">Größe ${sortArrow(tab, 'size')}</div>
+        </div>
+        <div class="file-list"></div>
+      `;
+
+      pane.querySelectorAll(".sort-col").forEach(col => {
+        col.onclick = (e) => {
+          e.stopPropagation();
+          const key = col.dataset.sort;
+          if (tab.sortKey === key) tab.sortAsc = !tab.sortAsc;
+          else { tab.sortKey = key; tab.sortAsc = true; }
+          renderFilesView();
+        };
+      });
+
+      pane.querySelectorAll(".crumb-btn[data-path]").forEach(btn => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          state.activeTagFilter = null;
+          navigateToPath(btn.dataset.path, side);
+        };
+      });
+
+      const listEl = pane.querySelector(".file-list");
+      items.forEach(item => {
+        const isSelected = isFocused && tab.selectedName === item.name;
+        const row = document.createElement("div");
+        row.className = "file-row" + (isSelected ? " selected" : "");
+
+        const tagsHtml = (item.tags || []).map(t =>
+          `<span class="tag-dot" title="${TAG_META[t]?.label || t}" style="background:${TAG_META[t]?.color || '#888'}"></span>`
+        ).join("");
+
+        const gitHtml = renderGitBadge(item.git);
+
+        row.innerHTML = `
+          <div class="file-name-cell">
+            ${fileIconSvg(item)}
+            <span class="file-name-text">${escapeHtml(item.name)}</span>
+            ${item.kind === "archive" ? `<span class="archive-chip">Archiv</span>` : ""}
+          </div>
+          <div class="row-tags">${tagsHtml || '<span style="color:var(--text-muted);font-size:11px;">—</span>'}</div>
+          <div>${gitHtml}</div>
+          <div class="cell-mono">${escapeHtml(item.date)}</div>
+          <div class="cell-mono cell-right">${escapeHtml(item.size)}</div>
+        `;
+
+        row.onclick = (e) => {
+          e.stopPropagation();
+          tab.activePane = side;
+          tab.selectedName = item.name;
+          if (item._origin) tab.selectedOrigin = item._origin;
+          else tab.selectedOrigin = null;
+          renderFilesView();
+          renderChromeState();
+        };
+
+        row.ondblclick = (e) => {
+          e.stopPropagation();
+          if (item.target && VFS[item.target]) {
+            state.activeTagFilter = null;
+            navigateToPath(item.target, side);
+          } else {
+            togglePreview(true);
+          }
+        };
+
+        listEl.appendChild(row);
+      });
+
+      return pane;
+    }
+
+    function sortArrow(tab, key) {
+      if (tab.sortKey !== key) return "";
+      return tab.sortAsc ? "↑" : "↓";
+    }
+
+    function buildBreadcrumbsHtml(path, side, activeTag) {
+      if (activeTag) {
+        const meta = TAG_META[activeTag];
+        return `<span class="crumb-btn current"><span class="tag-dot" style="background:${meta.color}"></span> Gefiltert nach Tag „${meta.label}“</span>`;
+      }
+      const parts = path.split("/");
+      let acc = "";
+      return parts.map((part, idx) => {
+        acc = idx === 0 ? part : acc + "/" + part;
+        const isLast = idx === parts.length - 1;
+        const isArchive = VFS[acc]?.isArchive;
+        const cls = "crumb-btn" + (isLast ? " current" : "") + (isArchive ? " archive-crumb" : "");
+        const sep = idx > 0 ? `<span class="crumb-sep">›</span>` : "";
+        return `${sep}<button class="${cls}" data-path="${escapeHtml(acc)}">${escapeHtml(part === "~" ? "Benutzer (~)" : part)}</button>`;
+      }).join("");
+    }
+
+    function renderGitBadge(git) {
+      if (!git) return `<span class="git-none">—</span>`;
+      const labels = { M: "M", A: "A", U: "U", C: "✓" };
+      const titles = { M: "Geändert (Modified)", A: "Hinzugefügt (Added)", U: "Unverfolgt (Untracked)", C: "Sauber (Clean)" };
+      return `<span class="git-badge git-${git}" title="${titles[git] || git}">${labels[git] || git}</span>`;
+    }
+
+    function fileIconSvg(item) {
+      if (item.kind === "folder") {
+        return `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" style="flex-shrink:0"><path d="M2 4.5A1.5 1.5 0 013.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0114 6v6a1.5 1.5 0 01-1.5 1.5h-9A1.5 1.5 0 012 12V4.5z" fill="rgba(247,76,0,0.22)" stroke="#F74C00" stroke-width="1.2"/></svg>`;
+      }
+      if (item.kind === "archive") {
+        return `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" style="flex-shrink:0"><rect x="2.5" y="2.5" width="11" height="11" rx="2" fill="rgba(255,159,10,0.18)" stroke="#FF9F0A" stroke-width="1.2"/><path d="M6.5 2.5v11M6.5 5.5h2.5M6.5 8.5h2.5" stroke="#FF9F0A" stroke-width="1.2"/></svg>`;
+      }
+      if (item.kind === "image") {
+        return `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" style="flex-shrink:0"><rect x="2" y="2.5" width="12" height="11" rx="2" fill="rgba(191,90,242,0.18)" stroke="#BF5AF2" stroke-width="1.2"/><circle cx="6" cy="6.2" r="1.2" fill="#BF5AF2"/><path d="M3.5 11.5l3-3 2 2 2-2.5 2 3.5" stroke="#BF5AF2" stroke-width="1.2" stroke-linecap="round"/></svg>`;
+      }
+      return `<svg width="16" height="16" viewBox="0 0 16 16" fill="none" style="flex-shrink:0"><path d="M4 2.5h5.2L12.5 5.8V13a1 1 0 01-1 1H4a1 1 0 01-1-1V3.5a1 1 0 011-1z" fill="rgba(255,255,255,0.05)" stroke="currentColor" stroke-width="1.2"/><path d="M9 2.5v3.5h3.5" stroke="currentColor" stroke-width="1.2"/></svg>`;
+    }
+
+    function renderPreviewPanel(tab) {
+      const body = document.getElementById("previewBody");
+      const activePath = tab.activePane === "right" ? tab.rightPath : tab.leftPath;
+      const items = getItemsForPath(activePath, tab);
+      const selected = items.find(i => i.name === tab.selectedName) || items[0];
+
+      if (!selected) {
+        body.innerHTML = `<div style="color:var(--text-muted);font-size:12.5px;">Keine Datei ausgewählt.</div>`;
+        return;
+      }
+
+      let previewHtml = "";
+      if (selected.preview === "SVG_PREVIEW") {
+        previewHtml = `
+          <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;padding:12px 0;">
+            <svg width="88" height="88" viewBox="0 0 32 32" fill="none">
+              <path d="M16 3l2.2 3.4 3.9-.8.6 3.9 3.8 1.2-1.2 3.8 2.9 2.6-2.6 2.9 1.2 3.8-3.8 1.2-.6 3.9-3.9-.8L16 29l-2.2-3.4-3.9.8-.6-3.9-3.8-1.2 1.2-3.8L3.8 16l2.6-2.9-1.2-3.8 3.8-1.2.6-3.9 3.9.8L16 3z" stroke="#F74C00" stroke-width="1.8" fill="rgba(247,76,0,0.12)"/>
+              <ellipse cx="16" cy="17.5" rx="6.2" ry="4.4" fill="#CE422B"/>
+              <path d="M10 13.5c-1.8-1.6-2.2-3.8-.8-4.7 1-.6 2.2.2 2.4 1.6" stroke="#F74C00" stroke-width="1.6" stroke-linecap="round"/>
+              <path d="M22 13.5c1.8-1.6 2.2-3.8.8-4.7-1-.6-2.2.2-2.4 1.6" stroke="#F74C00" stroke-width="1.6" stroke-linecap="round"/>
+              <circle cx="13.8" cy="16.4" r="0.8" fill="#18191D"/>
+              <circle cx="18.2" cy="16.4" r="0.8" fill="#18191D"/>
+            </svg>
+            <span style="font-size:11px;color:var(--text-muted);">Vektor-Vorschau · 32×32 ViewBox</span>
+          </div>
+        `;
+      } else if (selected.kind === "archive" && selected.target && VFS[selected.target]) {
+        const subItems = VFS[selected.target].items;
+        previewHtml = `<div style="margin-bottom:6px;color:var(--rust-bright);font-weight:600;">Archiv-Inhalt (${subItems.length} Einträge):</div>` +
+          subItems.map(s => `<div>• ${escapeHtml(s.name)} <span style="color:var(--text-muted)">(${escapeHtml(s.size)})</span></div>`).join("");
+      } else if (selected.kind === "folder" && selected.target && VFS[selected.target]) {
+        const subItems = VFS[selected.target].items;
+        previewHtml = `<div style="margin-bottom:6px;color:var(--text-primary);font-weight:600;">Ordner mit ${subItems.length} Objekten:</div>` +
+          subItems.slice(0, 6).map(s => `<div>📁 ${escapeHtml(s.name)}</div>`).join("");
+      } else {
+        previewHtml = `<pre style="white-space:pre-wrap;margin:0;">${selected.preview || "Keine Textvorschau verfügbar."}</pre>`;
+      }
+
+      const gitDesc = { M: "Geändert (Working Tree)", A: "Neu vorgemerkt (Staged)", U: "Unverfolgt (Untracked)", C: "Unverändert (Clean)" };
+
+      body.innerHTML = `
+        <div style="display:flex;align-items:center;gap:10px;">
+          ${fileIconSvg(selected)}
+          <div style="min-width:0;">
+            <div style="font-size:13.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(selected.name)}</div>
+            <div style="font-size:11px;color:var(--text-muted);">${selected.kind === "archive" ? "Archiv (wie Ordner)" : selected.kind === "folder" ? "Ordner" : "Datei"}</div>
+          </div>
+        </div>
+
+        <div class="preview-visual">${previewHtml}</div>
+
+        ${(selected.target && VFS[selected.target]) ? `
+          <button class="btn-rust" style="width:100%;justify-content:center;" onclick="state.activeTagFilter=null; navigateToPath('${escapeHtml(selected.target)}')">
+            ${selected.kind === "archive" ? "Archiv als Ordner öffnen" : "Ordner öffnen"}
+          </button>
+        ` : ""}
+
+        <div class="preview-meta-list">
+          <div class="preview-meta-row"><span class="preview-meta-key">Größe</span><span class="preview-meta-val">${escapeHtml(selected.size)}</span></div>
+          <div class="preview-meta-row"><span class="preview-meta-key">Geändert</span><span class="preview-meta-val">${escapeHtml(selected.date)}</span></div>
+          <div class="preview-meta-row"><span class="preview-meta-key">Git-Status</span><span class="preview-meta-val">${gitDesc[selected.git] || "Nicht versioniert"}</span></div>
+        </div>
+
+        <div>
+          <div class="sidebar-section-title" style="padding:0 0 6px;">Farb-Tags zuweisen</div>
+          <div class="tag-editor" id="previewTagEditor"></div>
+        </div>
+      `;
+
+      const tagEditor = document.getElementById("previewTagEditor");
+      Object.entries(TAG_META).forEach(([key, meta]) => {
+        const hasTag = (selected.tags || []).includes(key);
+        const btn = document.createElement("button");
+        btn.className = "tag-chip-btn" + (hasTag ? " active" : "");
+        btn.innerHTML = `<span class="tag-dot" style="background:${meta.color}"></span>${meta.label}`;
+        btn.onclick = () => {
+          toggleTagOnItem(selected, key);
+        };
+        tagEditor.appendChild(btn);
+      });
+    }
+
+    function toggleTagOnItem(itemRef, tagKey) {
+      // Find real item in VFS so changes persist
+      Object.values(VFS).forEach(dir => {
+        const real = dir.items.find(i => i.id === itemRef.id);
+        if (real) {
+          if (!real.tags) real.tags = [];
+          const idx = real.tags.indexOf(tagKey);
+          if (idx >= 0) real.tags.splice(idx, 1);
+          else real.tags.push(tagKey);
+        }
+      });
+      renderSidebar();
+      renderFilesView();
+    }
+
+    function togglePreview(force) {
+      state.previewOpen = typeof force === "boolean" ? force : !state.previewOpen;
+      renderChromeState();
+    }
+
+    // =========================================================
+    // VIEW (c): SEARCH ENGINE RENDERING
+    // =========================================================
+    function runSearch(query) {
+      const tab = getActiveTab();
+      tab.type = "search";
+      tab.query = query.trim() || "rustyfiles";
+      tab.title = "Suche: " + tab.query;
+      const url = "rusty://search?q=" + encodeURIComponent(tab.query);
+      if (tab.history[tab.historyIdx] !== url) {
+        tab.history = tab.history.slice(0, tab.historyIdx + 1);
+        tab.history.push(url);
+        tab.historyIdx = tab.history.length - 1;
+      }
+      renderAll();
+    }
+
+    function runSearchFromPage() {
+      const q = document.getElementById("searchPageInput").value;
+      runSearch(q);
+    }
+
+    function renderSearchView() {
+      const tab = getActiveTab();
+      if (tab.type !== "search") return;
+
+      const q = (tab.query || "rustyfiles").trim();
+      const qLower = q.toLowerCase();
+      document.getElementById("searchPageInput").value = q;
+
+      const filters = [
+        { id: "all", label: "Alle" },
+        { id: "web", label: "Web" },
+        { id: "local", label: "Dateien & Ordner" },
+        { id: "archive", label: "Archive" }
+      ];
+
+      const filterGroup = document.getElementById("searchFilterGroup");
+      filterGroup.innerHTML = filters.map(f => `
+        <button class="web-nav-pill ${state.searchFilter === f.id ? "active" : ""}"
+                onclick="state.searchFilter='${f.id}'; renderSearchView();">${f.label}</button>
+      `).join("");
+
+      let matches = SEARCH_INDEX.filter(item => {
+        if (state.searchFilter !== "all" && item.kind !== state.searchFilter) return false;
+        const hay = (item.title + " " + item.snippet + " " + item.source + " " + item.keywords.join(" ")).toLowerCase();
+        return hay.includes(qLower) || qLower.split(/\s+/).some(term => term.length > 1 && hay.includes(term));
+      });
+
+      if (matches.length === 0) {
+        matches = SEARCH_INDEX.filter(item => state.searchFilter === "all" || item.kind === state.searchFilter).slice(0, 4);
+      }
+
+      document.getElementById("searchStats").textContent = `${matches.length} Treffer · 9,4 ms (Lokal + Web)`;
+
+      const listEl = document.getElementById("searchResultsList");
+      listEl.innerHTML = "";
+      matches.forEach(hit => {
+        const card = document.createElement("div");
+        card.className = "result-card";
+        card.innerHTML = `
+          <div class="result-source-row">
+            <span class="result-kind-badge ${hit.kind === 'local' ? 'local' : hit.kind === 'archive' ? 'archive' : ''}">${escapeHtml(hit.badge)}</span>
+            <span>${escapeHtml(hit.source)}</span>
+          </div>
+          <div class="result-title">${escapeHtml(hit.title)}</div>
+          <div class="result-snippet">${escapeHtml(hit.snippet)}</div>
+        `;
+        card.onclick = hit.action;
+        listEl.appendChild(card);
+      });
+
+      // Instant Answer Crate/Project Box
+      const box = document.getElementById("searchInstantBox");
+      box.innerHTML = `
+        <div style="display:flex;align-items:center;justify-content:space-between;">
+          <span style="font-size:11px;font-weight:700;color:var(--rust-bright);text-transform:uppercase;">Sofortantwort · Lokaler Index</span>
+          <span class="git-badge git-A">v0.4.2</span>
+        </div>
+        <div style="font-size:17px;font-weight:700;letter-spacing:-0.015em;">rustyfiles &amp; Rusty Engine</div>
+        <p style="font-size:12.5px;line-height:1.5;color:var(--text-secondary);">
+          Direkt integriert im Rusty-Browser: Indiziert lokale Repositories, Git-Status, macOS-Farb-Tags sowie komprimierte <code style="font-family:var(--font-mono);">.zip</code>- und <code style="font-family:var(--font-mono);">.tar.gz</code>-Archive.
+        </p>
+        <pre class="web-code-card" style="padding:10px 12px;">rustyfiles = "0.4.2"
+# Lokaler Pfad: ~/Projekte/rustyfiles</pre>
+        <div style="display:flex;gap:8px;">
+          <button class="btn-rust" style="flex:1;justify-content:center;" onclick="navigateToPath('~/Projekte/rustyfiles')">Ordner öffnen</button>
+          <button class="btn-ghost" style="flex:1;justify-content:center;" onclick="openWebPage('https://crates.io/crates/rustyfiles')">crates.io</button>
+        </div>
+      `;
+    }
+
+    // =========================================================
+    // OMNIBOX INTELLIGENT ROUTING & AUTOCOMPLETE
+    // =========================================================
+    function handleOmniboxSubmit(val) {
+      const text = val.trim();
+      if (!text) return;
+
+      if (text.startsWith("~") || text.startsWith("/")) {
+        if (VFS[text]) {
+          navigateToPath(text);
+        } else {
+          toast("Pfad im Entwurf auf ~/Projekte/rusty-browser umgeleitet");
+          navigateToPath("~/Projekte/rusty-browser");
+        }
+        return;
+      }
+
+      if (text.startsWith("http://") || text.startsWith("https://") || text.includes(".dev") || text.includes(".org") || text.includes(".io")) {
+        const normalized = text.startsWith("http") ? text : "https://" + text;
+        const matchedKey = Object.keys(WEB_PAGES).find(k => normalized.startsWith(k));
+        openWebPage(matchedKey || "https://rusty-browser.dev");
+        return;
+      }
+
+      runSearch(text);
+    }
+
+    function renderOmniboxSuggestions(query) {
+      const dd = document.getElementById("omniboxDropdown");
+      const q = query.trim().toLowerCase();
+
+      const suggestions = [
+        { icon: "🌐", label: "https://rusty-browser.dev", sub: "Webseite", action: () => openWebPage("https://rusty-browser.dev") },
+        { icon: "🦀", label: "https://doc.rust-lang.org/book", sub: "Rust Doku", action: () => openWebPage("https://doc.rust-lang.org/book") },
+        { icon: "📁", label: "~/Projekte/rusty-browser", sub: "Ordner (Git: main)", action: () => navigateToPath("~/Projekte/rusty-browser") },
+        { icon: "📦", label: "~/Projekte/rusty-browser/rusty-0.9.4-macos.tar.gz", sub: "Archiv wie Ordner", action: () => navigateToPath("~/Projekte/rusty-browser/rusty-0.9.4-macos.tar.gz") },
+        { icon: "🔍", label: q ? `Mit Rusty Suche nach „${query}“ suchen` : "Rusty Suche öffnen", sub: "Suche", action: () => runSearch(query || "rustyfiles") }
+      ];
+
+      const filtered = q
+        ? suggestions.filter(s => s.label.toLowerCase().includes(q) || s.sub.includes("Suche"))
+        : suggestions;
+
+      dd.innerHTML = "";
+      filtered.forEach(s => {
+        const row = document.createElement("div");
+        row.className = "omni-item";
+        row.innerHTML = `<span>${s.icon}</span><span>${escapeHtml(s.label)}</span><span class="omni-item-sub">${escapeHtml(s.sub)}</span>`;
+        row.onmousedown = (e) => {
+          e.preventDefault();
+          dd.classList.remove("open");
+          s.action();
+        };
+        dd.appendChild(row);
+      });
+    }
+
+    // =========================================================
+    // STATUS BAR, THEME, TOAST & KEYBOARD
+    // =========================================================
+    function renderStatusBar() {
+      const tab = getActiveTab();
+      const left = document.getElementById("statusLeft");
+      if (tab.type === "web") {
+        left.textContent = `Verbunden · ${tab.url}`;
+      } else if (tab.type === "files") {
+        const activePath = tab.activePane === "right" ? tab.rightPath : tab.leftPath;
+        const items = getItemsForPath(activePath, tab);
+        left.textContent = `${items.length} Objekte · ${activePath}${state.dualPane ? " · Doppelansicht aktiv" : ""}`;
+      } else {
+        left.textContent = `Rusty Suche · Hybrid-Index (Lokal & Web)`;
+      }
+    }
+
+    function renderTheme() {
+      document.documentElement.setAttribute("data-theme", state.theme);
+      const isDark = state.theme === "dark";
+      document.getElementById("themeLabel").textContent = isDark ? "Dunkel" : "Hell";
+      document.getElementById("themeIcon").innerHTML = isDark
+        ? `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M13.5 9.8A5.5 5.5 0 016.2 2.5a5.5 5.5 0 107.3 7.3z" stroke="#F74C00" stroke-width="1.4" stroke-linejoin="round"/></svg>`
+        : `<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="3" stroke="#CE422B" stroke-width="1.4"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke="#CE422B" stroke-width="1.4" stroke-linecap="round"/></svg>`;
+    }
+
+    function renderAll() {
+      renderTheme();
+      renderTabs();
+      renderChromeState();
+      renderSidebar();
+      renderWebView();
+      renderFilesView();
+      renderSearchView();
+      renderStatusBar();
+    }
+
+    function pathBasename(p) {
+      if (p === "~") return "Benutzer (~)";
+      const parts = p.split("/");
+      return parts[parts.length - 1] || p;
+    }
+
+    function escapeHtml(str) {
+      return String(str).replace(/[&<>"']/g, s => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[s]));
+    }
+
+    function toast(msg) {
+      document.getElementById("statusLeft").textContent = msg;
+    }
+
+    // Event Wiring
+    document.getElementById("newTabBtn").onclick = () => openSpecialTab("search");
+
+    document.getElementById("sidebarToggleBtn").onclick = () => {
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      document.getElementById("sidebar").classList.toggle("collapsed", state.sidebarCollapsed);
+    };
+
+    document.getElementById("themeToggleBtn").onclick = () => {
+      state.theme = state.theme === "dark" ? "light" : "dark";
+      renderTheme();
+    };
+
+    document.getElementById("dualPaneBtn").onclick = () => {
+      state.dualPane = !state.dualPane;
+      renderAll();
+    };
+
+    document.getElementById("previewToggleBtn").onclick = () => {
+      togglePreview();
+    };
+
+    document.getElementById("upDirBtn").onclick = () => {
+      const tab = getActiveTab();
+      const side = tab.activePane || "left";
+      const cur = side === "right" ? tab.rightPath : tab.leftPath;
+      if (cur === "~") return;
+      const parent = cur.split("/").slice(0, -1).join("/") || "~";
+      if (VFS[parent]) navigateToPath(parent, side);
+    };
+
+    document.getElementById("backBtn").onclick = () => {
+      const tab = getActiveTab();
+      if (tab.historyIdx > 0) {
+        tab.historyIdx--;
+        const target = tab.history[tab.historyIdx];
+        applyHistoryEntry(tab, target);
+      }
+    };
+
+    document.getElementById("forwardBtn").onclick = () => {
+      const tab = getActiveTab();
+      if (tab.historyIdx < tab.history.length - 1) {
+        tab.historyIdx++;
+        const target = tab.history[tab.historyIdx];
+        applyHistoryEntry(tab, target);
+      }
+    };
+
+    function applyHistoryEntry(tab, target) {
+      if (target.startsWith("http")) {
+        tab.type = "web";
+        tab.url = target;
+        tab.title = WEB_PAGES[target]?.title || target;
+      } else if (target.startsWith("rusty://search")) {
+        tab.type = "search";
+        tab.query = decodeURIComponent(target.split("q=")[1] || "rustyfiles");
+        tab.title = "Suche: " + tab.query;
+      } else if (VFS[target]) {
+        tab.type = "files";
+        if (tab.activePane === "right") tab.rightPath = target;
+        else tab.leftPath = target;
+        tab.title = pathBasename(target);
+      }
+      renderAll();
+    }
+
+    const omniInput = document.getElementById("omniboxInput");
+    const omniDropdown = document.getElementById("omniboxDropdown");
+
+    omniInput.addEventListener("focus", () => {
+      omniInput.select();
+      renderOmniboxSuggestions("");
+      omniDropdown.classList.add("open");
+    });
+
+    omniInput.addEventListener("input", (e) => {
+      renderOmniboxSuggestions(e.target.value);
+    });
+
+    omniInput.addEventListener("blur", () => {
+      setTimeout(() => omniDropdown.classList.remove("open"), 120);
+    });
+
+    omniInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        omniDropdown.classList.remove("open");
+        omniInput.blur();
+        handleOmniboxSubmit(omniInput.value);
+      } else if (e.key === "Escape") {
+        omniDropdown.classList.remove("open");
+        omniInput.blur();
+      }
+    });
+
+    document.getElementById("searchPageInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") runSearchFromPage();
+    });
+
+    // Global Keyboard Shortcuts (Spacebar = Quick Look Preview, Cmd+L = Omnibox, Arrows in Explorer)
+    document.addEventListener("keydown", (e) => {
+      const tag = document.activeElement.tagName;
+      const isTyping = tag === "INPUT" || tag === "TEXTAREA";
+
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "l") {
+        e.preventDefault();
+        omniInput.focus();
+        return;
+      }
+
+      if (isTyping) return;
+
+      const tab = getActiveTab();
+      if (tab.type === "files") {
+        if (e.code === "Space") {
+          e.preventDefault();
+          togglePreview();
+          return;
+        }
+        const side = tab.activePane || "left";
+        const path = side === "right" ? tab.rightPath : tab.leftPath;
+        const items = getItemsForPath(path, tab);
+        if (!items.length) return;
+
+        const curIdx = items.findIndex(i => i.name === tab.selectedName);
+        if (e.key === "ArrowDown") {
+          e.preventDefault();
+          tab.selectedName = items[Math.min(items.length - 1, Math.max(0, curIdx + 1))].name;
+          renderFilesView();
+        } else if (e.key === "ArrowUp") {
+          e.preventDefault();
+          tab.selectedName = items[Math.max(0, curIdx - 1)].name;
+          renderFilesView();
+        } else if (e.key === "Enter") {
+          const item = items[Math.max(0, curIdx)];
+          if (item && item.target && VFS[item.target]) {
+            state.activeTagFilter = null;
+            navigateToPath(item.target, side);
+          }
+        }
+      }
+    });
+
+    // Initial render
+    renderAll();
+  </script>
+</body>
+</html>

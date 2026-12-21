@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/rusty"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/gigafrosxh/research"
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true
+
+[profile.dev.package."*"]
+opt-level = 2

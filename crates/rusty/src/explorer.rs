@@ -1,0 +1,756 @@
+//! Datei-Explorer.
+//!
+//! Grundregel nach dem Vorbild von rustyfiles: Die Oberfläche wartet nie auf
+//! die Festplatte. Ordner werden in einem eigenen Thread gelesen und das
+//! Ergebnis per Kanal abgeholt.
+
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Instant, SystemTime};
+
+use eframe::egui::{self, Color32, RichText};
+use egui_extras::{Column, TableBuilder};
+use egui_phosphor::regular as icon;
+
+use crate::{git, theme};
+
+/// Ein Eintrag in einem Ordner.
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub hidden: bool,
+    /// Git-Status wie bei `git status --short`, z. B. `M`, `A` oder `?`.
+    pub git: Option<char>,
+}
+
+/// Ergebnis eines Lesevorgangs im Hintergrund.
+struct Listing {
+    path: PathBuf,
+    entries: Result<Vec<Entry>, String>,
+    branch: Option<String>,
+    took_ms: u128,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortBy {
+    Name,
+    Size,
+    Modified,
+}
+
+/// Ein Tab mit einem Ordner.
+pub struct ExplorerTab {
+    pub path: PathBuf,
+    entries: Vec<Entry>,
+    error: Option<String>,
+    branch: Option<String>,
+    loading: Option<Receiver<Listing>>,
+    took_ms: u128,
+    selected: Option<usize>,
+    filter: String,
+    show_hidden: bool,
+    sort_by: SortBy,
+    sort_desc: bool,
+    history: Vec<PathBuf>,
+    future: Vec<PathBuf>,
+    preview: Option<Preview>,
+}
+
+/// Inhalt des Vorschau-Panels (Leertaste, wie Quick Look).
+struct Preview {
+    entry: Entry,
+    text: Result<String, String>,
+}
+
+impl ExplorerTab {
+    pub fn new(ctx: &egui::Context, path: PathBuf) -> Self {
+        let mut tab = Self {
+            path: path.clone(),
+            entries: Vec::new(),
+            error: None,
+            branch: None,
+            loading: None,
+            took_ms: 0,
+            selected: None,
+            filter: String::new(),
+            show_hidden: false,
+            sort_by: SortBy::Name,
+            sort_desc: false,
+            history: Vec::new(),
+            future: Vec::new(),
+            preview: None,
+        };
+        tab.load(ctx, path);
+        tab
+    }
+
+    pub fn title(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+
+    /// Wechselt in einen Ordner und merkt sich den alten für „Zurück“.
+    pub fn navigate(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if path != self.path {
+            self.history.push(self.path.clone());
+            self.future.clear();
+        }
+        self.load(ctx, path);
+    }
+
+    pub fn back(&mut self, ctx: &egui::Context) {
+        if let Some(prev) = self.history.pop() {
+            self.future.push(self.path.clone());
+            self.load(ctx, prev);
+        }
+    }
+
+    pub fn forward(&mut self, ctx: &egui::Context) {
+        if let Some(next) = self.future.pop() {
+            self.history.push(self.path.clone());
+            self.load(ctx, next);
+        }
+    }
+
+    pub fn up(&mut self, ctx: &egui::Context) {
+        if let Some(parent) = self.path.parent().map(Path::to_path_buf) {
+            self.navigate(ctx, parent);
+        }
+    }
+
+    pub fn reload(&mut self, ctx: &egui::Context) {
+        self.load(ctx, self.path.clone());
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        !self.history.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.future.is_empty()
+    }
+
+    fn load(&mut self, ctx: &egui::Context, path: PathBuf) {
+        self.path = path.clone();
+        self.selected = None;
+        self.preview = None;
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let mut entries = read_dir(&path);
+            let branch = match &mut entries {
+                Ok(list) => git::annotate(&path, list),
+                Err(_) => None,
+            };
+            let _ = tx.send(Listing {
+                path,
+                entries,
+                branch,
+                took_ms: start.elapsed().as_millis(),
+            });
+            ctx.request_repaint();
+        });
+        self.loading = Some(rx);
+    }
+
+    fn poll(&mut self) {
+        let Some(rx) = &self.loading else { return };
+        if let Ok(listing) = rx.try_recv() {
+            self.loading = None;
+            if listing.path != self.path {
+                return;
+            }
+            self.took_ms = listing.took_ms;
+            self.branch = listing.branch;
+            match listing.entries {
+                Ok(entries) => {
+                    self.entries = entries;
+                    self.error = None;
+                }
+                Err(err) => {
+                    self.entries.clear();
+                    self.error = Some(err);
+                }
+            }
+            self.sort();
+        }
+    }
+
+    fn sort(&mut self) {
+        let by = self.sort_by;
+        let desc = self.sort_desc;
+        self.entries.sort_by(|a, b| {
+            // Ordner immer zuerst, wie im Finder mit „Ordner oben“.
+            let dirs = b.is_dir.cmp(&a.is_dir);
+            if dirs != Ordering::Equal {
+                return dirs;
+            }
+            let ord = match by {
+                SortBy::Name => natural_cmp(&a.name, &b.name),
+                SortBy::Size => a.size.cmp(&b.size),
+                SortBy::Modified => a.modified.cmp(&b.modified),
+            };
+            if desc { ord.reverse() } else { ord }
+        });
+    }
+
+    fn visible(&self) -> Vec<usize> {
+        let needle = self.filter.to_lowercase();
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| self.show_hidden || !e.hidden)
+            .filter(|(_, e)| needle.is_empty() || e.name.to_lowercase().contains(&needle))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Zeigt den Ordner mit Kopfzeile, Tabelle und optionaler Vorschau.
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        self.poll();
+        let ctx = ui.ctx().clone();
+
+        // Kopfzeile: Ordnername, Git-Branch, Filter und Ansichten.
+        let mut toggle_preview = false;
+        egui::Frame::new()
+            .inner_margin(egui::Margin {
+                left: 24,
+                right: 16,
+                top: 14,
+                bottom: 10,
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(self.title()).size(24.0).strong());
+                    if let Some(branch) = &self.branch {
+                        egui::Frame::new()
+                            .stroke(egui::Stroke::new(1.0, theme::HAIRLINE))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("{}  {branch}", icon::GIT_BRANCH))
+                                        .small()
+                                        .color(theme::TEXT_DIM),
+                                );
+                            });
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let preview = ui
+                            .add(
+                                egui::Button::new(RichText::new(icon::SQUARE_HALF).size(17.0))
+                                    .selected(self.preview.is_some())
+                                    .min_size(egui::vec2(30.0, 28.0)),
+                            )
+                            .on_hover_text("Vorschau (Leertaste)");
+                        if preview.clicked() {
+                            toggle_preview = true;
+                        }
+                        ui.add(
+                            egui::Button::new(RichText::new(icon::EYE_SLASH).size(17.0))
+                                .selected(self.show_hidden)
+                                .min_size(egui::vec2(30.0, 28.0)),
+                        )
+                        .on_hover_text("Versteckte Dateien anzeigen")
+                        .clicked()
+                        .then(|| self.show_hidden = !self.show_hidden);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.filter)
+                                .hint_text(format!("{}  Filtern", icon::MAGNIFYING_GLASS))
+                                .desired_width(180.0),
+                        );
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    self.breadcrumbs(ui);
+                });
+            });
+
+        let visible = self.visible();
+        let mut open: Option<usize> = None;
+
+        // Tastatur: Pfeile wählen, Enter öffnet, Leertaste zeigt Vorschau.
+        if !ctx.egui_wants_keyboard_input() {
+            ui.input(|i| {
+                if i.key_pressed(egui::Key::ArrowDown) {
+                    self.selected = next_in(&visible, self.selected, 1);
+                }
+                if i.key_pressed(egui::Key::ArrowUp) {
+                    self.selected = next_in(&visible, self.selected, -1);
+                }
+                if i.key_pressed(egui::Key::Enter) {
+                    open = self.selected;
+                }
+                if i.key_pressed(egui::Key::Space) {
+                    toggle_preview = true;
+                }
+                if i.modifiers.command && i.key_pressed(egui::Key::ArrowUp) {
+                    self.selected = None;
+                }
+            });
+        }
+
+        let preview_open = self.preview.is_some();
+        if preview_open {
+            egui::Panel::right("explorer-preview")
+                .resizable(true)
+                .default_size(320.0)
+                .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(12.0))
+                .show(ui, |ui| self.preview_ui(ui));
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new())
+            .show(ui, |ui| {
+                if let Some(err) = &self.error {
+                    ui.add_space(24.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(RichText::new("Ordner kann nicht gelesen werden").strong());
+                        ui.label(RichText::new(err).color(theme::TEXT_DIM));
+                    });
+                    return;
+                }
+                self.table(ui, &visible, &mut open);
+            });
+
+        if let Some(index) = open {
+            let entry = self.entries[index].clone();
+            if entry.is_dir {
+                self.navigate(&ctx, entry.path);
+            } else if let Err(err) = open::that_detached(&entry.path) {
+                self.error = Some(format!("{}: {err}", entry.path.display()));
+            }
+        }
+        if toggle_preview {
+            self.toggle_preview();
+        }
+    }
+
+    pub fn status_text(&self) -> String {
+        let visible = self.visible().len();
+        if self.loading.is_some() {
+            "Lädt…".to_owned()
+        } else {
+            format!("{visible} Objekte · gelesen in {} ms", self.took_ms)
+        }
+    }
+
+    fn breadcrumbs(&mut self, ui: &mut egui::Ui) {
+        let mut target = None;
+        let parts: Vec<PathBuf> = self.path.ancestors().map(Path::to_path_buf).collect();
+        for (i, part) in parts.iter().rev().enumerate() {
+            let name = part
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| part.display().to_string());
+            if i > 0 {
+                ui.label(
+                    RichText::new(icon::CARET_RIGHT)
+                        .small()
+                        .color(theme::TEXT_DIM),
+                );
+            }
+            let is_last = i + 1 == parts.len();
+            let text = if is_last {
+                RichText::new(name).strong()
+            } else {
+                RichText::new(name).color(theme::TEXT_DIM)
+            };
+            if ui.add(egui::Button::new(text).frame(false)).clicked() {
+                target = Some(part.clone());
+            }
+        }
+        if let Some(target) = target {
+            let ctx = ui.ctx().clone();
+            self.navigate(&ctx, target);
+        }
+    }
+
+    fn table(&mut self, ui: &mut egui::Ui, visible: &[usize], open: &mut Option<usize>) {
+        let row_height = 34.0;
+        let mut resort = None;
+        TableBuilder::new(ui)
+            .striped(true)
+            .sense(egui::Sense::click())
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+            .column(Column::remainder().at_least(220.0).clip(true))
+            .column(Column::exact(100.0))
+            .column(Column::exact(150.0))
+            .column(Column::exact(56.0))
+            .header(22.0, |mut header| {
+                for (label, by) in [
+                    ("Name", Some(SortBy::Name)),
+                    ("Größe", Some(SortBy::Size)),
+                    ("Geändert", Some(SortBy::Modified)),
+                    ("Git", None),
+                ] {
+                    header.col(|ui| {
+                        let mut text = label.to_owned();
+                        if by == Some(self.sort_by) {
+                            text.push_str(if self.sort_desc { " ↓" } else { " ↑" });
+                        }
+                        let button =
+                            egui::Button::new(RichText::new(text).color(theme::TEXT_DIM).small())
+                                .frame(false);
+                        if ui.add(button).clicked() {
+                            if let Some(by) = by {
+                                resort = Some(by);
+                            }
+                        }
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(row_height, visible.len(), |mut row| {
+                    let index = visible[row.index()];
+                    let entry = &self.entries[index];
+                    row.set_selected(self.selected == Some(index));
+                    row.col(|ui| {
+                        let (glyph, color) = file_icon(entry);
+                        let name = if entry.hidden {
+                            RichText::new(&entry.name).color(theme::TEXT_DIM)
+                        } else {
+                            RichText::new(&entry.name).size(14.0)
+                        };
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(glyph).size(18.0).color(color));
+                        ui.add(egui::Label::new(name).truncate().selectable(false));
+                    });
+                    row.col(|ui| {
+                        let text = if entry.is_dir {
+                            "–".to_owned()
+                        } else {
+                            format_size(entry.size)
+                        };
+                        ui.label(RichText::new(text).color(theme::TEXT_DIM));
+                    });
+                    row.col(|ui| {
+                        ui.label(RichText::new(format_time(entry.modified)).color(theme::TEXT_DIM));
+                    });
+                    row.col(|ui| {
+                        let (text, color) = match entry.git {
+                            Some('M') => ("M", theme::AMBER),
+                            Some('A') => ("A", theme::GREEN),
+                            Some('D') => ("D", Color32::from_rgb(0xEF, 0x55, 0x50)),
+                            Some('?') => ("?", Color32::from_rgb(0x7A, 0x9C, 0xF0)),
+                            Some('R') => ("R", theme::VIOLET),
+                            Some(_) => ("•", theme::AMBER),
+                            None => ("–", theme::TEXT_DIM),
+                        };
+                        ui.label(RichText::new(text).monospace().strong().color(color));
+                    });
+                    let response = row.response();
+                    if response.clicked() {
+                        self.selected = Some(index);
+                    }
+                    if response.double_clicked() {
+                        *open = Some(index);
+                    }
+                });
+            });
+        if let Some(by) = resort {
+            if self.sort_by == by {
+                self.sort_desc = !self.sort_desc;
+            } else {
+                self.sort_by = by;
+                self.sort_desc = false;
+            }
+            self.sort();
+        }
+    }
+
+    fn toggle_preview(&mut self) {
+        if self.preview.is_some() {
+            self.preview = None;
+            return;
+        }
+        let Some(index) = self.selected else { return };
+        let entry = &self.entries[index];
+        let text = if entry.is_dir {
+            Ok(format!("Ordner: {}", entry.path.display()))
+        } else {
+            read_preview(&entry.path)
+        };
+        self.preview = Some(Preview {
+            entry: entry.clone(),
+            text,
+        });
+    }
+
+    fn preview_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(preview) = &self.preview else { return };
+        let entry = &preview.entry;
+        ui.label(RichText::new("Vorschau").color(theme::TEXT_DIM));
+        ui.add_space(6.0);
+        let (glyph, color) = file_icon(entry);
+        ui.label(RichText::new(glyph).size(48.0).color(color));
+        ui.label(RichText::new(&entry.name).strong().size(17.0));
+        let size = if entry.is_dir {
+            String::new()
+        } else {
+            format!(" · {}", format_size(entry.size))
+        };
+        ui.label(RichText::new(format!("{}{size}", kind(entry))).color(theme::TEXT_DIM));
+        ui.add_space(8.0);
+        ui.separator();
+        ui.label(RichText::new("Informationen").strong());
+        egui::Grid::new("preview-info")
+            .num_columns(2)
+            .spacing([16.0, 4.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Geändert").color(theme::TEXT_DIM));
+                ui.label(format_time(entry.modified));
+                ui.end_row();
+                ui.label(RichText::new("Ort").color(theme::TEXT_DIM));
+                ui.add(
+                    egui::Label::new(
+                        entry
+                            .path
+                            .parent()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_default(),
+                    )
+                    .truncate(),
+                );
+                ui.end_row();
+                if let Some(g) = entry.git {
+                    ui.label(RichText::new("Git").color(theme::TEXT_DIM));
+                    ui.label(git::describe(g));
+                    ui.end_row();
+                }
+            });
+        ui.separator();
+        egui::ScrollArea::both().show(ui, |ui| match &preview.text {
+            Ok(text) => {
+                ui.add(egui::Label::new(RichText::new(text).monospace()).selectable(true));
+            }
+            Err(err) => {
+                ui.label(RichText::new(err).color(theme::TEXT_DIM));
+            }
+        });
+    }
+}
+
+fn next_in(visible: &[usize], current: Option<usize>, step: isize) -> Option<usize> {
+    if visible.is_empty() {
+        return None;
+    }
+    let pos = current.and_then(|c| visible.iter().position(|&v| v == c));
+    let next = match pos {
+        None => 0,
+        Some(p) => (p as isize + step).clamp(0, visible.len() as isize - 1) as usize,
+    };
+    Some(visible[next])
+}
+
+/// Liest einen Ordner. Läuft im Hintergrund-Thread.
+pub fn read_dir(path: &Path) -> Result<Vec<Entry>, String> {
+    let iter = std::fs::read_dir(path).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for item in iter.flatten() {
+        let name = item.file_name().to_string_lossy().into_owned();
+        let meta = item.metadata().ok();
+        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+        out.push(Entry {
+            hidden: name.starts_with('.'),
+            size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+            modified: meta.as_ref().and_then(|m| m.modified().ok()),
+            path: item.path(),
+            name,
+            is_dir,
+            git: None,
+        });
+    }
+    Ok(out)
+}
+
+fn read_preview(path: &Path) -> Result<String, String> {
+    use std::io::Read;
+    const LIMIT: usize = 64 * 1024;
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut buf = vec![0u8; LIMIT];
+    let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+    buf.truncate(n);
+    if buf.contains(&0) {
+        return Err("Keine Textvorschau für dieses Dateiformat (kommt später).".to_owned());
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Vergleicht Namen so, dass „Datei 2“ vor „Datei 10“ kommt.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (mut a, mut b) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (a.peek().copied(), b.peek().copied()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
+                let take = |it: &mut std::iter::Peekable<std::str::Chars>| {
+                    let mut n = String::new();
+                    while let Some(c) = it.peek().copied().filter(char::is_ascii_digit) {
+                        n.push(c);
+                        it.next();
+                    }
+                    n
+                };
+                let (na, nb) = (take(&mut a), take(&mut b));
+                let ord = na
+                    .trim_start_matches('0')
+                    .len()
+                    .cmp(&nb.trim_start_matches('0').len())
+                    .then_with(|| na.trim_start_matches('0').cmp(nb.trim_start_matches('0')));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(x), Some(y)) => {
+                let ord = x.to_lowercase().cmp(y.to_lowercase());
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                a.next();
+                b.next();
+            }
+        }
+    }
+}
+
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < UNITS.len() - 1 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit]).replace('.', ",")
+    }
+}
+
+fn format_time(time: Option<SystemTime>) -> String {
+    let Some(time) = time else {
+        return "–".to_owned();
+    };
+    let Ok(age) = SystemTime::now().duration_since(time) else {
+        return "gerade eben".to_owned();
+    };
+    let secs = age.as_secs();
+    match secs {
+        0..=59 => "gerade eben".to_owned(),
+        60..=3599 => format!("vor {} Min.", secs / 60),
+        3600..=86_399 => format!("vor {} Std.", secs / 3600),
+        86_400..=2_591_999 => format!("vor {} Tagen", secs / 86_400),
+        _ => format!("vor {} Monaten", secs / 2_592_000),
+    }
+}
+
+fn extension(name: &str) -> String {
+    Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+fn kind(entry: &Entry) -> String {
+    if entry.is_dir {
+        return "Ordner".to_owned();
+    }
+    match extension(&entry.name).as_str() {
+        "" => "Datei".to_owned(),
+        "rs" => "Rust-Quelltext".to_owned(),
+        "md" => "Markdown".to_owned(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" => "Bild".to_owned(),
+        "zip" | "7z" | "rar" | "tar" | "gz" | "zst" | "iso" => "Archiv".to_owned(),
+        "pdf" => "PDF-Dokument".to_owned(),
+        ext => format!("{}-Datei", ext.to_uppercase()),
+    }
+}
+
+fn file_icon(entry: &Entry) -> (&'static str, Color32) {
+    if entry.is_dir {
+        return (icon::FOLDER_SIMPLE, theme::RUST);
+    }
+    let blue = Color32::from_rgb(0x7A, 0x9C, 0xF0);
+    match extension(&entry.name).as_str() {
+        "rs" => (icon::GEAR_SIX, theme::RUST),
+        "toml" | "json" | "yaml" | "yml" | "lock" => (icon::FILE_CODE, theme::RUST_DEEP),
+        "md" | "txt" => (icon::FILE_TEXT, blue),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "svg" => {
+            (icon::FILE_IMAGE, theme::VIOLET)
+        }
+        "zip" | "7z" | "rar" | "tar" | "gz" | "zst" | "iso" => (icon::FILE_ZIP, theme::AMBER),
+        "mp3" | "wav" | "flac" | "m4a" => (icon::MUSIC_NOTE, theme::GREEN),
+        "mp4" | "mov" | "mkv" => (icon::FILM_STRIP, theme::GREEN),
+        "pdf" => (icon::FILE_PDF, Color32::from_rgb(0xEF, 0x55, 0x50)),
+        "js" | "ts" | "py" | "java" | "c" | "cpp" | "h" | "html" | "css" | "sh" => {
+            (icon::FILE_CODE, blue)
+        }
+        _ => (icon::FILE, theme::TEXT_DIM),
+    }
+}
+
+/// Orte für die Seitenleiste, ähnlich der Finder-Seitenleiste.
+pub fn places() -> Vec<(&'static str, &'static str, PathBuf)> {
+    let mut out = Vec::new();
+    let mut push = |icon, name, dir: Option<PathBuf>| {
+        if let Some(dir) = dir.filter(|d| d.exists()) {
+            out.push((icon, name, dir));
+        }
+    };
+    push(icon::HOUSE, "Benutzerordner", dirs::home_dir());
+    push(icon::DESKTOP, "Schreibtisch", dirs::desktop_dir());
+    push(icon::FILE_TEXT, "Dokumente", dirs::document_dir());
+    push(icon::DOWNLOAD_SIMPLE, "Downloads", dirs::download_dir());
+    push(icon::IMAGE, "Bilder", dirs::picture_dir());
+    #[cfg(target_os = "macos")]
+    push(
+        icon::APP_WINDOW,
+        "Programme",
+        Some(PathBuf::from("/Applications")),
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natuerliche_sortierung() {
+        let mut names = vec!["Datei 10", "datei 2", "Datei 1", "a"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, vec!["a", "Datei 1", "datei 2", "Datei 10"]);
+    }
+
+    #[test]
+    fn groessen_lesbar() {
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(1_500), "1,5 KB");
+        assert_eq!(format_size(2_000_000), "2,0 MB");
+    }
+
+    #[test]
+    fn ordner_lesen() {
+        let dir = std::env::temp_dir().join(format!("rusty-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("unterordner")).unwrap();
+        std::fs::write(dir.join("a.txt"), "hallo").unwrap();
+        let entries = read_dir(&dir).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|e| e.is_dir && e.name == "unterordner"));
+        assert!(entries.iter().any(|e| !e.is_dir && e.size == 5));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

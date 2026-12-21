@@ -1,0 +1,115 @@
+# Baut Rusty für macOS und Windows und hängt die Programme an das Release.
+#
+# Auslöser: ein Tag im Format vX.Y.Z (z. B. v0.1.0). Für jede Major-, Minor-
+# und Patch-Version gibt es ein Release; Prereleases und Release Candidates
+# werden bewusst nicht gebaut. Es werden keine eigenen Secrets benötigt, nur
+# der automatisch bereitgestellte GITHUB_TOKEN.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Bestehender Tag, für den neu gebaut werden soll (z. B. v0.1.0)"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.inputs.tag || github.ref_name }}
+
+jobs:
+  build:
+    name: Build ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS (Apple Silicon)
+            os: macos-latest
+            target: aarch64-apple-darwin
+            asset: rusty-macos-arm64
+          - name: macOS (Intel)
+            os: macos-latest
+            target: x86_64-apple-darwin
+            asset: rusty-macos-x86_64
+          - name: Windows (x64)
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset: rusty-windows-x64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Rust installieren
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: LLVM für Windows
+        if: runner.os == 'Windows'
+        run: choco install llvm -y --no-progress
+
+      - name: Bauen
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }} -p rusty
+
+      - name: macOS-App packen
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          VERSION="${TAG#v}"
+          APP="dist/Rusty.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp "target/${{ matrix.target }}/release/rusty" "$APP/Contents/MacOS/rusty"
+          sed "s/__VERSION__/$VERSION/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+          # Ad-hoc-Signatur, damit macOS die App startet (nicht notarisiert).
+          codesign --force --deep --sign - "$APP"
+          cd dist && ditto -c -k --keepParent Rusty.app "../${{ matrix.asset }}.zip"
+
+      - name: Windows-Programm packen
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/rusty.exe" "dist/Rusty.exe"
+          Compress-Archive -Path dist/Rusty.exe -DestinationPath "${{ matrix.asset }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: ${{ matrix.asset }}.zip
+
+  release:
+    name: Release veröffentlichen
+    needs: build
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Programme an das Release hängen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          ls -la assets
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "Rusty $TAG" --generate-notes --latest
+          fi
+          gh release upload "$TAG" assets/*.zip --clobber
