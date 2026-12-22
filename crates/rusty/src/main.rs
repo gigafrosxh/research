@@ -4,6 +4,7 @@
 
 mod app;
 mod explorer;
+mod fileops;
 mod git;
 mod local_files;
 mod search;

@@ -276,6 +276,7 @@ pub fn keys(text: &str) -> String {
         .replace('⇧', "Shift+")
         .replace('−', "-")
         .replace('↑', "Pfeil hoch")
+        .replace('⌫', "Backspace")
 }
 
 #[cfg(test)]

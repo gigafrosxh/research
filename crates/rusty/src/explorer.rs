@@ -13,6 +13,7 @@ use eframe::egui::{self, Color32, RichText};
 use egui_extras::{Column, TableBuilder};
 use egui_phosphor::regular as icon;
 
+use crate::fileops::{self, Clip};
 use crate::{git, theme};
 
 /// Ein Eintrag in einem Ordner.
@@ -61,7 +62,33 @@ pub struct ExplorerTab {
     history: Vec<PathBuf>,
     future: Vec<PathBuf>,
     preview: Option<Preview>,
+    /// Eintrag, der gerade umbenannt wird, mit dem bisher getippten Namen.
+    renaming: Option<Renaming>,
+    /// Laufende Dateioperation im Hintergrund.
+    op: Option<Receiver<OpResult>>,
+    /// Nach dem nächsten Einlesen auswählen (z. B. der neue Ordner).
+    pending_select: Option<PathBuf>,
+    /// Nach dem nächsten Einlesen den ausgewählten Eintrag umbenennen.
+    pending_rename: bool,
+    /// Meldung der letzten Operation, mit Zeitpunkt; `true` = Fehler.
+    message: Option<(String, bool, Instant)>,
 }
+
+struct Renaming {
+    path: PathBuf,
+    name: String,
+    focus: bool,
+}
+
+/// Ergebnis einer Dateioperation.
+struct OpResult {
+    result: Result<String, String>,
+    select: Option<PathBuf>,
+    rename: bool,
+}
+
+/// Wie lange eine Meldung sichtbar bleibt.
+const MESSAGE_SECS: u64 = 6;
 
 /// Inhalt des Vorschau-Panels (Leertaste, wie Quick Look).
 struct Preview {
@@ -88,6 +115,11 @@ impl ExplorerTab {
             history: Vec::new(),
             future: Vec::new(),
             preview: None,
+            renaming: None,
+            op: None,
+            pending_select: None,
+            pending_rename: false,
+            message: None,
         };
         tab.load(ctx, path);
         tab
@@ -188,7 +220,152 @@ impl ExplorerTab {
                 }
             }
             self.sort();
+            if let Some(select) = self.pending_select.take() {
+                if self.pending_rename {
+                    self.start_rename(&select);
+                }
+                self.selected = Some(select);
+            }
+            self.pending_rename = false;
         }
+    }
+
+    /// Startet eine Dateioperation im Hintergrund. `f` liefert eine Meldung
+    /// und optional den Pfad, der danach ausgewählt werden soll.
+    fn run_op<F>(&mut self, ctx: &egui::Context, rename_after: bool, f: F)
+    where
+        F: FnOnce() -> Result<(String, Option<PathBuf>), String> + Send + 'static,
+    {
+        if self.op.is_some() {
+            self.flash("Bitte warten, bis die laufende Aktion fertig ist", true);
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let (result, select) = match f() {
+                Ok((msg, select)) => (Ok(msg), select),
+                Err(err) => (Err(err), None),
+            };
+            let _ = tx.send(OpResult {
+                result,
+                select,
+                rename: rename_after,
+            });
+            ctx.request_repaint();
+        });
+        self.op = Some(rx);
+    }
+
+    fn poll_op(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.op else { return };
+        let Ok(done) = rx.try_recv() else { return };
+        self.op = None;
+        match done.result {
+            Ok(msg) => self.flash(&msg, false),
+            Err(err) => self.flash(&err, true),
+        }
+        self.pending_select = done.select;
+        self.pending_rename = done.rename;
+        let path = self.path.clone();
+        self.load(ctx, path);
+    }
+
+    fn flash(&mut self, text: &str, error: bool) {
+        self.message = Some((text.to_owned(), error, Instant::now()));
+    }
+
+    fn start_rename(&mut self, path: &Path) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.renaming = Some(Renaming {
+            path: path.to_path_buf(),
+            name,
+            focus: true,
+        });
+    }
+
+    fn commit_rename(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.renaming.take() else {
+            return;
+        };
+        if r.path
+            .file_name()
+            .map(|n| n.to_string_lossy() == r.name.trim())
+            == Some(true)
+        {
+            return;
+        }
+        self.run_op(ctx, false, move || {
+            let target = fileops::rename(&r.path, &r.name)?;
+            Ok((format!("Umbenannt in „{}“", r.name.trim()), Some(target)))
+        });
+    }
+
+    fn new_folder(&mut self, ctx: &egui::Context) {
+        let dir = self.path.clone();
+        self.run_op(ctx, true, move || {
+            let path = fileops::new_folder(&dir).map_err(|e| e.to_string())?;
+            Ok(("Neuer Ordner angelegt".to_owned(), Some(path)))
+        });
+    }
+
+    fn copy_selected(&mut self, ctx: &egui::Context, cut: bool) {
+        let Some(path) = self.selected.clone() else {
+            return;
+        };
+        // Pfad auch in die System-Zwischenablage, damit Cmd+V ein
+        // Einfügen-Ereignis auslöst und der Pfad woanders nutzbar ist.
+        ctx.copy_text(path.display().to_string());
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        fileops::set_clip(Clip {
+            paths: vec![path],
+            cut,
+        });
+        let verb = if cut { "Ausgeschnitten" } else { "Kopiert" };
+        self.flash(&format!("{verb}: „{name}“"), false);
+    }
+
+    fn paste(&mut self, ctx: &egui::Context) {
+        let Some(clip) = fileops::clip() else {
+            self.flash("Nichts zum Einfügen", true);
+            return;
+        };
+        let dest = self.path.clone();
+        if clip.cut {
+            fileops::clear_clip();
+        }
+        self.run_op(ctx, false, move || {
+            let done = fileops::paste(&clip.paths, &dest, clip.cut)?;
+            let verb = if clip.cut { "Verschoben" } else { "Eingefügt" };
+            let msg = match done.as_slice() {
+                [one] => format!(
+                    "{verb}: „{}“",
+                    one.file_name().unwrap_or_default().to_string_lossy()
+                ),
+                many => format!("{verb}: {} Objekte", many.len()),
+            };
+            Ok((msg, done.into_iter().next()))
+        });
+    }
+
+    fn trash_selected(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.selected.clone() else {
+            return;
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        self.run_op(ctx, false, move || {
+            fileops::move_to_trash(std::slice::from_ref(&path))?;
+            Ok((format!("„{name}“ liegt im Papierkorb"), None))
+        });
     }
 
     fn sort(&mut self) {
@@ -224,6 +401,9 @@ impl ExplorerTab {
     pub fn show(&mut self, ui: &mut egui::Ui) {
         self.poll();
         let ctx = ui.ctx().clone();
+        self.poll_op(&ctx);
+        let mut new_folder = false;
+        let mut paste = false;
 
         // Kopfzeile: Ordnername, Git-Branch, Filter und Ansichten.
         let mut toggle_preview = false;
@@ -261,6 +441,33 @@ impl ExplorerTab {
                         if preview.clicked() {
                             toggle_preview = true;
                         }
+                        let clip = fileops::clip();
+                        let paste_hint = match &clip {
+                            Some(c) if c.cut => "Hierher verschieben (Cmd+V)",
+                            Some(_) => "Hier einfügen (Cmd+V)",
+                            None => "Einfügen: zuerst etwas kopieren",
+                        };
+                        if ui
+                            .add_enabled(
+                                clip.is_some(),
+                                egui::Button::new(RichText::new(icon::CLIPBOARD_TEXT).size(17.0))
+                                    .min_size(egui::vec2(30.0, 28.0)),
+                            )
+                            .on_hover_text(theme::keys(paste_hint))
+                            .clicked()
+                        {
+                            paste = true;
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(icon::FOLDER_PLUS).size(17.0))
+                                    .min_size(egui::vec2(30.0, 28.0)),
+                            )
+                            .on_hover_text(theme::keys("Neuer Ordner (⌘⇧N)"))
+                            .clicked()
+                        {
+                            new_folder = true;
+                        }
                         ui.add(
                             egui::Button::new(RichText::new(icon::EYE_SLASH).size(17.0))
                                 .selected(self.show_hidden)
@@ -279,6 +486,11 @@ impl ExplorerTab {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     self.breadcrumbs(ui);
+                    // Meldung in derselben Zeile, damit die Tabelle nicht
+                    // springt, wenn sie erscheint oder verschwindet.
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.message_banner(ui);
+                    });
                 });
             });
 
@@ -309,6 +521,41 @@ impl ExplorerTab {
                     self.selected = None;
                 }
             });
+            // Dateioperationen per Tastatur. Cmd+C/X/V kommen bei egui als
+            // eigene Ereignisse an, nicht als Tastendruck.
+            let (mut copy, mut cut, mut trash, mut rename) = (false, false, false, false);
+            ui.input(|i| {
+                for event in &i.events {
+                    match event {
+                        egui::Event::Copy => copy = true,
+                        egui::Event::Cut => cut = true,
+                        egui::Event::Paste(_) => paste = true,
+                        _ => {}
+                    }
+                }
+                let delete = i.key_pressed(egui::Key::Delete)
+                    || (i.modifiers.command && i.key_pressed(egui::Key::Backspace));
+                trash = delete;
+                rename = i.key_pressed(egui::Key::F2);
+                if i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::N) {
+                    new_folder = true;
+                }
+            });
+            if copy || cut {
+                self.copy_selected(&ctx, cut);
+            }
+            if trash {
+                self.trash_selected(&ctx);
+            }
+            if rename && let Some(path) = self.selected.clone() {
+                self.start_rename(&path);
+            }
+        }
+        if new_folder {
+            self.new_folder(&ctx);
+        }
+        if paste {
+            self.paste(&ctx);
         }
 
         let preview_open = self.preview.is_some();
@@ -331,7 +578,11 @@ impl ExplorerTab {
                     });
                     return;
                 }
-                self.table(ui, &visible, &mut open);
+                let mut menu = None;
+                self.table(ui, &visible, &mut open, &mut menu);
+                if let Some(item) = menu {
+                    self.menu_action(&ctx, item, &mut open, &visible);
+                }
             });
 
         if let Some(entry) = open.and_then(|i| self.entries.get(i)).cloned() {
@@ -349,7 +600,9 @@ impl ExplorerTab {
 
     pub fn status_text(&self) -> String {
         let visible = self.visible().len();
-        if self.loading.is_some() {
+        if self.op.is_some() {
+            "Arbeitet…".to_owned()
+        } else if self.loading.is_some() {
             "Lädt…".to_owned()
         } else {
             format!("{visible} Objekte · gelesen in {} ms", self.took_ms)
@@ -387,7 +640,15 @@ impl ExplorerTab {
         }
     }
 
-    fn table(&mut self, ui: &mut egui::Ui, visible: &[usize], open: &mut Option<usize>) {
+    fn table(
+        &mut self,
+        ui: &mut egui::Ui,
+        visible: &[usize],
+        open: &mut Option<usize>,
+        menu: &mut Option<MenuItem>,
+    ) {
+        let mut commit_rename = false;
+        let mut cancel_rename = false;
         let row_height = 34.0;
         let mut resort = None;
         TableBuilder::new(ui)
@@ -431,16 +692,44 @@ impl ExplorerTab {
                     let index = visible[row.index()];
                     let entry = &self.entries[index];
                     row.set_selected(self.selected.as_ref() == Some(&entry.path));
+                    let renaming = self.renaming.as_mut().filter(|r| r.path == entry.path);
                     row.col(|ui| {
                         let (glyph, color) = file_icon(entry);
-                        let name = if entry.hidden {
-                            RichText::new(&entry.name).color(theme::text_dim())
-                        } else {
-                            RichText::new(&entry.name).size(14.0)
-                        };
                         ui.add_space(6.0);
                         ui.label(RichText::new(glyph).size(18.0).color(color));
-                        ui.add(egui::Label::new(name).truncate().selectable(false));
+                        if let Some(r) = renaming {
+                            let mut output = egui::TextEdit::singleline(&mut r.name)
+                                .desired_width(ui.available_width() - 8.0)
+                                .show(ui);
+                            let edit = output.response.clone();
+                            if r.focus {
+                                // Wie im Finder: Name ohne Endung markieren.
+                                edit.request_focus();
+                                let stem = stem_len(&r.name);
+                                output.state.cursor.set_char_range(Some(
+                                    egui::text::CCursorRange::two(
+                                        egui::text::CCursor::new(0),
+                                        egui::text::CCursor::new(stem),
+                                    ),
+                                ));
+                                output.state.store(ui.ctx(), edit.id);
+                                r.focus = false;
+                            }
+                            if edit.lost_focus() {
+                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                    cancel_rename = true;
+                                } else {
+                                    commit_rename = true;
+                                }
+                            }
+                        } else {
+                            let name = if entry.hidden {
+                                RichText::new(&entry.name).color(theme::text_dim())
+                            } else {
+                                RichText::new(&entry.name).size(14.0)
+                            };
+                            ui.add(egui::Label::new(name).truncate().selectable(false));
+                        }
                     });
                     row.col(|ui| {
                         let text = if entry.is_dir {
@@ -468,14 +757,26 @@ impl ExplorerTab {
                         ui.label(RichText::new(text).monospace().strong().color(color));
                     });
                     let response = row.response();
-                    if response.clicked() {
+                    if response.clicked() || response.secondary_clicked() {
                         self.selected = Some(self.entries[index].path.clone());
                     }
                     if response.double_clicked() {
                         *open = Some(index);
                     }
+                    response.context_menu(|ui| {
+                        if let Some(item) = context_menu(ui) {
+                            *menu = Some(item);
+                            ui.close();
+                        }
+                    });
                 });
             });
+        if cancel_rename {
+            self.renaming = None;
+        } else if commit_rename {
+            let ctx = ui.ctx().clone();
+            self.commit_rename(&ctx);
+        }
         if let Some(by) = resort {
             if self.sort_by == by {
                 self.sort_desc = !self.sort_desc;
@@ -485,6 +786,59 @@ impl ExplorerTab {
             }
             self.sort();
         }
+    }
+
+    fn menu_action(
+        &mut self,
+        ctx: &egui::Context,
+        item: MenuItem,
+        open: &mut Option<usize>,
+        visible: &[usize],
+    ) {
+        match item {
+            MenuItem::Open => *open = self.selected_index(visible),
+            MenuItem::Rename => {
+                if let Some(path) = self.selected.clone() {
+                    self.start_rename(&path);
+                }
+            }
+            MenuItem::Copy => self.copy_selected(ctx, false),
+            MenuItem::Cut => self.copy_selected(ctx, true),
+            MenuItem::Paste => self.paste(ctx),
+            MenuItem::CopyPath => {
+                if let Some(path) = &self.selected {
+                    ctx.copy_text(path.display().to_string());
+                    self.flash("Pfad kopiert", false);
+                }
+            }
+            MenuItem::NewFolder => self.new_folder(ctx),
+            MenuItem::Trash => self.trash_selected(ctx),
+        }
+    }
+
+    /// Kurze Meldung unter dem Pfad, verschwindet nach ein paar Sekunden.
+    fn message_banner(&mut self, ui: &mut egui::Ui) {
+        let Some((text, error, at)) = &self.message else {
+            return;
+        };
+        let age = at.elapsed();
+        if age.as_secs() >= MESSAGE_SECS {
+            self.message = None;
+            return;
+        }
+        let color = if *error {
+            theme::rust()
+        } else {
+            theme::green()
+        };
+        let glyph = if *error {
+            icon::WARNING
+        } else {
+            icon::CHECK_CIRCLE
+        };
+        ui.add(egui::Label::new(RichText::new(format!("{glyph}  {text}")).color(color)).truncate());
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(MESSAGE_SECS) - age);
     }
 
     fn selected_index(&self, visible: &[usize]) -> Option<usize> {
@@ -594,6 +948,80 @@ impl ExplorerTab {
                 ui.label(RichText::new(err).color(theme::text_dim()));
             }
         });
+    }
+}
+
+/// Einträge des Kontextmenüs einer Zeile.
+#[derive(Clone, Copy)]
+enum MenuItem {
+    Open,
+    Rename,
+    Copy,
+    Cut,
+    Paste,
+    CopyPath,
+    NewFolder,
+    Trash,
+}
+
+fn context_menu(ui: &mut egui::Ui) -> Option<MenuItem> {
+    let clip = fileops::clip();
+    let mut chosen = None;
+    let mut item = |ui: &mut egui::Ui, glyph: &str, text: &str, keys: &str, value: MenuItem| {
+        let label = if keys.is_empty() {
+            format!("{glyph}  {text}")
+        } else {
+            format!("{glyph}  {text}    {}", theme::keys(keys))
+        };
+        if ui.button(label).clicked() {
+            chosen = Some(value);
+        }
+    };
+    item(ui, icon::ARROW_SQUARE_OUT, "Öffnen", "", MenuItem::Open);
+    item(
+        ui,
+        icon::PENCIL_SIMPLE,
+        "Umbenennen",
+        "F2",
+        MenuItem::Rename,
+    );
+    ui.separator();
+    item(ui, icon::COPY, "Kopieren", "⌘C", MenuItem::Copy);
+    item(ui, icon::SCISSORS, "Ausschneiden", "⌘X", MenuItem::Cut);
+    if clip.is_some() {
+        item(
+            ui,
+            icon::CLIPBOARD_TEXT,
+            "Hier einfügen",
+            "⌘V",
+            MenuItem::Paste,
+        );
+    }
+    item(
+        ui,
+        icon::LINK_SIMPLE,
+        "Pfad kopieren",
+        "",
+        MenuItem::CopyPath,
+    );
+    ui.separator();
+    item(
+        ui,
+        icon::FOLDER_PLUS,
+        "Neuer Ordner",
+        "⌘⇧N",
+        MenuItem::NewFolder,
+    );
+    item(ui, icon::TRASH, "In den Papierkorb", "⌘⌫", MenuItem::Trash);
+    chosen
+}
+
+/// Anzahl Zeichen vor der Endung (`bericht.pdf` → 7). Versteckte Dateien
+/// wie `.zshrc` und Namen ohne Endung werden ganz markiert.
+fn stem_len(name: &str) -> usize {
+    match name.rfind('.') {
+        Some(i) if i > 0 => name[..i].chars().count(),
+        _ => name.chars().count(),
     }
 }
 
