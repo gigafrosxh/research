@@ -558,21 +558,19 @@ impl RustyApp {
             let url = w.url().to_string();
             let title = w.state.title.borrow().clone().unwrap_or_default();
             // Neue Adresse erst aufnehmen, wenn sie zwei Sekunden steht.
+            // Seit wann diese Adresse steht; bei jedem Wechsel neu, auch
+            // zurück zu einer schon erfassten Seite.
+            if w.seen.as_ref().is_none_or(|(u, _)| *u != url) {
+                w.seen = Some((url.clone(), std::time::Instant::now()));
+            }
             let is_new = w.recorded.as_ref().is_none_or(|(u, _)| *u != url);
-            if is_new {
-                match &w.seen {
-                    Some((u, since)) if *u == url => {
-                        if since.elapsed() < VISIT_SETTLE {
-                            self.ctx.request_repaint_after(VISIT_SETTLE);
-                            continue;
-                        }
-                    }
-                    _ => {
-                        w.seen = Some((url, std::time::Instant::now()));
-                        self.ctx.request_repaint_after(VISIT_SETTLE);
-                        continue;
-                    }
-                }
+            if is_new
+                && w.seen
+                    .as_ref()
+                    .is_some_and(|(_, t)| t.elapsed() < VISIT_SETTLE)
+            {
+                self.ctx.request_repaint_after(VISIT_SETTLE);
+                continue;
             }
             match &w.recorded {
                 Some((u, t)) if *u == url && *t == title => {}
@@ -590,6 +588,9 @@ impl RustyApp {
                 }
             }
         }
+        // Über die Grenze weggefallene Einträge: ihre Seiten aus dem Index.
+        let evicted = std::mem::take(&mut self.history.evicted);
+        self.remove_from_index(evicted);
         if !new_visits.is_empty() {
             if self.visit_indexer.is_none() {
                 self.visit_indexer = VisitIndexer::new(&self.search);
