@@ -23,7 +23,8 @@ pub const BOOKMARK_LIMIT: usize = 5000;
 pub enum BookmarkAction {
     Open(String),
     Remove(usize),
-    Update(usize, Bookmark),
+    /// Position, bisherige Adresse (zur Kontrolle) und neuer Inhalt.
+    Update(usize, String, Bookmark),
     Move(usize, usize),
     Import(PathBuf),
     Export,
@@ -33,8 +34,9 @@ pub enum BookmarkAction {
 #[derive(Default)]
 pub struct BookmarksPage {
     filter: String,
-    /// Eintrag, der gerade bearbeitet wird, mit den Feldern.
-    editing: Option<(usize, String, String)>,
+    /// Eintrag, der gerade bearbeitet wird: Position, bisherige Adresse
+    /// und die Felder.
+    editing: Option<(usize, String, String, String)>,
     /// Offene Dateiauswahl für den Import.
     picker: Option<FilePickerState>,
     /// Ergebnis des letzten Imports oder Exports.
@@ -155,6 +157,14 @@ impl BookmarksPage {
             );
             return;
         }
+        // Hat sich die Liste geändert (Löschen, Verschieben, Stern), passt
+        // die gemerkte Position nicht mehr: Bearbeitung beenden, statt
+        // beim Sichern ein anderes Lesezeichen zu überschreiben.
+        if let Some((at, original, ..)) = &self.editing
+            && bookmarks.get(*at).is_none_or(|b| b.address != *original)
+        {
+            self.editing = None;
+        }
         let needle = self.filter.trim().to_lowercase();
         let filtering = !needle.is_empty();
         let mut shown = 0;
@@ -166,7 +176,7 @@ impl BookmarksPage {
                 continue;
             }
             shown += 1;
-            if let Some((at, title, address)) = &mut self.editing
+            if let Some((at, original, title, address)) = &mut self.editing
                 && *at == i
             {
                 let mut done = None;
@@ -219,6 +229,7 @@ impl BookmarksPage {
                         let address = address.trim().to_owned();
                         *action = Some(BookmarkAction::Update(
                             i,
+                            original.clone(),
                             Bookmark {
                                 title: if title.is_empty() {
                                     address.clone()
@@ -238,7 +249,12 @@ impl BookmarksPage {
             if let Some(a) = row(ui, i, bookmark, bookmarks.len(), filtering) {
                 match a {
                     RowAction::Edit => {
-                        self.editing = Some((i, bookmark.title.clone(), bookmark.address.clone()))
+                        self.editing = Some((
+                            i,
+                            bookmark.address.clone(),
+                            bookmark.title.clone(),
+                            bookmark.address.clone(),
+                        ))
                     }
                     RowAction::Do(a) => *action = Some(a),
                 }
@@ -364,17 +380,13 @@ fn row(
 }
 
 /// Adressen, die ein Lesezeichen haben darf: Web oder ein Ordner.
-fn valid_address(address: &str) -> bool {
-    let a = address.trim();
-    a.starts_with("http://")
-        || a.starts_with("https://")
-        || a.starts_with('/')
-        || a.starts_with("~/")
+pub fn valid_address(address: &str) -> bool {
+    importable(address.trim())
 }
 
 /// Liest eine Lesezeichen-Datei im Netscape-Format. Ordner werden
 /// flach gelesen; nur http(s)-Adressen werden übernommen.
-pub fn import_file(path: &Path) -> Result<Vec<Bookmark>, String> {
+pub fn import_file(path: &Path) -> Result<Parsed, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if meta.len() > IMPORT_FILE_LIMIT {
         return Err("Datei ist zu groß".into());
@@ -383,69 +395,153 @@ pub fn import_file(path: &Path) -> Result<Vec<Bookmark>, String> {
     Ok(parse_netscape(&String::from_utf8_lossy(&bytes)))
 }
 
+/// Ergebnis eines Imports.
+#[derive(Debug, Default, PartialEq)]
+pub struct Parsed {
+    pub bookmarks: Vec<Bookmark>,
+    /// Links mit Adressen, die Rusty nicht übernimmt (`javascript:`,
+    /// `place:`, zu lang …).
+    pub skipped: usize,
+}
+
+/// So viele Links liest der Import höchstens, bevor Duplikate entfernt
+/// werden; die Grenze von [`BOOKMARK_LIMIT`] gilt erst danach.
+const PARSE_LIMIT: usize = 50_000;
+/// Längere Adressen werden übersprungen statt verfälscht gekürzt.
+const ADDRESS_LIMIT: usize = 4000;
+
 /// Findet alle `<A HREF="…">Titel</A>` in `html`.
-pub fn parse_netscape(html: &str) -> Vec<Bookmark> {
-    let mut out = Vec::new();
+pub fn parse_netscape(html: &str) -> Parsed {
+    let mut out = Parsed::default();
+    // Nur ASCII wird kleingeschrieben, die Byte-Positionen bleiben gleich.
     let lower = html.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
     let mut pos = 0;
-    while let Some(start) = lower[pos..].find("<a ").map(|n| n + pos) {
-        let Some(tag_end) = lower[start..].find('>').map(|n| n + start) else {
-            break;
-        };
-        let tag = &html[start..tag_end];
-        let close = lower[tag_end..]
-            .find("</a")
-            .map_or(html.len(), |n| n + tag_end);
-        let title = decode_entities(strip_tags(&html[tag_end + 1..close]).trim());
-        pos = close;
-        let Some(href) = attribute(tag, "href") else {
-            continue;
-        };
-        let href = decode_entities(&href);
-        if !(href.starts_with("http://") || href.starts_with("https://")) {
+    while let Some(start) = lower[pos..].find('<').map(|n| n + pos) {
+        pos = start + 1;
+        // Ein `<a`, gefolgt von Leerraum (auch Zeilenumbruch) oder `>`.
+        if bytes.get(start + 1) != Some(&b'a')
+            || !bytes
+                .get(start + 2)
+                .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
             continue;
         }
+        let (href, tag_end) = read_href(html, start + 2);
+        let text_start = (tag_end + 1).min(html.len());
+        let text_end = title_end(&lower, text_start);
+        pos = text_end.max(pos);
+        let Some(href) = href else {
+            continue;
+        };
+        let href = decode_entities(href.trim());
+        if !importable(&href) || href.chars().count() > ADDRESS_LIMIT {
+            out.skipped += 1;
+            continue;
+        }
+        let title = decode_entities(strip_tags(&html[text_start..text_end]).trim());
         let title = if title.is_empty() {
             href.clone()
         } else {
             title
         };
-        out.push(Bookmark {
+        out.bookmarks.push(Bookmark {
             title: title.chars().take(300).collect(),
-            address: href.chars().take(4000).collect(),
+            address: href,
         });
-        if out.len() >= BOOKMARK_LIMIT {
+        if out.bookmarks.len() >= PARSE_LIMIT {
             break;
         }
     }
     out
 }
 
-/// Wert eines Attributs (in Anführungszeichen) aus einem Tag.
-fn attribute(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let mut from = 0;
-    while let Some(at) = lower[from..].find(name).map(|n| n + from) {
-        from = at + name.len();
-        // Ganzes Wort: davor ein Leerzeichen, danach `=`.
-        let before_ok = lower[..at].ends_with(|c: char| c.is_ascii_whitespace());
-        let rest = lower[from..].trim_start();
-        if !before_ok || !rest.starts_with('=') {
+/// Liest die Attribute eines Tags ab `from` (nach dem Tag-Namen) bis zum
+/// schließenden `>` außerhalb von Anführungszeichen. Gibt den Wert von
+/// `href` und die Position des `>` zurück.
+fn read_href(html: &str, from: usize) -> (Option<&str>, usize) {
+    let b = html.as_bytes();
+    let mut i = from;
+    let mut href = None;
+    loop {
+        while i < b.len() && (b[i].is_ascii_whitespace() || b[i] == b'/') {
+            i += 1;
+        }
+        if i >= b.len() || b[i] == b'>' {
+            return (href, i);
+        }
+        let name_start = i;
+        while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'=' && b[i] != b'>' {
+            i += 1;
+        }
+        let name = &html[name_start..i];
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= b.len() || b[i] != b'=' {
             continue;
         }
-        let value_start = tag.len() - rest.len() + 1;
-        let value = tag[value_start..].trim_start();
-        let quote = value.chars().next()?;
-        if quote == '"' || quote == '\'' {
-            let inner = &value[1..];
-            return inner.find(quote).map(|n| inner[..n].to_owned());
+        i += 1;
+        while i < b.len() && b[i].is_ascii_whitespace() {
+            i += 1;
         }
-        let end = value
-            .find(|c: char| c.is_ascii_whitespace())
-            .unwrap_or(value.len());
-        return Some(value[..end].to_owned());
+        let value = if i < b.len() && (b[i] == b'"' || b[i] == b'\'') {
+            let quote = b[i];
+            let value_start = i + 1;
+            i = value_start;
+            while i < b.len() && b[i] != quote {
+                i += 1;
+            }
+            let value = &html[value_start..i];
+            i = (i + 1).min(b.len());
+            value
+        } else {
+            let value_start = i;
+            while i < b.len() && !b[i].is_ascii_whitespace() && b[i] != b'>' {
+                i += 1;
+            }
+            &html[value_start..i]
+        };
+        if href.is_none() && name.eq_ignore_ascii_case("href") {
+            href = Some(value);
+        }
     }
-    None
+}
+
+/// Ende des Link-Texts: `</a>`, oder der nächste Eintrag, falls das
+/// schließende Tag fehlt.
+fn title_end(lower: &str, from: usize) -> usize {
+    // Von `<` zu `<` gehen statt jede Marke einzeln bis zum Dateiende zu
+    // suchen: sonst wird eine große Datei ohne `</a>` quadratisch teuer.
+    let mut at = from;
+    while let Some(n) = lower[at..].find('<') {
+        at += n;
+        let rest = &lower[at..];
+        let next_entry = rest.starts_with("</a")
+            || ["<dt", "<dd", "<dl", "</dl", "<h3"]
+                .iter()
+                .any(|m| rest.starts_with(m))
+            || (rest.starts_with("<a")
+                && rest[2..]
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_whitespace() || b == b'>'));
+        if next_entry {
+            return at;
+        }
+        at += 1;
+    }
+    lower.len()
+}
+
+/// Adressen, die der Import übernimmt: Web-Seiten und Ordner (so wie
+/// Rusty sie selbst exportiert).
+fn importable(address: &str) -> bool {
+    let lower = address.get(..8).unwrap_or(address).to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || address.starts_with('/')
+        || address.starts_with("~/")
 }
 
 /// Entfernt Tags aus einem Text.
@@ -570,7 +666,9 @@ mod tests {
     <DT><A HREF="https://ex.de/?a=1&amp;b=2">&#228;&#xFC;</A>
   </DL><p>
 </DL>"#;
-        let b = parse_netscape(html);
+        let parsed = parse_netscape(html);
+        assert_eq!(parsed.skipped, 1);
+        let b = parsed.bookmarks;
         assert_eq!(b.len(), 4);
         assert_eq!(b[0].title, "Rust & Co");
         assert_eq!(b[1].address, "https://docs.rs");
@@ -580,12 +678,53 @@ mod tests {
     }
 
     #[test]
+    fn review_funde_import() {
+        // Zeilenumbruch nach <A, `>` in der Adresse, fehlendes </A>,
+        // href in einem anderen Attribut, Großbuchstaben im Schema.
+        let html = "<DT><A\nHREF=\"https://a.at/?x=1>2\">A</A>\n\
+                    <DT><A HREF=\"https://b.at\">B ohne Ende\n\
+                    <DT><A TITLE=\"x href=https://falsch\" HREF=\"HTTPS://c.at\">C</A>\n\
+                    <DT><A HREF=\"https://d.at\">D</A>";
+        let b = parse_netscape(html).bookmarks;
+        let addresses: Vec<_> = b.iter().map(|b| b.address.as_str()).collect();
+        assert_eq!(
+            addresses,
+            [
+                "https://a.at/?x=1>2",
+                "https://b.at",
+                "HTTPS://c.at",
+                "https://d.at"
+            ]
+        );
+        assert_eq!(b[1].title, "B ohne Ende");
+        // Zu lange Adressen werden übersprungen, nicht gekürzt.
+        let long = format!("<a href=\"https://x.at/{}\">L</a>", "a".repeat(5000));
+        let parsed = parse_netscape(&long);
+        assert!(parsed.bookmarks.is_empty());
+        assert_eq!(parsed.skipped, 1);
+        // Die Grenze von 5000 gilt nach dem Entfernen der Duplikate.
+        let mut many = String::new();
+        for _ in 0..BOOKMARK_LIMIT {
+            many.push_str("<a href=\"https://same.at\">s</a>");
+        }
+        many.push_str("<a href=\"https://neu.at\">n</a>");
+        let mut list = Vec::new();
+        assert_eq!(merge(&mut list, parse_netscape(&many).bookmarks), 2);
+    }
+
+    #[test]
     fn export_und_wieder_import() {
-        let list = vec![Bookmark {
-            title: "A <b> & \"c\"".into(),
-            address: "https://x.y/?q=1&r=2".into(),
-        }];
-        assert_eq!(parse_netscape(&export_html(&list)), list);
+        let list = vec![
+            Bookmark {
+                title: "A <b> & \"c\"".into(),
+                address: "https://x.y/?q=1&r=2".into(),
+            },
+            Bookmark {
+                title: "Projekte".into(),
+                address: "/Users/ich/Projekte".into(),
+            },
+        ];
+        assert_eq!(parse_netscape(&export_html(&list)).bookmarks, list);
     }
 
     #[test]
@@ -632,10 +771,11 @@ mod tests {
         assert_eq!(decode_entities("a &unbekannt; &#x41;"), "a &unbekannt; A");
         assert_eq!(decode_entities("&äöüäöüäöü;"), "&äöüäöüäöü;");
         assert_eq!(
-            parse_netscape("<a href=\"https://ä.at\">&ä€</a>")[0].title,
+            parse_netscape("<a href=\"https://ä.at\">&ä€</a>").bookmarks[0].title,
             "&ä€"
         );
         assert!(valid_address("https://x"));
+        assert!(valid_address("HTTPS://x"));
         assert!(!valid_address("javascript:alert(1)"));
     }
 }
