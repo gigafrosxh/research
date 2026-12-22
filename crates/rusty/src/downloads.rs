@@ -43,6 +43,18 @@ const MAX_CONFIRM_PER_PAGE: usize = 5;
 const ARM_DELAY: Duration = Duration::from_millis(600);
 /// Ohne neue Daten so lange, dann gilt der Download als hängend.
 const IDLE_LIMIT: Duration = Duration::from_secs(90);
+/// Summe der Größen aller gerade laufenden Downloads mit bekannter Größe.
+static RESERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Gibt reservierten Platz frei, wenn der Download endet, auch bei Fehlern.
+struct Reservation(u64);
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        RESERVED.fetch_sub(self.0, Ordering::SeqCst);
+    }
+}
+
 /// Unter so viel freiem Platz warnt die Liste.
 const RESERVE: u64 = 1 << 30;
 /// So viel Platz muss immer frei bleiben.
@@ -1071,7 +1083,7 @@ fn run(
                 .timeout_recv_response(Some(Duration::from_secs(60)))
                 // Ohne Daten bricht ein Lesevorgang ab: Ein stummer Server
                 // hält den Thread nicht ewig, und Abbrechen greift bald.
-                .timeout_per_read(Some(Duration::from_secs(30)))
+                .timeout_per_read(Some(Duration::from_secs(60)))
                 .build()
                 .into();
             let response = agent.get(url.as_str()).call().map_err(|e| e.to_string())?;
@@ -1153,14 +1165,24 @@ fn save(
     progress: &Mutex<Progress>,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
-    if let (Some(total), Some(free)) = (total, free_space(dir)) {
-        if total.saturating_add(MIN_FREE) > free {
-            return Err(format!("nicht genug Platz ({} frei)", size(free)));
+    // Laufende Downloads haben ihren Platz schon verplant: Ihre Größe
+    // zählt mit, bis sie fertig sind (die Reservierung lebt bis zum Ende
+    // dieser Funktion).
+    let _reservation = match (total, free_space(dir)) {
+        (Some(total), Some(free)) => {
+            let others = RESERVED.fetch_add(total, Ordering::SeqCst);
+            let reservation = Reservation(total);
+            let needed = total.saturating_add(others);
+            if needed.saturating_add(MIN_FREE) > free {
+                return Err(format!("nicht genug Platz ({} frei)", size(free)));
+            }
+            if needed.saturating_add(RESERVE) > free {
+                set(progress, |p| p.warning = Some("wenig freier Platz".into()));
+            }
+            Some(reservation)
         }
-        if total.saturating_add(RESERVE) > free {
-            set(progress, |p| p.warning = Some("wenig freier Platz".into()));
-        }
-    }
+        _ => None,
+    };
     // Ein paralleler Download kann denselben Namen gewählt haben: dann den
     // nächsten nehmen.
     let mut opened = None;
