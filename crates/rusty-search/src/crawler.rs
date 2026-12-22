@@ -298,6 +298,44 @@ impl Guard {
     }
 }
 
+/// Löst Namen auf wie ureq selbst, lässt aber nur öffentliche Adressen
+/// durch (außer für ausdrücklich lokale Start-Adressen). Ein Proxy wird
+/// nicht gefiltert: Dann löst er die Ziele auf, nicht Rusty.
+#[derive(Debug)]
+struct GuardResolver {
+    private_ok: HashSet<(String, u16)>,
+}
+
+impl ureq::unversioned::resolver::Resolver for GuardResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        use ureq::unversioned::resolver::DefaultResolver;
+        let all = DefaultResolver::default().resolve(uri, config, timeout)?;
+        let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
+        let port = uri
+            .port_u16()
+            .unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+        let is_proxy = config
+            .proxy()
+            .is_some_and(|p| p.host().trim_matches(['[', ']']) == host && p.port() == port);
+        if is_proxy || self.private_ok.contains(&(host.to_owned(), port)) {
+            return Ok(all);
+        }
+        let mut allowed = self.empty();
+        for addr in all.iter().filter(|a| is_public(a.ip())) {
+            allowed.push(*addr);
+        }
+        if allowed.is_empty() {
+            return Err(ureq::Error::HostNotFound);
+        }
+        Ok(allowed)
+    }
+}
+
 /// Host und Port: Eine lokale Start-Adresse gibt nur genau diesen Port frei.
 fn host_port(url: &Url) -> Option<(String, u16)> {
     Some((url.host_str()?.to_owned(), url.port_or_known_default()?))
@@ -402,17 +440,27 @@ struct Fetcher<'a> {
 
 impl<'a> Fetcher<'a> {
     fn new(config: &CrawlConfig, stop: &'a StopHandle) -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+        let guard = Guard::new(config);
+        let agent_config = ureq::Agent::config_builder()
             .user_agent(USER_AGENT)
             .timeout_global(Some(config.timeout))
             .http_status_as_error(false)
             // Weiterleitungen verfolgen wir selbst, um jedes Ziel zu prüfen.
             .max_redirects(0)
-            .build()
-            .into();
+            .build();
+        // Verbunden wird nur mit Adressen, die beim Verbinden selbst geprüft
+        // wurden: Ein Name, der bei der Prüfung öffentlich war und beim
+        // Abruf auf 127.0.0.1 zeigt (DNS-Rebinding), kommt so nicht durch.
+        let agent = ureq::Agent::with_parts(
+            agent_config,
+            ureq::unversioned::transport::DefaultConnector::new(),
+            GuardResolver {
+                private_ok: guard.private_seed_hosts.clone(),
+            },
+        );
         Self {
             agent,
-            guard: Guard::new(config),
+            guard,
             robots: HashMap::new(),
             last_fetch: HashMap::new(),
             delay: config.delay,
@@ -857,5 +905,26 @@ mod tests {
         let bytes = b"<meta charset=\"windows-1252\"><p>Gr\xfc\xdfe</p>";
         assert!(decode(bytes, "text/html").contains("Grüße"));
         assert!(decode("Grüße".as_bytes(), "text/html").contains("Grüße"));
+    }
+
+    #[test]
+    fn resolver_laesst_lokale_adressen_nur_fuer_freigegebene_zu() {
+        use ureq::unversioned::resolver::Resolver;
+        let config = ureq::Agent::config_builder().proxy(None).build();
+        let timeout = || ureq::unversioned::transport::NextTimeout {
+            after: std::time::Duration::from_secs(5).into(),
+            reason: ureq::Timeout::Resolve,
+            per_read: None,
+            per_write: None,
+        };
+        let uri: ureq::http::Uri = "http://localhost:8080/".parse().unwrap();
+        let strict = GuardResolver {
+            private_ok: HashSet::new(),
+        };
+        assert!(strict.resolve(&uri, &config, timeout()).is_err());
+        let open = GuardResolver {
+            private_ok: HashSet::from([("localhost".to_owned(), 8080)]),
+        };
+        assert!(open.resolve(&uri, &config, timeout()).is_ok());
     }
 }

@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use tantivy::collector::{Count, TopDocs};
-use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, QueryParser, RegexQuery};
-use tantivy::schema::{Field, STORED, STRING, Schema, TEXT, Value};
+use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, QueryParser, RegexQuery, TermQuery};
+use tantivy::schema::{Field, IndexRecordOption, STORED, STRING, Schema, TEXT, Value};
 use tantivy::snippet::SnippetGenerator;
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
 
@@ -129,6 +129,18 @@ impl SearchIndex {
         self.len() == 0
     }
 
+    /// Liegt genau diese Adresse schon im Index?
+    pub fn contains(&self, url: &str) -> bool {
+        let query = TermQuery::new(
+            Term::from_field_text(self.fields.url, url),
+            IndexRecordOption::Basic,
+        );
+        self.reader
+            .searcher()
+            .search(&query, &Count)
+            .is_ok_and(|n| n > 0)
+    }
+
     /// Liest Änderungen sofort ein (sonst mit kurzer Verzögerung).
     pub fn refresh(&self) {
         let _ = self.reader.reload();
@@ -144,6 +156,15 @@ impl SearchIndex {
         parser.set_field_boost(f.description, 1.5);
         parser.set_conjunction_by_default();
         let (text, site) = split_site(query);
+        // Ungültiger Host nach site: („site:/“, „site:<x>“) oder gar keine
+        // Anfrage: nichts finden statt den ganzen Index zu liefern.
+        if site.as_deref() == Some("") || (text.trim().is_empty() && site.is_none()) {
+            return Ok(Results {
+                hits: Vec::new(),
+                total: 0,
+                took_ms: start.elapsed().as_millis(),
+            });
+        }
         let (text_query, _errors) = parser.parse_query_lenient(&text);
         let text_query: Box<dyn Query> = if text.trim().is_empty() {
             Box::new(AllQuery)
@@ -213,34 +234,54 @@ impl SearchIndex {
 }
 
 /// Trennt `site:host` von der übrigen Anfrage. Gibt den Suchtext und den
-/// Host (klein geschrieben, ohne Schema, Pfad und `www.`) zurück.
+/// Host zurück, so wie er im Index steht: klein, Umlaut-Domains als
+/// Punycode, ohne Schema, Port, Pfad, `www.` und Punkt am Ende. Ein
+/// ungültiger Host ergibt `Some("")` (keine Treffer).
 pub fn split_site(query: &str) -> (String, Option<String>) {
     let mut site = None;
     let mut rest = Vec::new();
     for word in query.split_whitespace() {
-        match word.strip_prefix("site:") {
-            Some(value) if !value.is_empty() => {
-                let value = value.to_lowercase();
-                let value = value
-                    .trim_start_matches("https://")
-                    .trim_start_matches("http://");
-                let host = value.split(['/', '?', '#']).next().unwrap_or_default();
-                let host = host.strip_prefix("www.").unwrap_or(host);
-                if !host.is_empty() {
-                    site = Some(host.to_owned());
-                }
-            }
+        let value = word
+            .get(..5)
+            .filter(|p| p.eq_ignore_ascii_case("site:"))
+            .map(|_| &word[5..]);
+        match value {
+            Some(value) if !value.is_empty() => site = Some(normalize_host(value)),
             _ => rest.push(word),
         }
     }
     (rest.join(" "), site)
 }
 
-/// Maskiert Zeichen, die in einem regulären Ausdruck etwas bedeuten.
+/// Längster erlaubter Hostname (RFC 1035).
+const MAX_HOST: usize = 253;
+
+fn normalize_host(value: &str) -> String {
+    let value = value
+        .split_once("://")
+        .map_or(value, |(_, rest)| rest);
+    if value.len() > MAX_HOST * 2 {
+        return String::new();
+    }
+    let host = url::Url::parse(&format!("http://{value}"))
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_default();
+    let host = host.trim_end_matches('.');
+    let host = host.strip_prefix("www.").unwrap_or(host);
+    if host.len() > MAX_HOST {
+        return String::new();
+    }
+    host.to_owned()
+}
+
+/// Maskiert die Zeichen, die in einem regulären Ausdruck etwas bedeuten.
+/// Andere Zeichen bleiben, wie sie sind (ein unnötig maskiertes `<` wäre
+/// selbst ein Fehler).
 fn regex_escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len() * 2);
     for c in text.chars() {
-        if !c.is_alphanumeric() && c != '_' {
+        if "\\.+*?()|[]{}^$#&-~".contains(c) {
             out.push('\\');
         }
         out.push(c);
@@ -317,6 +358,15 @@ mod tests {
             ("rust buch".to_owned(), Some("rust-lang.org".to_owned()))
         );
         assert_eq!(split_site("site: x"), ("site: x".to_owned(), None));
+        for (input, host) in [
+            ("Site:Localhost:8080", "localhost"),
+            ("site:müller.de", "xn--mller-kva.de"),
+            ("site:example.com.", "example.com"),
+            ("site:<x>", ""),
+            ("site:/", ""),
+        ] {
+            assert_eq!(split_site(input).1.as_deref(), Some(host), "{input}");
+        }
         let index = SearchIndex::in_memory().unwrap();
         let mut w = index.writer().unwrap();
         for (url, body) in [
@@ -339,8 +389,17 @@ mod tests {
                 "https://www.rust-lang.org/b"
             ]
         );
+        assert!(index.contains("https://example.com/d"));
+        assert!(!index.contains("https://example.com/"));
         // Nur site: ohne Suchwort listet alle Seiten des Hosts.
         assert_eq!(index.search("site:example.com", 0, 10).unwrap().total, 1);
+        assert_eq!(index.search("site:EXAMPLE.com:443/", 0, 10).unwrap().total, 1);
+        // Leere Anfrage und ungültiger Host liefern nichts, keinen Fehler.
+        assert_eq!(index.search("", 0, 10).unwrap().total, 0);
+        assert_eq!(index.search("site:/", 0, 10).unwrap().total, 0);
+        assert_eq!(index.search("rust site:<x>", 0, 10).unwrap().total, 0);
+        let long = format!("site:{}", "a".repeat(5000));
+        assert_eq!(index.search(&long, 0, 10).unwrap().total, 0);
     }
 
     #[test]
