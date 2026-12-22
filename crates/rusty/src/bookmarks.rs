@@ -470,7 +470,8 @@ fn decode_entities(text: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let Some(semi) = rest[..rest.len().min(12)].find(';') else {
+        // Byteweise suchen: `rest[..12]` könnte mitten in einem Umlaut enden.
+        let Some(semi) = rest.bytes().take(12).position(|b| b == b';') else {
             out.push('&');
             rest = &rest[1..];
             continue;
@@ -629,6 +630,11 @@ mod tests {
             let _ = decode_entities(html);
         }
         assert_eq!(decode_entities("a &unbekannt; &#x41;"), "a &unbekannt; A");
+        assert_eq!(decode_entities("&äöüäöüäöü;"), "&äöüäöüäöü;");
+        assert_eq!(
+            parse_netscape("<a href=\"https://ä.at\">&ä€</a>")[0].title,
+            "&ä€"
+        );
         assert!(valid_address("https://x"));
         assert!(!valid_address("javascript:alert(1)"));
     }
