@@ -1279,6 +1279,12 @@ impl RustyApp {
             self.address = self.tabs[self.active].address();
             return;
         }
+        // Schlüsselwort wie „w Rust“: direkt zur Suche der Website.
+        if let Some((url, _)) = crate::keywords::expand(&self.settings.keywords, &input) {
+            self.open_url(url);
+            self.address = self.tabs[self.active].address();
+            return;
+        }
         if let Some(url) = web::parse_address(&input) {
             // Eine Datei wie `.dmg` oder `.zip` lädt man herunter, statt
             // sie als Seite zu zeigen.
@@ -1412,14 +1418,15 @@ impl RustyApp {
                 }
             }
             SettingsAction::ClearHistory => self.settings.history.clear(),
+            // Fügt die Standard-Lesezeichen wieder hinzu, ohne eigene zu
+            // löschen (nach einem großen Import wäre das ein harter Verlust).
             SettingsAction::ResetBookmarks => {
-                self.settings.bookmarks = crate::settings::default_bookmarks();
+                bookmarks::merge(
+                    &mut self.settings.bookmarks,
+                    crate::settings::default_bookmarks(),
+                );
             }
-            SettingsAction::RemoveBookmark(i) => {
-                if i < self.settings.bookmarks.len() {
-                    self.settings.bookmarks.remove(i);
-                }
-            }
+            SettingsAction::OpenBookmarks => self.actions.push(Action::OpenBookmarks),
             SettingsAction::OpenDataFolder => {
                 if let Some(dir) = self.settings_path.as_ref().and_then(|p| p.parent()) {
                     let _ = std::fs::create_dir_all(dir);
