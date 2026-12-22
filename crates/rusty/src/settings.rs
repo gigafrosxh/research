@@ -87,6 +87,10 @@ pub struct Settings {
     pub clean_exit: bool,
     /// Besuchte Seiten in den eigenen Suchindex aufnehmen.
     pub index_visits: bool,
+    /// Bekannte Tracker und Werbung blockieren.
+    pub block_trackers: bool,
+    /// Websites, auf denen der Blocker nichts blockiert.
+    pub tracker_allow: Vec<String>,
 }
 
 impl Default for Settings {
@@ -109,6 +113,8 @@ impl Default for Settings {
             page_zoom: Default::default(),
             clean_exit: true,
             index_visits: false,
+            block_trackers: true,
+            tracker_allow: Vec::new(),
         }
     }
 }
@@ -333,6 +339,21 @@ impl Settings {
         }
         while self.page_zoom.len() > 1000 {
             self.page_zoom.pop_first();
+        }
+        self.tracker_allow.retain(|h| !h.trim().is_empty());
+        self.tracker_allow.sort();
+        self.tracker_allow.dedup();
+        self.tracker_allow.truncate(1000);
+    }
+
+    /// Schaltet die Blocker-Ausnahme für `host` um.
+    pub fn toggle_tracker_allow(&mut self, host: &str) {
+        let host = host.trim_start_matches("www.").to_ascii_lowercase();
+        if let Some(i) = self.tracker_allow.iter().position(|h| *h == host) {
+            self.tracker_allow.remove(i);
+        } else if !host.is_empty() && self.tracker_allow.len() < 1000 {
+            self.tracker_allow.push(host);
+            self.tracker_allow.sort();
         }
     }
 

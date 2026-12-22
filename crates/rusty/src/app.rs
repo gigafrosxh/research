@@ -188,6 +188,9 @@ pub struct RustyApp {
     actions: Vec<Action>,
     /// Downloads dieser Sitzung.
     downloads: crate::downloads::Downloads,
+    /// Popover des Tracker-Blockers offen, und wo sein Knopf sitzt.
+    blocker_open: bool,
+    blocker_anchor: Option<(egui::Rect, egui::Id)>,
     /// Zeitpunkt der letzten Prüfung, ob sich die offenen Tabs geändert
     /// haben (für das Sichern der Sitzung nach einem Absturz).
     session_checked: std::time::Instant,
@@ -318,6 +321,8 @@ impl RustyApp {
             address_editing: false,
             actions: Vec::new(),
             downloads: crate::downloads::Downloads::new(),
+            blocker_open: false,
+            blocker_anchor: None,
             session_checked: std::time::Instant::now(),
             started: Some(started),
             history: History::default_path()
@@ -489,7 +494,25 @@ impl RustyApp {
 
     /// Servo bei Bedarf starten.
     fn engine(&mut self) -> &Engine {
-        self.engine.get_or_insert_with(|| Engine::new(&self.ctx))
+        if self.engine.is_none() {
+            let engine = Engine::new(&self.ctx);
+            engine
+                .blocker()
+                .borrow_mut()
+                .set(self.settings.block_trackers, &self.settings.tracker_allow);
+            self.engine = Some(engine);
+        }
+        self.engine.as_ref().expect("gerade gestartet")
+    }
+
+    /// Überträgt Blocker-Einstellungen auf die laufende Engine.
+    fn sync_blocker(&self) {
+        if let Some(engine) = &self.engine {
+            engine
+                .blocker()
+                .borrow_mut()
+                .set(self.settings.block_trackers, &self.settings.tracker_allow);
+        }
     }
 
     /// Schreibt die Einstellungen samt aktueller Sitzung auf die Platte.
@@ -501,6 +524,8 @@ impl RustyApp {
     }
 
     fn write_settings(&mut self) {
+        // Jede Änderung der Einstellungen läuft hier durch.
+        self.sync_blocker();
         if !self.settings_writable {
             return;
         }
@@ -726,6 +751,49 @@ impl RustyApp {
                 self.select(last);
             }
             self.address = self.tabs[self.active].address();
+        }
+    }
+
+    /// Liste der blockierten Tracker unter dem Schild.
+    fn blocker_popover(&mut self, ctx: &egui::Context) {
+        if !self.blocker_open {
+            return;
+        }
+        let (TabKind::Web(w), Some((anchor, id))) =
+            (&self.tabs[self.active].kind, self.blocker_anchor)
+        else {
+            self.blocker_open = false;
+            return;
+        };
+        let host = w.url().host_str().unwrap_or("").to_owned();
+        let allowed = self
+            .settings
+            .tracker_allow
+            .iter()
+            .any(|h| *h == host.trim_start_matches("www."));
+        let blocked = w.state.blocked.borrow().clone();
+        let (choice, rect) = crate::blocker::popover(
+            ctx,
+            id,
+            anchor,
+            &host,
+            &blocked,
+            self.settings.block_trackers,
+            allowed,
+        );
+        if let Some(crate::blocker::Choice::ToggleAllow) = choice {
+            self.settings.toggle_tracker_allow(&host);
+            self.write_settings();
+            if let TabKind::Web(w) = &self.tabs[self.active].kind {
+                w.reload();
+            }
+        }
+        let outside = web::clicked_elsewhere(ctx, rect)
+            && ctx
+                .input(|i| i.pointer.interact_pos())
+                .is_none_or(|p| !anchor.contains(p));
+        if outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.blocker_open = false;
         }
     }
 
@@ -1671,11 +1739,12 @@ impl RustyApp {
                     };
                     let zoomed = (page_zoom - 1.0).abs() > 0.001;
                     let has_downloads = !self.downloads.is_empty();
-                    let right_icons =
-                        (3.0 + f32::from(u8::from(is_web)) + f32::from(u8::from(has_downloads)))
-                            * 38.0
-                            + 12.0
-                            + if zoomed { 62.0 } else { 0.0 };
+                    let right_icons = (3.0
+                        + 2.0 * f32::from(u8::from(is_web))
+                        + f32::from(u8::from(has_downloads)))
+                        * 38.0
+                        + 12.0
+                        + if zoomed { 62.0 } else { 0.0 };
                     let width = (ui.available_width() - right_icons).max(160.0);
                     self.address_field(ui, width, loading);
 
@@ -1690,6 +1759,24 @@ impl RustyApp {
                         }
                         if has_downloads {
                             self.downloads.button(ui);
+                        }
+                        if let TabKind::Web(w) = &self.tabs[self.active].kind {
+                            let host = w.url().host_str().unwrap_or("").to_owned();
+                            let active = self.settings.block_trackers
+                                && !host.is_empty()
+                                && !self
+                                    .settings
+                                    .tracker_allow
+                                    .iter()
+                                    .any(|h| *h == host.trim_start_matches("www."));
+                            let count: u32 = w.state.blocked.borrow().values().sum();
+                            let response =
+                                crate::blocker::shield_button(ui, count as usize, active);
+                            if response.clicked() {
+                                self.blocker_open = !self.blocker_open;
+                            }
+                            self.blocker_anchor =
+                                Some((response.rect, ui.scope_id().with("blocker-list")));
                         }
                         if is_web {
                             let glyph = RichText::new(icon::BOOK_OPEN_TEXT).size(17.0);
@@ -2110,6 +2197,7 @@ impl eframe::App for RustyApp {
         self.run_actions(&ctx);
         self.adopt_new_tabs();
         self.start_downloads(&ctx);
+        self.blocker_popover(&ctx);
         self.close_closed_tabs();
         self.apply_page_zoom();
         self.record_visits();

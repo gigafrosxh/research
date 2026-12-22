@@ -167,6 +167,32 @@ fn page(
                 *action = Some(SettingsAction::Changed);
             }
         });
+        row(ui, "Tracker", |ui| {
+            if ui
+                .checkbox(
+                    &mut s.block_trackers,
+                    "bekannte Tracker und Werbung blockieren",
+                )
+                .on_hover_text(
+                    "Blockiert Anfragen an bekannte Analyse- und Werbedienste, nie die \
+                     besuchte Website selbst. Ausnahmen setzt das Schild in der \
+                     Symbolleiste. Eigene Domains ergänzt blocklist.txt im \
+                     Konfigurationsordner.",
+                )
+                .changed()
+            {
+                *action = Some(SettingsAction::Changed);
+            }
+        });
+        if !s.tracker_allow.is_empty() {
+            row(ui, "Ausnahmen", |ui| {
+                ui.label(s.tracker_allow.join(", "));
+                if ui.button("Alle entfernen").clicked() {
+                    s.tracker_allow.clear();
+                    *action = Some(SettingsAction::Changed);
+                }
+            });
+        }
         row(ui, "Gespeichert", |ui| {
             ui.label(format!("{} Suchanfragen", s.history.len()));
             if ui
