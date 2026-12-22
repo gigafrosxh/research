@@ -4,6 +4,7 @@
 
 mod app;
 mod archive;
+mod blocker;
 mod deep_search;
 mod dir_size;
 mod downloads;

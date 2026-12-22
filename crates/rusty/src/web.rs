@@ -6,6 +6,7 @@
 //! und plattformunabhängig; ein direkter GPU-Pfad folgt in Issue #9.
 
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use crate::theme;
@@ -17,8 +18,9 @@ use servo::{
     InputEvent, Key, KeyState, KeyboardEvent, LoadStatus, Modifiers, MouseButton,
     MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey, NavigationRequest,
     RenderingContext, RgbColor, SelectElement, SelectElementOptionOrOptgroup, Servo, ServoBuilder,
-    SimpleDialog, SoftwareRenderingContext, UserContentManager, UserScript, WebView,
-    WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    SimpleDialog, SoftwareRenderingContext, UserContentManager, UserScript, WebResourceLoad,
+    WebResourceResponse, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta,
+    WheelEvent, WheelMode,
 };
 use url::Url;
 
@@ -41,6 +43,7 @@ pub struct Engine {
     servo: Servo,
     ctx: egui::Context,
     content: Rc<UserContentManager>,
+    blocker: SharedBlocker,
 }
 
 /// Skript für jede Seite: Fokussiert eine Auswahlliste schon beim Drücken
@@ -83,7 +86,13 @@ impl Engine {
             servo,
             ctx: ctx.clone(),
             content,
+            blocker: Rc::new(RefCell::new(crate::blocker::Blocker::new(true, &[]))),
         }
+    }
+
+    /// Gemeinsamer Tracker-Blocker aller Web-Ansichten.
+    pub fn blocker(&self) -> &SharedBlocker {
+        &self.blocker
     }
 
     /// Lässt Servo anstehende Arbeit erledigen. Einmal pro Frame aufrufen.
@@ -100,6 +109,7 @@ impl Engine {
             self.ctx.clone(),
             url.clone(),
             self.content.clone(),
+            self.blocker.clone(),
         ));
         let webview = WebViewBuilder::new(&self.servo, rendering_context.clone())
             .url(url)
@@ -181,7 +191,12 @@ pub struct PageState {
     new_tabs: RefCell<Vec<WebTab>>,
     /// Downloads, die die Seite oder das Kontextmenü angestoßen hat.
     downloads: RefCell<Vec<DownloadRequest>>,
+    blocker: SharedBlocker,
+    /// Blockierte Anfragen des aktuellen Dokuments, je Host.
+    pub blocked: RefCell<BTreeMap<String, u32>>,
 }
+
+pub type SharedBlocker = Rc<RefCell<crate::blocker::Blocker>>;
 
 /// Ein Download, den die App starten soll.
 pub struct DownloadRequest {
@@ -211,10 +226,17 @@ fn download_redirect(url: &Url) -> Option<(Url, Option<String>)> {
 }
 
 impl PageState {
-    fn new(ctx: egui::Context, url: Url, content: Rc<UserContentManager>) -> Self {
+    fn new(
+        ctx: egui::Context,
+        url: Url,
+        content: Rc<UserContentManager>,
+        blocker: SharedBlocker,
+    ) -> Self {
         Self {
             ctx,
             content,
+            blocker,
+            blocked: RefCell::new(BTreeMap::new()),
             title: RefCell::new(None),
             url: RefCell::new(url),
             loading: Cell::new(true),
@@ -253,6 +275,7 @@ impl WebViewDelegate for PageState {
         self.loading.set(!matches!(status, LoadStatus::Complete));
         if matches!(status, LoadStatus::Started) {
             self.generation.set(self.generation.get() + 1);
+            self.blocked.borrow_mut().clear();
         }
         self.ctx.request_repaint();
     }
@@ -260,6 +283,24 @@ impl WebViewDelegate for PageState {
     fn notify_history_changed(&self, _webview: WebView, entries: Vec<Url>, current: usize) {
         self.can_go_back.set(current > 0);
         self.can_go_forward.set(current + 1 < entries.len());
+        self.ctx.request_repaint();
+    }
+
+    fn load_web_resource(&self, _webview: WebView, load: WebResourceLoad) {
+        // Die Seite selbst lädt immer; geprüft werden nur ihre Teile.
+        if load.request.is_for_main_frame {
+            return;
+        }
+        let Some(host) = load.request.url.host_str().map(str::to_owned) else {
+            return;
+        };
+        let site = self.url.borrow().host_str().map(str::to_owned);
+        if !self.blocker.borrow().should_block(&host, site.as_deref()) {
+            return;
+        }
+        *self.blocked.borrow_mut().entry(host).or_insert(0) += 1;
+        let url = load.request.url.as_url().clone();
+        load.intercept(WebResourceResponse::new(url)).cancel();
         self.ctx.request_repaint();
     }
 
@@ -373,6 +414,7 @@ impl WebViewDelegate for PageState {
             self.ctx.clone(),
             blank,
             self.content.clone(),
+            self.blocker.clone(),
         ));
         let webview = request
             .builder(rendering_context.clone())
