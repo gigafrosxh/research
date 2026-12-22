@@ -357,6 +357,8 @@ impl WebViewDelegate for PageState {
         if matches!(status, LoadStatus::Started) {
             self.generation.set(self.generation.get() + 1);
             self.blocked.borrow_mut().clear();
+            // Ein Klick gilt nur für die Seite, auf der er geschah.
+            self.activation.set(None);
         }
         self.ctx.request_repaint();
     }
@@ -595,6 +597,15 @@ pub struct WebTab {
     pub(crate) zoom_host: Option<String>,
     /// Maustasten, deren Drücken an die Seite ging (Bits je Taste).
     pressed: Cell<u8>,
+    /// Wo die linke Maustaste gedrückt wurde: Ein Ziehen (Text markieren)
+    /// zählt nicht als Klick für Downloads.
+    press_pos: Cell<Option<egui::Pos2>>,
+    /// Darf die Seite Tastatureingaben bekommen? In der geteilten Ansicht
+    /// nur die aktive Hälfte.
+    pub keyboard: bool,
+    /// Wert von `keyboard` im letzten Bild: Wird eine Hälfte aktiv, holt
+    /// sie sich den Fokus.
+    keyboard_before: bool,
 }
 
 impl WebTab {
@@ -617,6 +628,9 @@ impl WebTab {
             page_rect: egui::Rect::NOTHING,
             zoom_host: None,
             pressed: Cell::new(0),
+            press_pos: Cell::new(None),
+            keyboard: true,
+            keyboard_before: true,
         }
     }
 
@@ -1135,6 +1149,14 @@ impl WebTab {
         if !blocked && (response.clicked() || response.drag_started()) {
             response.request_focus();
         }
+        // Per Tastatur zur aktiven Hälfte geworden: Fokus mitnehmen.
+        if self.keyboard && !self.keyboard_before {
+            response.request_focus();
+        }
+        if !self.keyboard && response.has_focus() {
+            response.surrender_focus();
+        }
+        self.keyboard_before = self.keyboard;
         // Solange ein Dialog oder Menü offen ist, bekommt die Seite keine
         // Eingaben; nur losgelassene Tasten, damit nichts „hängen“ bleibt.
         self.forward_input(ui, &response, rect, ppp, blocked);
@@ -1188,8 +1210,14 @@ impl WebTab {
             let local = (pos - rect.min) * ppp;
             WebViewPoint::Device(DevicePoint::new(local.x, local.y))
         };
-        let focused = response.has_focus();
+        let focused = response.has_focus() && self.keyboard;
         let hovered = response.hovered() || response.contains_pointer();
+        // Liegt an der Stelle ein Popup (Download-Liste, Blocker, Menü),
+        // gehört der Klick dorthin und nicht zur Seite darunter.
+        let layer = ui.layer_id();
+        let on_page = |pos: egui::Pos2| {
+            rect.contains(pos) && ui.ctx().layer_id_at(pos).is_none_or(|l| l == layer)
+        };
 
         let events = ui.input(|i| i.events.clone());
         for event in events {
@@ -1205,7 +1233,7 @@ impl WebTab {
                 continue;
             }
             match event {
-                egui::Event::PointerMoved(pos) if rect.contains(pos) => {
+                egui::Event::PointerMoved(pos) if on_page(pos) => {
                     self.webview
                         .notify_input_event(InputEvent::MouseMove(MouseMoveEvent::new(to_point(
                             pos,
@@ -1216,7 +1244,7 @@ impl WebTab {
                     button,
                     pressed,
                     ..
-                } if rect.contains(pos) || !pressed => {
+                } if on_page(pos) || (!pressed && self.pressed.get() & button_bit(button) != 0) => {
                     // Loslassen immer weitergeben, auch außerhalb der Seite,
                     // sonst bleibt z. B. eine Textauswahl "hängen".
                     let bit = button_bit(button);
@@ -1229,10 +1257,18 @@ impl WebTab {
                     };
                     let action = if pressed {
                         self.pressed.set(self.pressed.get() | bit);
+                        self.press_pos.set(Some(pos));
                         MouseButtonAction::Down
                     } else {
-                        // Ein Klick, dessen Drücken die Seite auch bekam.
+                        // Ein Klick, dessen Drücken die Seite auch bekam, auf
+                        // der Seite losgelassen und ohne zu ziehen.
+                        let still = self
+                            .press_pos
+                            .get()
+                            .is_some_and(|p| p.distance(pos) <= CLICK_SLOP);
                         if self.pressed.get() & bit != 0
+                            && on_page(pos)
+                            && still
                             && matches!(button, MouseButton::Primary | MouseButton::Auxiliary)
                         {
                             self.state.activation.set(Some(std::time::Instant::now()));
@@ -1300,7 +1336,10 @@ impl WebTab {
                 rect.min + egui::vec2(r.max.x as f32, r.max.y as f32) / ppp,
             )
         };
-        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        // Escape und Enter nur für die aktive Hälfte, sonst beantworten
+        // sie in der geteilten Ansicht beide Dialoge.
+        let keyboard = self.keyboard;
+        let escape = keyboard && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let area_id = ui.scope_id().with(("page-control", format!("{id:?}")));
         let next = match &mut control {
             PageControl::Dialog {
@@ -1313,6 +1352,7 @@ impl WebTab {
                     Some(true) => Next::Confirm,
                     Some(false) => Next::Close,
                     None if escape => Next::Close,
+                    None if keyboard && enter_confirms(&ctx, dialog) => Next::Confirm,
                     None => Next::Keep,
                 }
             }
@@ -1582,15 +1622,15 @@ fn dialog_ui(
                 });
             });
         });
-    // Sonst nur, wenn kein Textfeld (etwa die Adressleiste) die Tastatur hat.
-    if answer.is_none()
-        && !matches!(dialog, SimpleDialog::Prompt(_))
+    answer
+}
+
+/// Enter bestätigt einen Dialog ohne Textfeld, wenn kein Textfeld (etwa
+/// die Adressleiste) die Tastatur hat.
+fn enter_confirms(ctx: &egui::Context, dialog: &SimpleDialog) -> bool {
+    !matches!(dialog, SimpleDialog::Prompt(_))
         && ctx.memory(|m| m.focused()).is_none()
         && ctx.input(|i| i.key_pressed(egui::Key::Enter))
-    {
-        answer = Some(true);
-    }
-    answer
 }
 
 /// Popup-Liste eines `<select>`.
@@ -1797,6 +1837,10 @@ fn menu_ui(
         });
     (choice, area.response.rect)
 }
+
+/// So weit darf sich die Maus zwischen Drücken und Loslassen bewegen,
+/// damit es noch als Klick gilt (Punkte).
+const CLICK_SLOP: f32 = 6.0;
 
 /// Ein Bit je Maustaste, für `WebTab::pressed`.
 fn button_bit(button: egui::PointerButton) -> u8 {

@@ -355,7 +355,9 @@ impl Downloads {
             match self
                 .items
                 .iter()
-                .rposition(|d| d.progress().state != State::Running)
+                // Laufende und wartende Downloads bleiben; wartende sind
+                // ohnehin begrenzt.
+                .rposition(|d| !matches!(d.progress().state, State::Running | State::Confirm))
             {
                 Some(i) => {
                     self.items.remove(i);
@@ -672,7 +674,7 @@ fn row_ui(ui: &mut egui::Ui, item: &Download, armed: bool) -> Option<RowAction> 
             match (&p.state, &p.path) {
                 (State::Running, _) => {
                     if ui
-                        .add(small(icon::X_CIRCLE))
+                        .add_enabled(armed, small(icon::X_CIRCLE))
                         .on_hover_text("Abbrechen")
                         .clicked()
                     {
@@ -681,14 +683,14 @@ fn row_ui(ui: &mut egui::Ui, item: &Download, armed: bool) -> Option<RowAction> 
                 }
                 (State::Done, Some(path)) => {
                     if ui
-                        .add(small(icon::FOLDER_OPEN))
+                        .add_enabled(armed, small(icon::FOLDER_OPEN))
                         .on_hover_text("Im Explorer zeigen")
                         .clicked()
                     {
                         action = Some(RowAction::Show(path.clone()));
                     }
                     if ui
-                        .add(small(icon::ARROW_SQUARE_OUT))
+                        .add_enabled(armed, small(icon::ARROW_SQUARE_OUT))
                         .on_hover_text("Öffnen")
                         .clicked()
                     {
@@ -712,11 +714,15 @@ fn row_ui(ui: &mut egui::Ui, item: &Download, armed: bool) -> Option<RowAction> 
                     }
                 }
                 _ => {
-                    if ui.add(small(icon::X)).on_hover_text("Entfernen").clicked() {
+                    if ui
+                        .add_enabled(armed, small(icon::X))
+                        .on_hover_text("Entfernen")
+                        .clicked()
+                    {
                         action = Some(RowAction::Remove);
                     }
                     if ui
-                        .add(small(icon::ARROW_CLOCKWISE))
+                        .add_enabled(armed, small(icon::ARROW_CLOCKWISE))
                         .on_hover_text("Erneut versuchen")
                         .clicked()
                     {

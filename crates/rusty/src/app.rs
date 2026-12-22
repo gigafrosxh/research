@@ -865,10 +865,11 @@ impl RustyApp {
                 )
             });
             if let Some(i) = origin_tab {
+                // Den Tab nicht nach vorn holen: Die Antwort kann spät
+                // kommen, während man längst woanders ist.
                 if let TabKind::Web(w) = &self.tabs[i].kind {
                     w.load(url);
                 }
-                self.select(i);
             } else if let Some(w) = self.engine().open(url) {
                 self.tabs.push(Tab {
                     kind: TabKind::Web(Box::new(w)),
@@ -2358,7 +2359,7 @@ impl RustyApp {
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| {
                 let Some(other) = split else {
-                    page.show(ui, &mut tabs[active]);
+                    page.show(ui, &mut tabs[active], true);
                     return;
                 };
                 // Links steht der Tab, der im Tab-Streifen weiter links steht.
@@ -2399,9 +2400,20 @@ impl RustyApp {
                 let (head, tail) = tabs.split_at_mut(right);
                 let panes = [(left, &mut head[left]), (right, &mut tail[0])];
                 for ((index, tab), pane) in panes.into_iter().zip(rects) {
-                    let pressed = ui.input(|i| {
-                        i.pointer.any_pressed()
-                            && i.pointer.interact_pos().is_some_and(|p| pane.contains(p))
+                    // Nur Klicks direkt in die Hälfte, nicht in ein Popup
+                    // darüber (sonst gälte etwa eine Blocker-Ausnahme für
+                    // die falsche Seite).
+                    let layer = ui.layer_id();
+                    // Erst die Position holen, dann die Ebene prüfen:
+                    // layer_id_at innerhalb von input() sperrt sich selbst.
+                    let press = ui.input(|i| {
+                        i.pointer
+                            .any_pressed()
+                            .then(|| i.pointer.interact_pos())
+                            .flatten()
+                    });
+                    let pressed = press.is_some_and(|p| {
+                        pane.contains(p) && ui.ctx().layer_id_at(p).is_none_or(|l| l == layer)
                     });
                     if pressed && index != active {
                         page.actions.push(Action::Select(index));
@@ -2412,7 +2424,7 @@ impl RustyApp {
                             .id_salt(("pane", index == left)),
                         |ui| {
                             ui.set_clip_rect(pane);
-                            page.show(ui, tab);
+                            page.show(ui, tab, index == active);
                         },
                     );
                     if index == active {
@@ -2446,12 +2458,19 @@ struct Page<'a> {
 }
 
 impl Page<'_> {
-    fn show(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
+    /// `active`: Diese Hälfte bekommt die Tastatur.
+    fn show(&mut self, ui: &mut egui::Ui, tab: &mut Tab, active: bool) {
         let actions = &mut *self.actions;
         match &mut tab.kind {
             TabKind::Start => start_page(ui, actions, self.top, self.folders),
-            TabKind::Web(w) => w.show(ui),
-            TabKind::Files(f) => f.show(ui),
+            TabKind::Web(w) => {
+                w.keyboard = active;
+                w.show(ui);
+            }
+            TabKind::Files(f) => {
+                f.keyboard = active;
+                f.show(ui);
+            }
             TabKind::Search(s) => match s.show(ui, self.search) {
                 Some(SearchAction::Open(url)) => actions.push(Action::Navigate(url)),
                 Some(SearchAction::OpenIndexPage) => actions.push(Action::OpenIndex),
