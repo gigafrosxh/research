@@ -1344,9 +1344,7 @@ impl ExplorerTab {
                 Ok(data) => data,
                 Err(mpsc::TryRecvError::Empty) => return,
                 // Thread ohne Ergebnis beendet: nicht endlos laden.
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Err("Vorschau nicht verfügbar".to_owned())
-                }
+                Err(mpsc::TryRecvError::Disconnected) => Err("Vorschau nicht verfügbar".to_owned()),
             };
             if let Ok(PreviewData::Image(image, _)) = &data {
                 preview.texture = Some(ctx.load_texture(

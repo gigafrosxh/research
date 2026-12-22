@@ -564,7 +564,11 @@ impl RustyApp {
                 w.seen = Some((url.clone(), std::time::Instant::now()));
             }
             let is_new = w.recorded.as_ref().is_none_or(|(u, _)| *u != url);
-            if is_new && w.seen.as_ref().is_some_and(|(_, t)| t.elapsed() < VISIT_SETTLE) {
+            if is_new
+                && w.seen
+                    .as_ref()
+                    .is_some_and(|(_, t)| t.elapsed() < VISIT_SETTLE)
+            {
                 self.ctx.request_repaint_after(VISIT_SETTLE);
                 continue;
             }

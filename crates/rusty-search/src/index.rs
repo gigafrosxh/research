@@ -257,9 +257,7 @@ pub fn split_site(query: &str) -> (String, Option<String>) {
 const MAX_HOST: usize = 253;
 
 fn normalize_host(value: &str) -> String {
-    let value = value
-        .split_once("://")
-        .map_or(value, |(_, rest)| rest);
+    let value = value.split_once("://").map_or(value, |(_, rest)| rest);
     if value.len() > MAX_HOST * 2 {
         return String::new();
     }
@@ -393,7 +391,10 @@ mod tests {
         assert!(!index.contains("https://example.com/"));
         // Nur site: ohne Suchwort listet alle Seiten des Hosts.
         assert_eq!(index.search("site:example.com", 0, 10).unwrap().total, 1);
-        assert_eq!(index.search("site:EXAMPLE.com:443/", 0, 10).unwrap().total, 1);
+        assert_eq!(
+            index.search("site:EXAMPLE.com:443/", 0, 10).unwrap().total,
+            1
+        );
         // Leere Anfrage und ungültiger Host liefern nichts, keinen Fehler.
         assert_eq!(index.search("", 0, 10).unwrap().total, 0);
         assert_eq!(index.search("site:/", 0, 10).unwrap().total, 0);

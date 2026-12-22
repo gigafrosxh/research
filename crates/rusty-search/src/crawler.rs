@@ -318,7 +318,11 @@ impl ureq::unversioned::resolver::Resolver for GuardResolver {
         let host = uri.host().unwrap_or_default().trim_matches(['[', ']']);
         let port = uri
             .port_u16()
-            .unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+            .unwrap_or(if uri.scheme_str() == Some("https") {
+                443
+            } else {
+                80
+            });
         let is_proxy = config
             .proxy()
             .is_some_and(|p| p.host().trim_matches(['[', ']']) == host && p.port() == port);
