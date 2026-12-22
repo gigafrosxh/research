@@ -64,6 +64,8 @@ pub struct ExplorerTab {
     filter: String,
     /// Filter durchsucht auch alle Unterordner.
     deep: bool,
+    /// Berechnete Ordnergrößen („Größe berechnen“).
+    dir_sizes: crate::dir_size::DirSizes,
     deep_search: Option<crate::deep_search::DeepSearch>,
     /// Ausgewählter Treffer der Unterordner-Suche.
     deep_selected: Option<PathBuf>,
@@ -261,6 +263,7 @@ impl ExplorerTab {
             anchor: None,
             filter: String::new(),
             deep: false,
+            dir_sizes: Default::default(),
             deep_search: None,
             deep_selected: None,
             filter_focus: false,
@@ -331,6 +334,24 @@ impl ExplorerTab {
 
     pub fn can_go_forward(&self) -> bool {
         !self.future.is_empty()
+    }
+
+    /// Berechnete Größe eines Ordners, „…“ solange noch gerechnet wird.
+    /// Mit `detail` samt Anzahl der Dateien (für die Vorschau).
+    fn dir_size_text(&self, dir: &Path, detail: bool) -> Option<String> {
+        let p = self.dir_sizes.get(dir)?;
+        let size = if detail {
+            format!("{} in {} Dateien", format_size(p.bytes()), p.files())
+        } else {
+            format_size(p.bytes())
+        };
+        Some(if !p.done() {
+            format!("{size} …")
+        } else if p.skipped() > 0 {
+            format!("{size} (unvollständig)")
+        } else {
+            size
+        })
     }
 
     /// Cmd+F: Filterfeld fokussieren; ist es schon fokussiert, schaltet
@@ -482,6 +503,9 @@ impl ExplorerTab {
     }
 
     fn load(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if path != self.path {
+            self.dir_sizes.cancel_all();
+        }
         self.path = path.clone();
         self.selected = None;
         self.extra.clear();
@@ -1206,7 +1230,8 @@ impl ExplorerTab {
                     });
                     row.col(|ui| {
                         let text = if entry.is_dir {
-                            "–".to_owned()
+                            self.dir_size_text(&entry.path, false)
+                                .unwrap_or_else(|| "–".to_owned())
                         } else {
                             format_size(entry.size)
                         };
@@ -1446,6 +1471,13 @@ impl ExplorerTab {
                     self.flash("Pfad kopiert", false);
                 }
             }
+            MenuItem::DirSize => {
+                for path in self.targets() {
+                    if path.is_dir() {
+                        self.dir_sizes.start(ctx, &path);
+                    }
+                }
+            }
             MenuItem::Extract => {
                 if let Some(path) = self.selected.clone() {
                     self.run_op(ctx, false, move || {
@@ -1593,7 +1625,9 @@ impl ExplorerTab {
         }
         ui.label(RichText::new(&entry.name).strong().size(17.0));
         let size = if entry.is_dir {
-            String::new()
+            self.dir_size_text(&entry.path, true)
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default()
         } else {
             format!(" · {}", format_size(entry.size))
         };
@@ -1659,6 +1693,7 @@ enum MenuItem {
     Paste,
     CopyPath,
     Extract,
+    DirSize,
     NewFolder,
     Trash,
     Tag(&'static str),
@@ -1706,6 +1741,15 @@ fn context_menu(ui: &mut egui::Ui, path: &Path) -> Option<MenuItem> {
     );
     if crate::archive::is_zip(path) {
         item(ui, icon::FILE_ZIP, "Entpacken", "", MenuItem::Extract);
+    }
+    if path.is_dir() {
+        item(
+            ui,
+            icon::CHART_PIE_SLICE,
+            "Größe berechnen",
+            "",
+            MenuItem::DirSize,
+        );
     }
     ui.separator();
     // Tags als farbige Punkte; ein Klick setzt oder entfernt den Tag.
