@@ -57,10 +57,10 @@ pub fn extract(base: &Url, html: &str) -> Page {
             let Some(href) = a.value().attr("href") else {
                 continue;
             };
-            if let Some(url) = normalize_link(&base, href) {
-                if !links.contains(&url) {
-                    links.push(url);
-                }
+            if let Some(url) = normalize_link(&base, href)
+                && !links.contains(&url)
+            {
+                links.push(url);
             }
         }
     }

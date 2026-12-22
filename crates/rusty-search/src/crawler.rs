@@ -140,14 +140,14 @@ pub fn crawl(
         let robot = robots
             .entry(origin.clone())
             .or_insert_with(|| fetch_robots(&agent, &origin));
-        if let Some(robot) = robot {
-            if !robot.allowed(url.as_str()) {
-                on_event(CrawlEvent::Skipped {
-                    url: url.to_string(),
-                    reason: "robots.txt verbietet den Abruf".into(),
-                });
-                continue;
-            }
+        if let Some(robot) = robot
+            && !robot.allowed(url.as_str())
+        {
+            on_event(CrawlEvent::Skipped {
+                url: url.to_string(),
+                reason: "robots.txt verbietet den Abruf".into(),
+            });
+            continue;
         }
         let delay = robot
             .as_ref()
@@ -215,7 +215,7 @@ pub fn crawl(
                 title: page.title.clone(),
                 count: indexed,
             });
-            if indexed % 20 == 0 {
+            if indexed.is_multiple_of(20) {
                 writer.commit()?;
             }
         } else {

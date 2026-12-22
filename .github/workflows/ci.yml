@@ -25,3 +25,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo test --locked --workspace
+      - name: Tempo-Test der Suche
+        run: cargo run --locked -p rusty-search --example bench -- 2000 | tee -a "$GITHUB_STEP_SUMMARY"
