@@ -70,6 +70,10 @@ pub struct Settings {
     /// Index des aktiven Tabs in `session`.
     pub session_active: usize,
     pub bookmarks: Vec<Bookmark>,
+    /// `false`, solange Rusty läuft; `true` nach sauberem Beenden. Ist es
+    /// beim Start `false`, ist Rusty abgestürzt, und Webseiten der letzten
+    /// Sitzung werden nicht automatisch neu geladen.
+    pub clean_exit: bool,
 }
 
 impl Default for Settings {
@@ -86,6 +90,7 @@ impl Default for Settings {
             session: Vec::new(),
             session_active: 0,
             bookmarks: default_bookmarks(),
+            clean_exit: true,
         }
     }
 }
@@ -106,6 +111,23 @@ pub fn default_bookmarks() -> Vec<Bookmark> {
     .collect()
 }
 
+/// Ergebnis von [`Settings::load`].
+pub struct Loaded {
+    pub settings: Settings,
+    /// `false`: Die Datei existiert, ließ sich aber nicht lesen. Dann nicht
+    /// speichern, sonst gingen die echten Einstellungen verloren.
+    pub writable: bool,
+}
+
+/// `settings.json.bak-<Sekunden seit 1970>`, damit ältere Sicherungen bleiben.
+fn backup_path(path: &Path) -> PathBuf {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    path.with_extension(format!("json.bak-{secs}"))
+}
+
 /// Höchstzahl gemerkter Suchanfragen.
 pub const HISTORY_LIMIT: usize = 50;
 
@@ -115,35 +137,96 @@ impl Settings {
         dirs::config_dir().map(|d| d.join("Rusty").join("settings.json"))
     }
 
-    /// Lädt die Einstellungen; fehlt die Datei oder ist sie kaputt, gelten
-    /// die Standardwerte (eine kaputte Datei wird als `.bak` beiseitegelegt).
-    pub fn load(path: &Path) -> Self {
+    /// Lädt die Einstellungen.
+    ///
+    /// - Datei fehlt: Standardwerte, Speichern erlaubt.
+    /// - Datei nicht lesbar (Rechte, Laufwerk weg …): Standardwerte, aber
+    ///   [`Loaded::writable`] ist `false`, damit Rusty die echte Datei nicht
+    ///   mit Standardwerten überschreibt.
+    /// - Einzelne Felder ungültig (z. B. ein Wert aus einer neueren Version):
+    ///   nur diese Felder fallen auf den Standard zurück, der Rest bleibt.
+    /// - Kein gültiges JSON: Sicherung mit Zeitstempel, dann Standardwerte.
+    pub fn load(path: &Path) -> Loaded {
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
-            Err(_) => return Self::default(),
-        };
-        match serde_json::from_str::<Settings>(&text) {
-            Ok(mut s) => {
-                s.sanitize();
-                s
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Loaded {
+                    settings: Self::default(),
+                    writable: true,
+                };
             }
             Err(err) => {
-                eprintln!("Einstellungen unlesbar ({err}), nutze Standardwerte");
-                let _ = fs::rename(path, path.with_extension("json.bak"));
+                eprintln!(
+                    "Rusty: Einstellungen nicht lesbar ({err}); sie werden nicht überschrieben"
+                );
+                return Loaded {
+                    settings: Self::default(),
+                    writable: false,
+                };
+            }
+        };
+        let settings = match serde_json::from_str::<serde_json::Value>(&text) {
+            Ok(serde_json::Value::Object(map)) => Self::from_fields(map),
+            Ok(_) | Err(_) => {
+                let backup = backup_path(path);
+                eprintln!(
+                    "Rusty: Einstellungen unlesbar, Sicherung unter {}",
+                    backup.display()
+                );
+                let _ = fs::copy(path, &backup);
                 Self::default()
             }
+        };
+        Loaded {
+            settings,
+            writable: true,
         }
     }
 
-    /// Speichert atomar nach `path`.
+    /// Übernimmt Feld für Feld, was sich lesen lässt.
+    fn from_fields(map: serde_json::Map<String, serde_json::Value>) -> Self {
+        let mut merged = match serde_json::to_value(Self::default()) {
+            Ok(serde_json::Value::Object(m)) => m,
+            _ => return Self::default(),
+        };
+        for (key, value) in map {
+            if !merged.contains_key(&key) {
+                continue;
+            }
+            let old = merged.insert(key.clone(), value);
+            if serde_json::from_value::<Settings>(serde_json::Value::Object(merged.clone()))
+                .is_err()
+            {
+                eprintln!("Rusty: Einstellung „{key}“ ungültig, nutze Standardwert");
+                if let Some(old) = old {
+                    merged.insert(key, old);
+                }
+            }
+        }
+        let mut s: Settings =
+            serde_json::from_value(serde_json::Value::Object(merged)).unwrap_or_default();
+        s.sanitize();
+        s
+    }
+
+    /// Speichert atomar nach `path`. Die temporäre Datei ist pro Prozess
+    /// eindeutig, damit sich zwei offene Rusty-Fenster nicht in die Quere
+    /// kommen; auf die Platte geschrieben wird mit `sync_all`.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
         let text = serde_json::to_string_pretty(self).map_err(io::Error::other)?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, path)
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        {
+            use std::io::Write;
+            let mut file = fs::File::create(&tmp)?;
+            file.write_all(text.as_bytes())?;
+            file.sync_all()?;
+        }
+        fs::rename(&tmp, path).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })
     }
 
     /// Bringt Werte aus einer alten oder von Hand bearbeiteten Datei in
@@ -207,7 +290,7 @@ mod tests {
         s.session = vec!["https://servo.org/".into(), "~".into()];
         s.session_active = 1;
         s.save(&path).unwrap();
-        assert_eq!(Settings::load(&path), s);
+        assert_eq!(Settings::load(&path).settings, s);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -217,7 +300,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         fs::write(&path, r#"{ "zoom": 9.0, "session_active": 4 }"#).unwrap();
-        let s = Settings::load(&path);
+        let s = Settings::load(&path).settings;
         assert_eq!(s.zoom, 2.0);
         assert_eq!(s.session_active, 0);
         assert_eq!(s.bookmarks, default_bookmarks());
@@ -230,8 +313,19 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("settings.json");
         fs::write(&path, "{ kaputt").unwrap();
-        assert_eq!(Settings::load(&path), Settings::default());
-        assert!(path.with_extension("json.bak").exists());
+        let loaded = Settings::load(&path);
+        assert_eq!(loaded.settings, Settings::default());
+        assert!(loaded.writable);
+        let backups = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.json.bak-")
+            })
+            .count();
+        assert_eq!(backups, 1);
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -250,5 +344,33 @@ mod tests {
         assert!(s.is_bookmarked("https://example.org/"));
         assert!(!s.toggle_bookmark("Beispiel", "https://example.org/"));
         assert!(!s.is_bookmarked("https://example.org/"));
+    }
+
+    #[test]
+    fn invalid_field_keeps_the_rest() {
+        let dir = std::env::temp_dir().join(format!("rusty-settings-field-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        fs::write(
+            &path,
+            r#"{ "mode": "Regenbogen", "accent": "Patina", "bookmarks": [{"title": "X", "address": "https://x.org"}] }"#,
+        )
+        .unwrap();
+        let s = Settings::load(&path).settings;
+        assert_eq!(s.mode, Mode::default());
+        assert_eq!(s.accent, Accent::Patina);
+        assert_eq!(s.bookmarks.len(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_file_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!("rusty-settings-dir-{}", std::process::id()));
+        // Ein Ordner statt einer Datei: Lesen scheitert, aber nicht mit NotFound.
+        let path = dir.join("settings.json");
+        fs::create_dir_all(&path).unwrap();
+        assert!(!Settings::load(&path).writable);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.3.0, mit Einstellungen, hellem Design und Lesezeichen.** Vieles ist noch einfach gehalten.
+> Status: **0.3.1, mit Einstellungen, hellem Design und Lesezeichen.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
