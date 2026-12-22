@@ -98,12 +98,68 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     // Unterscheidung (macOS, Windows) zeigt das Ziel auf dieselbe Datei,
     // das ist erlaubt. Auf Laufwerken mit Unterscheidung kann es aber eine
     // andere Datei sein, die rename sonst überschreiben würde.
-    if target.symlink_metadata().is_ok() && !same_file(path, &target) {
+    // Nur andere Schreibweise desselben Namens zählt als „dieselbe Datei“;
+    // ein Hardlink unter anderem Namen ist ein anderer Eintrag.
+    let case_only = path
+        .file_name()
+        .is_some_and(|n| n.to_string_lossy().to_lowercase() == new_name.to_lowercase());
+    let same = case_only && same_file(path, &target);
+    if target.symlink_metadata().is_ok() && !same {
         return Err(format!("„{new_name}“ gibt es hier schon"));
     }
-    fs::rename(path, &target).map_err(|e| e.to_string())?;
+    let result = if same {
+        // Nur Schreibweise geändert, dieselbe Datei.
+        fs::rename(path, &target)
+    } else {
+        rename_no_replace(path, &target)
+    };
+    result.map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => format!("„{new_name}“ gibt es hier schon"),
+        _ => e.to_string(),
+    })?;
     crate::tags::moved(path, &target);
     Ok(target)
+}
+
+/// Umbenennen, das ein vorhandenes Ziel nie ersetzt, auch wenn es erst
+/// nach der Prüfung angelegt wurde (Linux: renameat2, macOS: renamex_np).
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let a = CString::new(from.as_os_str().as_bytes())?;
+        let b = CString::new(to.as_os_str().as_bytes())?;
+        #[cfg(target_os = "linux")]
+        // SAFETY: Zwei gültige, nullterminierte Pfade.
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                a.as_ptr(),
+                libc::AT_FDCWD,
+                b.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        // SAFETY: Zwei gültige, nullterminierte Pfade.
+        let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        // Dateisysteme ohne diese Funktion: unten wie bisher.
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+        ) {
+            return Err(err);
+        }
+    }
+    if to.symlink_metadata().is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(from, to)
 }
 
 /// Kopiert oder verschiebt `sources` nach `dest_dir`. Gleichnamige Ziele
@@ -127,13 +183,28 @@ pub fn paste(sources: &[PathBuf], dest_dir: &Path, cut: bool) -> Result<Vec<Path
             done.push(src.clone());
             continue;
         }
-        let target = unique_path(dest_dir, &name);
-        let result = if cut {
-            move_path(src, &target).inspect(|_| crate::tags::moved(src, &target))
-        } else {
-            copy_recursive(src, &target)
+        // Legt jemand den freien Namen gleichzeitig an (z. B. ein zweites
+        // Einfügen), gilt der nächste freie Name; überschrieben oder
+        // gelöscht wird dabei nie etwas Fremdes.
+        let mut attempt = 0;
+        let target = loop {
+            let target = unique_path(dest_dir, &name);
+            let result = if cut {
+                move_path(src, &target)
+            } else {
+                copy_recursive(src, &target)
+            };
+            match result {
+                Ok(()) => break target,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < 20 => {
+                    attempt += 1;
+                }
+                Err(e) => return Err(format!("{name}: {e}")),
+            }
         };
-        result.map_err(|e| format!("{name}: {e}"))?;
+        if cut {
+            crate::tags::moved(src, &target);
+        }
         done.push(target);
     }
     Ok(done)
@@ -175,7 +246,8 @@ fn inside(dir: &Path, folder: &Path) -> bool {
 /// gelöscht; jeder andere Fehler (z. B. fehlende Rechte) wird gemeldet,
 /// ohne etwas anzufassen.
 fn move_path(src: &Path, target: &Path) -> io::Result<()> {
-    match fs::rename(src, target) {
+    // Wie beim Umbenennen: ein inzwischen vorhandenes Ziel nie ersetzen.
+    match rename_no_replace(src, target) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
             copy_recursive(src, target)?;
@@ -208,9 +280,11 @@ fn remove_copied(src: &Path, target: &Path) -> io::Result<()> {
 /// kopiert, nicht verfolgt (sonst drohen Schleifen). Schlägt das Kopieren
 /// fehl, wird das unvollständige Ziel wieder entfernt.
 pub fn copy_recursive(src: &Path, target: &Path) -> io::Result<()> {
-    let result = copy_inner(src, target);
-    if result.is_err() {
-        // Das Ziel war vorher frei (unique_path), also gehört alles dort uns.
+    let mut created = false;
+    let result = copy_inner(src, target, &mut created);
+    // Nur aufräumen, was dieser Aufruf selbst angelegt hat. Scheiterte
+    // schon das Anlegen (Ziel gibt es inzwischen), gehört es jemand anderem.
+    if result.is_err() && created {
         let _ = match target.symlink_metadata() {
             Ok(m) if m.is_dir() => fs::remove_dir_all(target),
             Ok(_) => fs::remove_file(target),
@@ -220,18 +294,22 @@ pub fn copy_recursive(src: &Path, target: &Path) -> io::Result<()> {
     result
 }
 
-fn copy_inner(src: &Path, target: &Path) -> io::Result<()> {
+/// `created` wird gesetzt, sobald das oberste Ziel angelegt ist.
+fn copy_inner(src: &Path, target: &Path, created: &mut bool) -> io::Result<()> {
     let meta = src.symlink_metadata()?;
     let kind = meta.file_type();
     if kind.is_symlink() {
         let link = fs::read_link(src)?;
-        return symlink(&link, target);
+        symlink(&link, target)?;
+        *created = true;
+        return Ok(());
     }
     if meta.is_dir() {
         fs::create_dir(target)?;
+        *created = true;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            copy_inner(&entry.path(), &target.join(entry.file_name()))?;
+            copy_inner(&entry.path(), &target.join(entry.file_name()), created)?;
         }
         return Ok(());
     }
@@ -249,6 +327,7 @@ fn copy_inner(src: &Path, target: &Path) -> io::Result<()> {
         .write(true)
         .create_new(true)
         .open(target)?;
+    *created = true;
     io::copy(&mut from, &mut to)?;
     to.set_permissions(meta.permissions())?;
     Ok(())
@@ -398,6 +477,47 @@ mod tests {
             // Keine halbe Kopie bleibt liegen.
             assert!(target.symlink_metadata().is_err());
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rename_refuses_existing_target() {
+        let dir = temp("noreplace");
+        fs::write(dir.join("a.txt"), "a").unwrap();
+        fs::write(dir.join("b.txt"), "b").unwrap();
+        let err = rename_no_replace(&dir.join("a.txt"), &dir.join("b.txt")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "b");
+        rename_no_replace(&dir.join("a.txt"), &dir.join("c.txt")).unwrap();
+        assert!(dir.join("c.txt").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn failed_copy_keeps_foreign_target() {
+        let dir = temp("foreign");
+        fs::create_dir_all(dir.join("quelle")).unwrap();
+        fs::write(dir.join("quelle/a.txt"), "neu").unwrap();
+        // Jemand hat das Ziel inzwischen angelegt, mit eigenem Inhalt.
+        fs::create_dir_all(dir.join("ziel")).unwrap();
+        fs::write(dir.join("ziel/fremd.txt"), "fremd").unwrap();
+        let err = copy_recursive(&dir.join("quelle"), &dir.join("ziel")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read_to_string(dir.join("ziel/fremd.txt")).unwrap(),
+            "fremd"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_onto_hardlink_is_refused() {
+        let dir = temp("hardlink");
+        fs::write(dir.join("a.txt"), "a").unwrap();
+        fs::hard_link(dir.join("a.txt"), dir.join("b.txt")).unwrap();
+        assert!(rename(&dir.join("a.txt"), "b.txt").is_err());
+        assert!(dir.join("a.txt").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

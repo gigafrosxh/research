@@ -6279,7 +6279,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "dirs",
  "dpi",
@@ -6288,6 +6288,7 @@ dependencies = [
  "egui_extras",
  "euclid",
  "image",
+ "libc",
  "open",
  "rustls",
  "rusty-search",
@@ -6300,7 +6301,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-search"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "dirs",
  "ego-tree",

@@ -19,6 +19,7 @@ pub enum Command {
     NewTab,
     CloseTab,
     ReopenTab,
+    TogglePin,
     Settings,
     History,
     Index,
@@ -28,6 +29,7 @@ pub enum Command {
     Back,
     Forward,
     Files,
+    ToggleGrid,
     Mode(Mode),
     ZoomIn,
     ZoomOut,
@@ -83,6 +85,12 @@ fn commands() -> Vec<Item> {
             "⌘⇧T",
             Command::ReopenTab,
         ),
+        c(
+            icon::PUSH_PIN,
+            "Tab anheften oder lösen",
+            "",
+            Command::TogglePin,
+        ),
         c(icon::GEAR_SIX, "Einstellungen", "⌘,", Command::Settings),
         c(
             icon::CLOCK_COUNTER_CLOCKWISE,
@@ -107,6 +115,12 @@ fn commands() -> Vec<Item> {
         c(icon::ARROW_LEFT, "Zurück", "⌘[", Command::Back),
         c(icon::ARROW_RIGHT, "Vorwärts", "⌘]", Command::Forward),
         c(icon::FOLDER, "Dateien öffnen", "⌘E", Command::Files),
+        c(
+            icon::SQUARES_FOUR,
+            "Explorer: Raster oder Liste",
+            "",
+            Command::ToggleGrid,
+        ),
         c(
             icon::MOON,
             "Design: Dunkel",

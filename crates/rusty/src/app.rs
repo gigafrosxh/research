@@ -40,6 +40,8 @@ enum TabKind {
 
 struct Tab {
     kind: TabKind,
+    /// Angeheftet: schmal, links, Cmd+W schließt ihn nicht versehentlich.
+    pinned: bool,
 }
 
 impl Tab {
@@ -132,11 +134,21 @@ enum Action {
     ReopenTab,
     /// Tab von einer Stelle an eine andere schieben.
     MoveTab(usize, usize),
+    /// Aktiven Tab schließen (Cmd+W); angeheftete bleiben.
+    CloseActive,
+    /// Alle anderen nicht angehefteten Tabs schließen.
+    CloseOthers(usize),
+    /// Nicht angeheftete Tabs rechts davon schließen.
+    CloseRight(usize),
+    /// Tab anheften (`true`) oder lösen.
+    Pin(usize, bool),
     ToggleSidebar,
     SetMode(theme::Mode),
     /// Zoom ändern; `None` setzt auf 100 % zurück.
     Zoom(Option<f32>),
     OpenPalette,
+    /// Explorer im aktiven Tab zwischen Raster und Liste umschalten.
+    ToggleGrid,
     Back,
     Forward,
     Up,
@@ -157,7 +169,7 @@ pub struct RustyApp {
     settings_writable: bool,
     /// Zuletzt erfolgreich gespeicherte Sitzung; nach einem Fehlschlag wird
     /// beim nächsten Durchlauf erneut gespeichert.
-    session_saved: Option<(Vec<String>, usize)>,
+    session_saved: Option<(Vec<String>, usize, usize)>,
     /// Zuletzt angewendetes Systemdesign (für „Wie das System“).
     system_theme: Option<egui::Theme>,
     tabs: Vec<Tab>,
@@ -193,6 +205,9 @@ pub struct RustyApp {
     tab_drag: Option<usize>,
 }
 
+/// Breite eines angehefteten Tabs (nur Symbol).
+const PINNED_WIDTH: f32 = 40.0;
+
 /// So viele geschlossene Tabs merkt sich Rusty.
 const CLOSED_LIMIT: usize = 25;
 
@@ -226,24 +241,49 @@ impl RustyApp {
         // nicht bei jedem Start wieder zuschlagen.
         let crashed = !settings.clean_exit;
         // Kommandozeile geht vor, sonst je nach Einstellung die letzte Sitzung.
-        let (mut targets, mut active) = if !open.is_empty() {
-            (open, 0)
+        let (targets, active, pinned) = if !open.is_empty() {
+            (open, 0, 0)
         } else {
             match settings.startup {
-                Startup::LetzteSitzung => (settings.session.clone(), settings.session_active),
-                Startup::Startseite => (Vec::new(), 0),
-                Startup::Dateien => (vec!["~".to_owned()], 0),
+                Startup::LetzteSitzung => (
+                    settings.session.clone(),
+                    settings.session_active,
+                    settings.session_pinned,
+                ),
+                Startup::Startseite => (Vec::new(), 0, 0),
+                Startup::Dateien => (vec!["~".to_owned()], 0, 0),
             }
         };
+        // Pro Tab: (Adresse, angeheftet, war aktiv).
+        let mut restore: Vec<(String, bool, bool)> = targets
+            .into_iter()
+            .enumerate()
+            .map(|(i, t)| (t, i < pinned, i == active))
+            .collect();
+        let mut dropped = Vec::new();
         if crashed {
-            let before = targets.len();
-            targets.retain(|t| !(t.starts_with("http://") || t.starts_with("https://")));
-            if targets.len() != before {
+            restore.retain(|(t, ..)| {
+                let web = t.starts_with("http://") || t.starts_with("https://");
+                if web {
+                    dropped.push(t.clone());
+                }
+                !web
+            });
+            if !dropped.is_empty() {
                 eprintln!(
-                    "Rusty: letzter Lauf nicht sauber beendet, Webseiten der Sitzung nicht neu geladen"
+                    "Rusty: letzter Lauf nicht sauber beendet, Webseiten der Sitzung mit Cmd+Shift+T wieder öffnen"
                 );
-                active = 0;
             }
+        }
+        // Läuft schon ein Rusty, speichert dieses Fenster nichts: Sonst
+        // überschreiben sich beide Verlauf, Tags und Sitzung.
+        let first = History::default_path()
+            .as_deref()
+            .and_then(|p| p.parent())
+            .is_none_or(crate::store::claim_instance);
+        let settings_writable = settings_writable && first;
+        if !first {
+            eprintln!("Rusty: läuft schon, dieses Fenster speichert nichts");
         }
         settings.clean_exit = false;
         let mut app = Self {
@@ -257,10 +297,11 @@ impl RustyApp {
             system_theme: cc.egui_ctx.system_theme(),
             tabs: vec![Tab {
                 kind: TabKind::Start,
+                pinned: false,
             }],
             active: 0,
             address: String::new(),
-            address_focus: targets.iter().all(|t| t.is_empty()),
+            address_focus: restore.iter().all(|(t, ..)| t.is_empty()),
             address_editing: false,
             actions: Vec::new(),
             session_checked: std::time::Instant::now(),
@@ -276,11 +317,20 @@ impl RustyApp {
             suggestion_index: None,
             suggestions_hovered: false,
             address_typed: false,
-            closed: Vec::new(),
+            // Nach einem Absturz nicht geladene Webseiten: über „Zuletzt
+            // geschlossenen Tab öffnen“ einzeln zurückholen.
+            closed: dropped.into_iter().rev().take(CLOSED_LIMIT).rev().collect(),
             palette: None,
             tab_drag: None,
         };
-        for (i, target) in targets.into_iter().enumerate() {
+        let active = restore.iter().position(|(_, _, a)| *a).unwrap_or(0);
+        let pinned: Vec<usize> = restore
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, p, _))| *p)
+            .map(|(i, _)| i)
+            .collect();
+        for (i, (target, ..)) in restore.into_iter().enumerate() {
             if i > 0 {
                 app.actions.push(Action::NewTab);
             }
@@ -288,9 +338,12 @@ impl RustyApp {
                 app.actions.push(Action::Navigate(target));
             }
         }
-        if active > 0 {
-            app.actions.push(Action::Select(active));
+        // Angeheftete liegen vorne und behalten ihre Reihenfolge.
+        for i in pinned {
+            app.actions.push(Action::Pin(i, true));
         }
+        // Immer auswählen: Ohne das bliebe der zuletzt geöffnete Tab aktiv.
+        app.actions.push(Action::Select(active));
         // clean_exit = false sofort festhalten.
         app.write_settings();
         app
@@ -330,8 +383,9 @@ impl RustyApp {
             Target::Folder(path) => Action::OpenFolderNewTab(path),
             Target::Command(c) => match c {
                 Command::NewTab => Action::NewTab,
-                Command::CloseTab => Action::CloseTab(self.active),
+                Command::CloseTab => Action::CloseActive,
                 Command::ReopenTab => Action::ReopenTab,
+                Command::TogglePin => Action::Pin(self.active, !self.tabs[self.active].pinned),
                 Command::Settings => Action::OpenSettings,
                 Command::History => Action::OpenHistory,
                 Command::Index => Action::OpenIndex,
@@ -344,6 +398,7 @@ impl RustyApp {
                     Some(home) => Action::OpenFolderNewTab(home),
                     None => return,
                 },
+                Command::ToggleGrid => Action::ToggleGrid,
                 Command::Mode(m) => Action::SetMode(m),
                 Command::ZoomIn => Action::Zoom(Some(0.1)),
                 Command::ZoomOut => Action::Zoom(Some(-0.1)),
@@ -351,6 +406,69 @@ impl RustyApp {
             },
         };
         self.actions.push(action);
+    }
+
+    fn close_tab(&mut self, i: usize) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        self.tab_drag = None;
+        let address = self.tabs[i].session_address();
+        if !address.is_empty() {
+            self.closed.retain(|a| *a != address);
+            self.closed.push(address);
+            if self.closed.len() > CLOSED_LIMIT {
+                self.closed.remove(0);
+            }
+        }
+        if self.tabs.len() == 1 {
+            self.tabs[0] = Tab {
+                kind: TabKind::Start,
+                pinned: false,
+            };
+            self.active = 0;
+            self.address.clear();
+        } else {
+            if let TabKind::Web(w) = &self.tabs[i].kind {
+                w.set_active(false);
+            }
+            self.tabs.remove(i);
+            let next = if self.active > i || self.active == self.tabs.len() {
+                self.active.saturating_sub(1)
+            } else {
+                self.active
+            };
+            self.active = next;
+            self.select(next);
+        }
+    }
+
+    /// Anzahl angehefteter Tabs (sie stehen immer links).
+    fn pinned_count(&self) -> usize {
+        self.tabs.iter().take_while(|t| t.pinned).count()
+    }
+
+    /// Verschiebt einen Tab; angeheftete bleiben links, die übrigen rechts.
+    /// Verschiebt einen Tab und gibt seine tatsächliche neue Stelle zurück
+    /// (angeheftete Tabs bleiben links, die übrigen rechts davon).
+    fn move_tab(&mut self, from: usize, to: usize) -> usize {
+        if from >= self.tabs.len() {
+            return from;
+        }
+        let pinned = self.tabs[from].pinned;
+        let count = self.tabs.iter().filter(|t| t.pinned).count();
+        let to = if pinned {
+            to.min(count.saturating_sub(1))
+        } else {
+            to.max(count).min(self.tabs.len() - 1)
+        };
+        if from == to {
+            return from;
+        }
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        self.active = moved_index(self.active, from, to);
+        to
     }
 
     /// Servo bei Bedarf starten.
@@ -362,6 +480,7 @@ impl RustyApp {
     fn save_settings(&mut self) {
         self.settings.session = self.tabs.iter().map(Tab::session_address).collect();
         self.settings.session_active = self.active;
+        self.settings.session_pinned = self.pinned_count();
         self.write_settings();
     }
 
@@ -372,10 +491,16 @@ impl RustyApp {
         let Some(path) = &self.settings_path else {
             return;
         };
-        match self.settings.save(path) {
-            Ok(()) => {
-                self.session_saved =
-                    Some((self.settings.session.clone(), self.settings.session_active));
+        // Im Hintergrund: Die Datei wird mit sync_all geschrieben, das
+        // kann auf langsamen Laufwerken spürbar dauern.
+        match self.settings.to_bytes() {
+            Ok(bytes) => {
+                crate::store::save_later(path.clone(), bytes);
+                self.session_saved = Some((
+                    self.settings.session.clone(),
+                    self.settings.session_active,
+                    self.settings.session_pinned,
+                ));
             }
             Err(err) => {
                 eprintln!("Rusty: Einstellungen nicht gespeichert: {err}");
@@ -385,12 +510,16 @@ impl RustyApp {
     }
 
     fn save_history(&mut self) {
-        if !self.history_dirty {
-            return;
-        }
         let Some(path) = &self.history_path else {
             return;
         };
+        // Letztes Schreiben gescheitert: erneut versuchen.
+        if crate::store::take_failed(path) {
+            self.history_dirty = true;
+        }
+        if !self.history_dirty {
+            return;
+        }
         // Schreiben im Hintergrund; der Verlauf kann 5.000 Einträge haben.
         match self.history.to_bytes() {
             Ok(bytes) => {
@@ -406,9 +535,16 @@ impl RustyApp {
         // Fertig indexierte besuchte Seiten im Verlauf vermerken, damit
         // „Verlauf löschen“ sie auch aus dem Index nehmen kann.
         if let Some(indexer) = &self.visit_indexer {
+            let mut orphans = Vec::new();
             for (visited, indexed) in indexer.finished() {
-                self.history_dirty |= self.history.set_indexed(&visited, &indexed);
+                if self.history.visits.iter().any(|v| v.url == visited) {
+                    self.history_dirty |= self.history.set_indexed(&visited, &indexed);
+                } else {
+                    // Eintrag wurde gelöscht, während die Seite noch lud.
+                    orphans.push(indexed);
+                }
             }
+            indexer.remove(orphans);
         }
         let now = history::now();
         let mut new_visits = Vec::new();
@@ -447,7 +583,7 @@ impl RustyApp {
                 _ => {
                     let recorded = self.history.record(&url, &title, now);
                     self.history_dirty |= recorded;
-                    if recorded && self.settings.index_visits {
+                    if recorded && self.settings.index_visits && !crate::store::readonly() {
                         new_visits.push(url.clone());
                     }
                     w.recorded = Some((url, title));
@@ -469,7 +605,9 @@ impl RustyApp {
     /// Nimmt Seiten, die Rusty aus dem Verlauf indexiert hat, wieder aus
     /// dem Suchindex (im Hintergrund).
     fn remove_from_index(&mut self, urls: Vec<String>) {
-        if urls.is_empty() {
+        // Ein zweites Fenster ändert den Index nicht: Es speichert keinen
+        // Verlauf, die Zuordnung zum Löschen ginge verloren.
+        if urls.is_empty() || crate::store::readonly() {
             return;
         }
         if self.visit_indexer.is_none() {
@@ -497,6 +635,7 @@ impl RustyApp {
         }
         self.tabs.push(Tab {
             kind: TabKind::History(String::new()),
+            pinned: false,
         });
         let last = self.tabs.len() - 1;
         self.select(last);
@@ -510,8 +649,13 @@ impl RustyApp {
         }
         self.session_checked = std::time::Instant::now();
         self.save_history();
+        if let Some(path) = &self.settings_path
+            && crate::store::take_failed(path)
+        {
+            self.session_saved = None;
+        }
         let session: Vec<String> = self.tabs.iter().map(Tab::session_address).collect();
-        let current = Some((session, self.active));
+        let current = Some((session, self.active, self.pinned_count()));
         if current != self.session_saved {
             self.save_settings();
         }
@@ -641,6 +785,8 @@ impl RustyApp {
         explorer.show_hidden = self.settings.show_hidden;
         let tab = Tab {
             kind: TabKind::Files(Box::new(explorer)),
+            // Ersetzt den aktiven Tab: Anheftung bleibt erhalten.
+            pinned: !new_tab && self.tabs[self.active].pinned,
         };
         if new_tab {
             self.tabs.push(tab);
@@ -677,6 +823,7 @@ impl RustyApp {
         }
         self.tabs.push(Tab {
             kind: TabKind::Settings,
+            pinned: false,
         });
         let last = self.tabs.len() - 1;
         self.select(last);
@@ -747,6 +894,7 @@ impl RustyApp {
         }
         self.tabs.push(Tab {
             kind: TabKind::Index(Box::new(IndexTab::new())),
+            pinned: false,
         });
         let last = self.tabs.len() - 1;
         self.select(last);
@@ -793,47 +941,54 @@ impl RustyApp {
                 Action::NewTab => {
                     self.tabs.push(Tab {
                         kind: TabKind::Start,
+                        pinned: false,
                     });
                     let last = self.tabs.len() - 1;
                     self.select(last);
                     self.address_focus = true;
                 }
                 Action::CloseTab(i) if i >= self.tabs.len() => {}
-                Action::CloseTab(i) => {
-                    self.tab_drag = None;
-                    let address = self.tabs[i].session_address();
-                    if !address.is_empty() {
-                        self.closed.retain(|a| *a != address);
-                        self.closed.push(address);
-                        if self.closed.len() > CLOSED_LIMIT {
-                            self.closed.remove(0);
+                Action::CloseTab(i) => self.close_tab(i),
+                Action::CloseActive => {
+                    // Angeheftete Tabs schließt Cmd+W nicht, es wechselt nur
+                    // zum ersten normalen Tab.
+                    if self.tabs[self.active].pinned {
+                        if let Some(i) = self.tabs.iter().position(|t| !t.pinned) {
+                            self.select(i);
                         }
-                    }
-                    if self.tabs.len() == 1 {
-                        self.tabs[0] = Tab {
-                            kind: TabKind::Start,
-                        };
-                        self.active = 0;
-                        self.address.clear();
                     } else {
-                        if let TabKind::Web(w) = &self.tabs[i].kind {
-                            w.set_active(false);
-                        }
-                        self.tabs.remove(i);
-                        let next = if self.active > i || self.active == self.tabs.len() {
-                            self.active.saturating_sub(1)
-                        } else {
-                            self.active
-                        };
-                        self.active = next;
-                        self.select(next);
+                        self.close_tab(self.active);
                     }
                 }
+                Action::CloseOthers(keep) => {
+                    for i in (0..self.tabs.len()).rev() {
+                        if i != keep && !self.tabs[i].pinned {
+                            self.close_tab(i);
+                        }
+                    }
+                }
+                Action::CloseRight(from) => {
+                    for i in (from + 1..self.tabs.len()).rev() {
+                        if !self.tabs[i].pinned {
+                            self.close_tab(i);
+                        }
+                    }
+                }
+                Action::Pin(i, pin) if i < self.tabs.len() && self.tabs[i].pinned != pin => {
+                    let count = self.tabs.iter().filter(|t| t.pinned).count();
+                    self.tabs[i].pinned = pin;
+                    // Angeheftete stehen links: ans Ende der angehefteten
+                    // bzw. an den Anfang der übrigen.
+                    let to = if pin { count } else { count.saturating_sub(1) };
+                    self.move_tab(i, to);
+                }
+                Action::Pin(..) => {}
                 Action::Select(i) => self.select(i),
                 Action::ReopenTab => {
                     if let Some(address) = self.closed.pop() {
                         self.tabs.push(Tab {
                             kind: TabKind::Start,
+                            pinned: false,
                         });
                         let last = self.tabs.len() - 1;
                         self.select(last);
@@ -855,6 +1010,11 @@ impl RustyApp {
                     };
                     self.settings_action(SettingsAction::Theme);
                 }
+                Action::ToggleGrid => {
+                    if let TabKind::Files(f) = &mut self.tabs[self.active].kind {
+                        f.grid = !f.grid;
+                    }
+                }
                 Action::OpenPalette => {
                     self.palette = match self.palette {
                         Some(_) => None,
@@ -862,10 +1022,13 @@ impl RustyApp {
                     };
                 }
                 Action::MoveTab(from, to) => {
-                    if from < self.tabs.len() && to < self.tabs.len() && from != to {
-                        let tab = self.tabs.remove(from);
-                        self.tabs.insert(to, tab);
-                        self.active = moved_index(self.active, from, to);
+                    if to < self.tabs.len() {
+                        let at = self.move_tab(from, to);
+                        // Der gezogene Tab steht dort, wo er wirklich
+                        // gelandet ist, nicht unbedingt unter dem Zeiger.
+                        if self.tab_drag == Some(from) {
+                            self.tab_drag = Some(at);
+                        }
                     }
                 }
                 Action::Navigate(input) => self.navigate(ctx, input),
@@ -912,7 +1075,7 @@ impl RustyApp {
                 self.actions.push(Action::NewTab);
             }
             if i.consume_key(cmd, egui::Key::W) {
-                self.actions.push(Action::CloseTab(self.active));
+                self.actions.push(Action::CloseActive);
             }
             // Cmd+1 bis Cmd+8 springen zum Tab, Cmd+9 zum letzten.
             const NUMBERS: [egui::Key; 9] = [
@@ -1123,9 +1286,19 @@ impl RustyApp {
                         self.settings.sidebar = true;
                     }
                     let count = self.tabs.len();
-                    let width = ((ui.available_width() - 70.0) / count as f32).clamp(110.0, 260.0);
-                    let rects: Vec<egui::Rect> =
-                        (0..count).map(|i| self.tab(ui, i, width)).collect();
+                    let pinned = self.pinned_count();
+                    let free = ui.available_width() - 70.0 - pinned as f32 * (PINNED_WIDTH + 4.0);
+                    let width = (free / (count - pinned).max(1) as f32).clamp(110.0, 260.0);
+                    let rects: Vec<egui::Rect> = (0..count)
+                        .map(|i| {
+                            let w = if self.tabs[i].pinned {
+                                PINNED_WIDTH
+                            } else {
+                                width
+                            };
+                            self.tab(ui, i, w)
+                        })
+                        .collect();
                     self.drag_tabs(ui, &rects);
                     if icon_button(ui, icon::PLUS, true, "Neuer Tab (⌘T)") {
                         self.actions.push(Action::NewTab);
@@ -1162,13 +1335,24 @@ impl RustyApp {
                 egui::StrokeKind::Inside,
             );
         }
-        painter.text(
-            rect.left_center() + egui::vec2(14.0, 0.0),
-            egui::Align2::LEFT_CENTER,
-            glyph,
-            egui::FontId::proportional(15.0),
-            glyph_color,
-        );
+        if self.tabs[i].pinned {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                glyph,
+                egui::FontId::proportional(15.0),
+                glyph_color,
+            );
+            response.clone().on_hover_text(&title);
+        } else {
+            painter.text(
+                rect.left_center() + egui::vec2(14.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                glyph,
+                egui::FontId::proportional(15.0),
+                glyph_color,
+            );
+        }
         let text_color = if active {
             theme::text()
         } else {
@@ -1180,12 +1364,49 @@ impl RustyApp {
             text_color,
         );
         job.wrap = egui::text::TextWrapping::truncate_at_width(width - 64.0);
-        let galley = painter.layout_job(job);
-        painter.galley(
-            egui::pos2(rect.left() + 34.0, rect.center().y - galley.size().y / 2.0),
-            galley,
-            text_color,
-        );
+        if !self.tabs[i].pinned {
+            let galley = painter.layout_job(job);
+            painter.galley(
+                egui::pos2(rect.left() + 34.0, rect.center().y - galley.size().y / 2.0),
+                galley,
+                text_color,
+            );
+        }
+        // Rechtsklick: Anheften, Schließen, Andere schließen …
+        let pinned = self.tabs[i].pinned;
+        response.context_menu(|ui| {
+            let (glyph, text) = if pinned {
+                (icon::PUSH_PIN_SLASH, "Lösen")
+            } else {
+                (icon::PUSH_PIN, "Anheften")
+            };
+            if ui.button(format!("{glyph}  {text}")).clicked() {
+                self.actions.push(Action::Pin(i, !pinned));
+            }
+            ui.separator();
+            if ui.button(format!("{}  Tab schließen", icon::X)).clicked() {
+                self.actions.push(Action::CloseTab(i));
+            }
+            if ui
+                .button(format!("{}  Andere Tabs schließen", icon::X_SQUARE))
+                .clicked()
+            {
+                self.actions.push(Action::CloseOthers(i));
+            }
+            if ui
+                .button(format!("{}  Tabs rechts schließen", icon::ARROW_LINE_RIGHT))
+                .clicked()
+            {
+                self.actions.push(Action::CloseRight(i));
+            }
+        });
+        if pinned {
+            // Angeheftet: nur das Symbol, mittig, ohne Schließen-Knopf.
+            if response.clicked() {
+                self.actions.push(Action::Select(i));
+            }
+            return rect;
+        }
         let close = egui::Rect::from_center_size(
             egui::pos2(rect.right() - 15.0, rect.center().y),
             egui::vec2(18.0, 18.0),
@@ -1239,7 +1460,6 @@ impl RustyApp {
             .unwrap_or(rects.len().saturating_sub(1));
         if target != dragged && dragged < rects.len() {
             self.actions.push(Action::MoveTab(dragged, target));
-            self.tab_drag = Some(target);
         }
     }
 
@@ -1579,6 +1799,16 @@ impl RustyApp {
                                 .small()
                                 .color(theme::text_dim()),
                         );
+                        if crate::store::readonly() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  Zweites Fenster: Verlauf, Tags und Sitzung werden nicht gespeichert",
+                                    icon::WARNING
+                                ))
+                                .small()
+                                .color(theme::amber()),
+                            );
+                        }
                         if matches!(self.tabs[self.active].kind, TabKind::Files(_)) {
                             ui.label(RichText::new("Vorschau").small().color(theme::text_dim()));
                             key_cap(ui, "Leertaste");
@@ -1680,13 +1910,11 @@ impl eframe::App for RustyApp {
     fn on_exit(&mut self) {
         self.settings.clean_exit = true;
         self.save_settings();
-        // Beim Beenden direkt schreiben: Der Hintergrund-Thread könnte
-        // sonst mit dem Programm enden, bevor er fertig ist.
-        if let Some(path) = &self.history_path
-            && let Err(err) = self.history.save(path)
-        {
-            eprintln!("Rusty: Verlauf nicht gespeichert: {err}");
-        }
+        self.history_dirty = true;
+        self.save_history();
+        // Alles läuft über den Schreib-Thread, in Reihenfolge; hier warten,
+        // bis er fertig ist (auch Tags, die gerade erst gesetzt wurden).
+        crate::store::flush(std::time::Duration::from_secs(10));
         // Web-Ansichten vor der Engine freigeben.
         self.tabs.clear();
         self.engine.take();

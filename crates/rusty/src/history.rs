@@ -53,6 +53,7 @@ impl History {
         crate::settings::load_json(path)
     }
 
+    #[cfg(test)]
     pub fn save(&self, path: &Path) -> io::Result<()> {
         crate::store::write_atomic(path, &self.to_bytes()?)
     }

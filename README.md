@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.5.1, mit Befehlspalette, besseren Tabs und Bildvorschau.** Vieles ist noch einfach gehalten.
+> Status: **0.6.0, mit Rasteransicht, angehefteten Tabs und site:-Suche.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -20,6 +20,9 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 - **Befehlspalette** (ab 0.5.0, ⌘K): Befehle, offene Tabs, Lesezeichen, Orte und Verlauf
   in einem Suchfeld, mit unscharfer Suche
 - **Tabs** lassen sich per Ziehen umsortieren; ⌘⇧T holt geschlossene Tabs zurück
+- **Rasteransicht** im Explorer (ab 0.6.0) mit Miniaturen für Bilder
+- **Angeheftete Tabs** (ab 0.6.0, Rechtsklick auf einen Tab), schmal und links
+- **site:-Filter** in der eigenen Suche (`rust site:rust-lang.org`), Suchwörter hervorgehoben
 - **Mehrfachauswahl** im Explorer (⌘-Klick, ⇧-Klick, ⌘A) und **Bildvorschau** mit der Leertaste
 - **Tags** (ab 0.4.0) für Dateien und Ordner per Rechtsklick; ein Klick auf einen Tag in
   der Seitenleiste zeigt alles mit diesem Tag
@@ -116,7 +119,8 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.4.0 | Dateioperationen, Verlauf mit Vorschlägen, Tags, besuchte Seiten im Index |
 | 0.5.0 | Befehlspalette, Tabs, Mehrfachauswahl, Bildvorschau |
 | 0.5.1 | Speichern im Hintergrund, ruhigerer Verlauf, Index aufräumen |
-| 0.6.0 | Verknüpfung mit Folio |
+| 0.6.0 | Rasteransicht, angeheftete Tabs, site:-Filter, Umbenennen ohne Ersetzen |
+| 0.7.0 | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
 

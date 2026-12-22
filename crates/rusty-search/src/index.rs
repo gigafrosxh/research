@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use tantivy::collector::{Count, TopDocs};
-use tantivy::query::QueryParser;
+use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, QueryParser, RegexQuery};
 use tantivy::schema::{Field, STORED, STRING, Schema, TEXT, Value};
 use tantivy::snippet::SnippetGenerator;
 use tantivy::{Index, IndexReader, IndexWriter, ReloadPolicy, TantivyDocument, Term, doc};
@@ -143,7 +143,25 @@ impl SearchIndex {
         parser.set_field_boost(f.title, 3.0);
         parser.set_field_boost(f.description, 1.5);
         parser.set_conjunction_by_default();
-        let (parsed, _errors) = parser.parse_query_lenient(query);
+        let (text, site) = split_site(query);
+        let (text_query, _errors) = parser.parse_query_lenient(&text);
+        let text_query: Box<dyn Query> = if text.trim().is_empty() {
+            Box::new(AllQuery)
+        } else {
+            text_query
+        };
+        // site:example.org: Host genau so oder eine Subdomain davon.
+        let parsed: Box<dyn Query> = match site {
+            Some(site) => {
+                let pattern = format!("(.*\\.)?{}", regex_escape(&site));
+                let host = RegexQuery::from_pattern(&pattern, f.host)?;
+                Box::new(BooleanQuery::new(vec![
+                    (Occur::Must, text_query),
+                    (Occur::Must, Box::new(host)),
+                ]))
+            }
+            None => text_query,
+        };
 
         let (top, total) = searcher.search(
             &parsed,
@@ -192,6 +210,42 @@ impl SearchIndex {
             took_ms: start.elapsed().as_millis(),
         })
     }
+}
+
+/// Trennt `site:host` von der übrigen Anfrage. Gibt den Suchtext und den
+/// Host (klein geschrieben, ohne Schema, Pfad und `www.`) zurück.
+pub fn split_site(query: &str) -> (String, Option<String>) {
+    let mut site = None;
+    let mut rest = Vec::new();
+    for word in query.split_whitespace() {
+        match word.strip_prefix("site:") {
+            Some(value) if !value.is_empty() => {
+                let value = value.to_lowercase();
+                let value = value
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://");
+                let host = value.split(['/', '?', '#']).next().unwrap_or_default();
+                let host = host.strip_prefix("www.").unwrap_or(host);
+                if !host.is_empty() {
+                    site = Some(host.to_owned());
+                }
+            }
+            _ => rest.push(word),
+        }
+    }
+    (rest.join(" "), site)
+}
+
+/// Maskiert Zeichen, die in einem regulären Ausdruck etwas bedeuten.
+fn regex_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for c in text.chars() {
+        if !c.is_alphanumeric() && c != '_' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Schreibt Seiten in den Index.
@@ -254,6 +308,39 @@ mod tests {
             followable: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn site_filter() {
+        assert_eq!(
+            split_site("rust site:https://www.Rust-Lang.org/learn buch"),
+            ("rust buch".to_owned(), Some("rust-lang.org".to_owned()))
+        );
+        assert_eq!(split_site("site: x"), ("site: x".to_owned(), None));
+        let index = SearchIndex::in_memory().unwrap();
+        let mut w = index.writer().unwrap();
+        for (url, body) in [
+            ("https://blog.rust-lang.org/a", "Rust Neuigkeiten"),
+            ("https://www.rust-lang.org/b", "Rust lernen"),
+            ("https://notrust-lang.org/c", "Rust woanders"),
+            ("https://example.com/d", "Rust anderswo"),
+        ] {
+            w.add(&page(url, "Seite", body)).unwrap();
+        }
+        w.commit().unwrap();
+        index.refresh();
+        let r = index.search("rust site:rust-lang.org", 0, 10).unwrap();
+        let mut urls: Vec<_> = r.hits.iter().map(|h| h.url.as_str()).collect();
+        urls.sort();
+        assert_eq!(
+            urls,
+            [
+                "https://blog.rust-lang.org/a",
+                "https://www.rust-lang.org/b"
+            ]
+        );
+        // Nur site: ohne Suchwort listet alle Seiten des Hosts.
+        assert_eq!(index.search("site:example.com", 0, 10).unwrap().total, 1);
     }
 
     #[test]

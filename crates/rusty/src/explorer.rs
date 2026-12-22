@@ -78,6 +78,108 @@ pub struct ExplorerTab {
     pending_rename: bool,
     /// Meldung der letzten Operation, mit Zeitpunkt; `true` = Fehler.
     message: Option<(String, bool, Instant)>,
+    /// Raster statt Liste.
+    pub(crate) grid: bool,
+    /// Spalten im Raster beim letzten Zeichnen (für Pfeil hoch/runter).
+    grid_columns: usize,
+    thumbs: Thumbnails,
+}
+
+/// Miniaturen für das Raster: im Hintergrund erzeugt, im Speicher gemerkt.
+struct Thumbnails {
+    textures: std::collections::HashMap<PathBuf, Option<egui::TextureHandle>>,
+    requests: Option<mpsc::Sender<PathBuf>>,
+    results: Option<Receiver<(PathBuf, Option<egui::ColorImage>)>>,
+}
+
+/// Kantenlänge einer Miniatur in Pixeln.
+const THUMB_PX: u32 = 160;
+/// So viele Miniaturen bleiben höchstens im Speicher.
+const THUMB_LIMIT: usize = 400;
+
+impl Thumbnails {
+    fn new() -> Self {
+        Self {
+            textures: std::collections::HashMap::new(),
+            requests: None,
+            results: None,
+        }
+    }
+
+    /// Miniatur für `path`, falls fertig; sonst wird sie angefordert.
+    fn get(&mut self, ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
+        self.poll(ctx);
+        if let Some(t) = self.textures.get(path) {
+            return t.clone();
+        }
+        if self.textures.len() >= THUMB_LIMIT {
+            self.textures.clear();
+        }
+        // Platzhalter, damit nicht jedes Bild erneut anfragt.
+        self.textures.insert(path.to_path_buf(), None);
+        let tx = self.requests.get_or_insert_with(|| {
+            let (tx, rx) = mpsc::channel::<PathBuf>();
+            let (done_tx, done_rx) = mpsc::channel();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                for path in rx {
+                    let image = thumbnail(&path);
+                    if done_tx.send((path, image)).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+            self.results = Some(done_rx);
+            tx
+        });
+        let _ = tx.send(path.to_path_buf());
+        None
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.results else { return };
+        for (path, image) in rx.try_iter() {
+            let texture = image.map(|img| {
+                ctx.load_texture(
+                    format!("thumb:{}", path.display()),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+            self.textures.insert(path, texture);
+        }
+    }
+}
+
+/// Kleines Vorschaubild; `None` bei Fehlern oder zu großen Bildern.
+fn thumbnail(path: &Path) -> Option<egui::ColorImage> {
+    let meta = std::fs::metadata(path).ok()?;
+    if meta.len() > PREVIEW_IMAGE_LIMIT {
+        return None;
+    }
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let (w, h) = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()?;
+    if u64::from(w) * u64::from(h) > PREVIEW_MAX_PIXELS {
+        return None;
+    }
+    let rgba = reader
+        .decode()
+        .ok()?
+        .thumbnail(THUMB_PX, THUMB_PX)
+        .to_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied(
+        [rgba.width() as usize, rgba.height() as usize],
+        rgba.as_raw(),
+    ))
 }
 
 struct Renaming {
@@ -146,6 +248,9 @@ impl ExplorerTab {
             pending_select: None,
             pending_rename: false,
             message: None,
+            grid: false,
+            grid_columns: 1,
+            thumbs: Thumbnails::new(),
         };
         tab.load(ctx, path);
         tab
@@ -517,6 +622,21 @@ impl ExplorerTab {
                             });
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let (glyph, hint) = if self.grid {
+                            (icon::LIST, "Als Liste anzeigen")
+                        } else {
+                            (icon::SQUARES_FOUR, "Als Raster anzeigen")
+                        };
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(glyph).size(17.0))
+                                    .min_size(egui::vec2(30.0, 28.0)),
+                            )
+                            .on_hover_text(hint)
+                            .clicked()
+                        {
+                            self.grid = !self.grid;
+                        }
                         let preview = ui
                             .add(
                                 egui::Button::new(RichText::new(icon::SQUARE_HALF).size(17.0))
@@ -589,21 +709,30 @@ impl ExplorerTab {
             ui.input(|i| {
                 let current = self.selected_index(&visible);
                 let mut next = None;
+                // Im Raster springen hoch/runter um eine Zeile.
+                let row = if self.grid {
+                    self.grid_columns.max(1) as isize
+                } else {
+                    1
+                };
                 if i.key_pressed(egui::Key::ArrowDown) {
+                    next = next_in(&visible, current, row);
+                }
+                if i.key_pressed(egui::Key::ArrowUp) && !i.modifiers.command {
+                    next = next_in(&visible, current, -row);
+                }
+                if self.grid && i.key_pressed(egui::Key::ArrowRight) {
                     next = next_in(&visible, current, 1);
                 }
-                if i.key_pressed(egui::Key::ArrowUp) {
+                if self.grid && i.key_pressed(egui::Key::ArrowLeft) {
                     next = next_in(&visible, current, -1);
                 }
                 if let Some(n) = next {
                     let path = self.entries[n].path.clone();
                     if i.modifiers.shift {
-                        // Shift+Pfeil erweitert die Auswahl.
-                        if let Some(old) = self.selected.take() {
-                            self.extra.insert(old);
-                        }
-                        self.extra.remove(&path);
-                        self.selected = Some(path);
+                        // Shift+Pfeil erweitert die Auswahl vom
+                        // Ausgangspunkt bis hierher (im Raster ganze Zeilen).
+                        self.select_range(&visible, path);
                     } else {
                         self.select_only(path);
                     }
@@ -665,7 +794,9 @@ impl ExplorerTab {
             if trash {
                 self.trash_selected(&ctx);
             }
-            if rename && let Some(path) = self.selected.clone() {
+            // Nur sichtbare Einträge: ein weggefilterter bleibt unberührt.
+            if rename && let Some(i) = self.selected_index(&visible) {
+                let path = self.entries[i].path.clone();
                 self.start_rename(&path);
             }
         }
@@ -697,7 +828,11 @@ impl ExplorerTab {
                     return;
                 }
                 let mut menu = None;
-                self.table(ui, &visible, &mut open, &mut menu);
+                if self.grid {
+                    self.grid_view(ui, &visible, &mut open, &mut menu);
+                } else {
+                    self.table(ui, &visible, &mut open, &mut menu);
+                }
                 if let Some(item) = menu {
                     self.menu_action(&ctx, item, &mut open, &visible);
                 }
@@ -829,29 +964,11 @@ impl ExplorerTab {
                         ui.add_space(6.0);
                         ui.label(RichText::new(glyph).size(18.0).color(color));
                         if let Some(r) = renaming {
-                            let mut output = egui::TextEdit::singleline(&mut r.name)
-                                .desired_width(ui.available_width() - 8.0)
-                                .show(ui);
-                            let edit = output.response.clone();
-                            if r.focus {
-                                // Wie im Finder: Name ohne Endung markieren.
-                                edit.request_focus();
-                                let stem = stem_len(&r.name);
-                                output.state.cursor.set_char_range(Some(
-                                    egui::text::CCursorRange::two(
-                                        egui::text::CCursor::new(0),
-                                        egui::text::CCursor::new(stem),
-                                    ),
-                                ));
-                                output.state.store(ui.ctx(), edit.id);
-                                r.focus = false;
-                            }
-                            if edit.lost_focus() {
-                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                    cancel_rename = true;
-                                } else {
-                                    commit_rename = true;
-                                }
+                            let width = ui.available_width() - 8.0;
+                            match rename_edit(ui, r, width) {
+                                Some(true) => commit_rename = true,
+                                Some(false) => cancel_rename = true,
+                                None => {}
                             }
                         } else {
                             let name = if entry.hidden {
@@ -896,29 +1013,7 @@ impl ExplorerTab {
                         ui.label(RichText::new(text).monospace().strong().color(color));
                     });
                     let response = row.response();
-                    let path = self.entries[index].path.clone();
-                    if response.clicked() {
-                        let modifiers = response.ctx.input(|i| i.modifiers);
-                        if modifiers.command {
-                            self.toggle_selected(path);
-                        } else if modifiers.shift {
-                            self.select_range(visible, path);
-                        } else {
-                            self.select_only(path);
-                        }
-                    } else if response.secondary_clicked() && !self.is_selected(&path) {
-                        // Rechtsklick in eine Auswahl behält sie, wie im Finder.
-                        self.select_only(path);
-                    }
-                    if response.double_clicked() {
-                        *open = Some(index);
-                    }
-                    response.context_menu(|ui| {
-                        if let Some(item) = context_menu(ui, &self.entries[index].path) {
-                            *menu = Some(item);
-                            ui.close();
-                        }
-                    });
+                    self.entry_response(&response, visible, index, open, menu);
                 });
             });
         if cancel_rename {
@@ -935,6 +1030,179 @@ impl ExplorerTab {
                 self.sort_desc = false;
             }
             self.sort();
+        }
+    }
+
+    /// Klicks auf einen Eintrag (Liste und Raster): Auswahl mit Cmd/Shift,
+    /// Doppelklick öffnet, Rechtsklick zeigt das Kontextmenü.
+    fn entry_response(
+        &mut self,
+        response: &egui::Response,
+        visible: &[usize],
+        index: usize,
+        open: &mut Option<usize>,
+        menu: &mut Option<MenuItem>,
+    ) {
+        let path = self.entries[index].path.clone();
+        if response.clicked() {
+            let modifiers = response.ctx.input(|i| i.modifiers);
+            if modifiers.command {
+                self.toggle_selected(path);
+            } else if modifiers.shift {
+                self.select_range(visible, path);
+            } else {
+                self.select_only(path);
+            }
+        } else if response.secondary_clicked() && !self.is_selected(&path) {
+            // Rechtsklick in eine Auswahl behält sie, wie im Finder.
+            self.select_only(path);
+        }
+        if response.double_clicked() {
+            *open = Some(index);
+        }
+        response.context_menu(|ui| {
+            if let Some(item) = context_menu(ui, &self.entries[index].path) {
+                *menu = Some(item);
+                ui.close();
+            }
+        });
+    }
+
+    /// Rasteransicht: große Symbole, Bilder als Miniaturen.
+    fn grid_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        visible: &[usize],
+        open: &mut Option<usize>,
+        menu: &mut Option<MenuItem>,
+    ) {
+        const CELL: egui::Vec2 = egui::vec2(116.0, 118.0);
+        let width = ui.available_width() - 32.0;
+        let columns = ((width / CELL.x) as usize).max(1);
+        self.grid_columns = columns;
+        let rows = visible.len().div_ceil(columns);
+        let ctx = ui.ctx().clone();
+        let mut rename_done = None;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, CELL.y, rows, |ui, range| {
+                for row in range {
+                    ui.horizontal(|ui| {
+                        ui.add_space(16.0);
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for col in 0..columns {
+                            let Some(&index) = visible.get(row * columns + col) else {
+                                break;
+                            };
+                            let (rect, response) =
+                                ui.allocate_exact_size(CELL, egui::Sense::click());
+                            let entry = &self.entries[index];
+                            let selected = self.is_selected(&entry.path);
+                            let painter = ui.painter();
+                            let cell = rect.shrink(4.0);
+                            if selected {
+                                painter.rect_filled(
+                                    cell,
+                                    egui::CornerRadius::same(10),
+                                    theme::rust().gamma_multiply(0.22),
+                                );
+                            } else if response.hovered() {
+                                painter.rect_filled(
+                                    cell,
+                                    egui::CornerRadius::same(10),
+                                    theme::hover(),
+                                );
+                            }
+                            let icon_rect = egui::Rect::from_center_size(
+                                egui::pos2(cell.center().x, cell.top() + 40.0),
+                                egui::vec2(72.0, 64.0),
+                            );
+                            let thumb = (!entry.is_dir && is_image(&entry.path))
+                                .then(|| self.thumbs.get(&ctx, &entry.path))
+                                .flatten();
+                            let entry = &self.entries[index];
+                            let painter = ui.painter();
+                            if let Some(texture) = thumb {
+                                let size = texture.resolution_vec2();
+                                let scale = (icon_rect.width() / size.x)
+                                    .min(icon_rect.height() / size.y)
+                                    .min(1.0);
+                                let image_rect =
+                                    egui::Rect::from_center_size(icon_rect.center(), size * scale);
+                                egui::Image::new((texture.id(), image_rect.size()))
+                                    .corner_radius(egui::CornerRadius::same(4))
+                                    .paint_at(ui, image_rect);
+                            } else {
+                                let (glyph, color) = file_icon(entry);
+                                painter.text(
+                                    icon_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    glyph,
+                                    egui::FontId::proportional(44.0),
+                                    color,
+                                );
+                            }
+                            // Umbenennen: Eingabefeld statt des Namens.
+                            if let Some(r) = self.renaming.as_mut().filter(|r| r.path == entry.path)
+                            {
+                                let name_rect = egui::Rect::from_min_size(
+                                    egui::pos2(cell.left() + 2.0, cell.top() + 76.0),
+                                    egui::vec2(cell.width() - 4.0, 24.0),
+                                );
+                                let done = ui
+                                    .scope_builder(
+                                        egui::UiBuilder::new().max_rect(name_rect),
+                                        |ui| rename_edit(ui, r, name_rect.width()),
+                                    )
+                                    .inner;
+                                if done.is_some() {
+                                    rename_done = done;
+                                }
+                                self.entry_response(&response, visible, index, open, menu);
+                                continue;
+                            }
+                            let entry = &self.entries[index];
+                            // Name unter dem Symbol, höchstens zwei Zeilen.
+                            let color = if entry.hidden {
+                                theme::text_dim()
+                            } else {
+                                theme::text()
+                            };
+                            let mut job = egui::text::LayoutJob::simple(
+                                entry.name.clone(),
+                                egui::FontId::proportional(12.5),
+                                color,
+                                cell.width() - 8.0,
+                            );
+                            job.wrap.max_rows = 2;
+                            job.halign = egui::Align::Center;
+                            let galley = ui.painter().layout_job(job);
+                            ui.painter().galley(
+                                egui::pos2(cell.center().x, cell.top() + 78.0),
+                                galley,
+                                color,
+                            );
+                            // Tags als Punkte oben rechts.
+                            for (n, tag) in tags::of(&entry.path).iter().enumerate() {
+                                ui.painter().circle_filled(
+                                    egui::pos2(
+                                        cell.right() - 10.0 - n as f32 * 11.0,
+                                        cell.top() + 10.0,
+                                    ),
+                                    4.5,
+                                    tags::color(tag),
+                                );
+                            }
+                            let response = response.on_hover_text(&self.entries[index].name);
+                            self.entry_response(&response, visible, index, open, menu);
+                        }
+                    });
+                }
+            });
+        match rename_done {
+            Some(true) => self.commit_rename(&ctx),
+            Some(false) => self.renaming = None,
+            None => {}
         }
     }
 
@@ -1237,6 +1505,33 @@ fn context_menu(ui: &mut egui::Ui, path: &Path) -> Option<MenuItem> {
 
 /// Anzahl Zeichen vor der Endung (`bericht.pdf` → 7). Versteckte Dateien
 /// wie `.zshrc` und Namen ohne Endung werden ganz markiert.
+/// Eingabefeld zum Umbenennen (Liste und Raster). `Some(true)`: Name
+/// übernehmen, `Some(false)`: abbrechen (Escape).
+fn rename_edit(ui: &mut egui::Ui, r: &mut Renaming, width: f32) -> Option<bool> {
+    let mut output = egui::TextEdit::singleline(&mut r.name)
+        .desired_width(width)
+        .show(ui);
+    let edit = output.response.clone();
+    if r.focus {
+        // Wie im Finder: Name ohne Endung markieren.
+        edit.request_focus();
+        let stem = stem_len(&r.name);
+        output
+            .state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(stem),
+            )));
+        output.state.store(ui.ctx(), edit.id);
+        r.focus = false;
+    }
+    if edit.lost_focus() {
+        return Some(!ui.input(|i| i.key_pressed(egui::Key::Escape)));
+    }
+    None
+}
+
 fn stem_len(name: &str) -> usize {
     match name.rfind('.') {
         Some(i) if i > 0 => name[..i].chars().count(),
