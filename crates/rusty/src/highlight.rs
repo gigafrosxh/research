@@ -560,7 +560,7 @@ pub fn tokens(text: &str, lang: &Lang) -> Vec<(Range<usize>, Kind)> {
         if lang.triple_quotes
             && let Some(q) = ["\"\"\"", "'''"].into_iter().find(|q| rest.starts_with(*q))
         {
-            let end = rest[3..].find(q).map_or(text.len(), |n| i + 3 + n + 3);
+            let end = triple_end(rest, q).map_or(text.len(), |n| i + n);
             push(i..end, Kind::String);
             i = end;
             line_start = false;
@@ -1095,6 +1095,65 @@ fn window(s: &str, max: usize) -> &str {
 }
 
 /// Zeichnet Markdown-Blöcke.
+/// Ende einer Zeichenkette mit drei Anführungszeichen (Python), die bei
+/// `rest[0]` beginnt; `\"""` beendet sie nicht.
+fn triple_end(rest: &str, quote: &str) -> Option<usize> {
+    let bytes = rest.as_bytes();
+    let mut i = 3;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if rest[i..].starts_with(quote) {
+            return Some(i + 3);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Zuletzt gebaute Text-Layouts der Markdown-Vorschau. Die Vorschau wird
+/// in jedem Bild neu gezeichnet; ohne Zwischenspeicher würde jeder Absatz
+/// jedes Mal neu zerlegt.
+fn cached_job(key: impl std::hash::Hash, build: impl FnOnce() -> LayoutJob) -> LayoutJob {
+    use std::hash::{BuildHasher, BuildHasherDefault};
+    thread_local! {
+        static JOBS: std::cell::RefCell<std::collections::HashMap<u64, LayoutJob>> =
+            std::cell::RefCell::default();
+    }
+    let hash =
+        BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(key);
+    if let Some(job) = JOBS.with(|jobs| jobs.borrow().get(&hash).cloned()) {
+        return job;
+    }
+    let job = build();
+    JOBS.with(|jobs| {
+        let mut jobs = jobs.borrow_mut();
+        if jobs.len() >= 4096 {
+            jobs.clear();
+        }
+        jobs.insert(hash, job.clone());
+    });
+    job
+}
+
+/// [`inline_job`] mit Zwischenspeicher.
+fn inline_cached(text: &str, size: f32, base: Color32, strong: bool) -> LayoutJob {
+    cached_job(
+        (
+            "inline",
+            text,
+            size.to_bits(),
+            base,
+            strong,
+            theme::rust(),
+            theme::field(),
+        ),
+        || inline_job(text, size, base, strong),
+    )
+}
+
 pub fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block]) {
     for block in blocks {
         match block {
@@ -1106,20 +1165,22 @@ pub fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block]) {
                     _ => 14.0,
                 };
                 ui.add_space(if *level <= 2 { 8.0 } else { 4.0 });
-                ui.add(egui::Label::new(inline_job(text, size, theme::text(), true)).wrap());
+                ui.add(egui::Label::new(inline_cached(text, size, theme::text(), true)).wrap());
                 if *level <= 2 {
                     ui.separator();
                 }
             }
             Block::Paragraph(text) => {
-                ui.add(egui::Label::new(inline_job(text, 13.5, theme::text(), false)).wrap());
+                ui.add(egui::Label::new(inline_cached(text, 13.5, theme::text(), false)).wrap());
                 ui.add_space(4.0);
             }
             Block::Item(indent, marker, text) => {
                 ui.horizontal_top(|ui| {
                     ui.add_space(8.0 + *indent as f32 * 16.0);
                     ui.label(RichText::new(marker).color(theme::rust()));
-                    ui.add(egui::Label::new(inline_job(text, 13.5, theme::text(), false)).wrap());
+                    ui.add(
+                        egui::Label::new(inline_cached(text, 13.5, theme::text(), false)).wrap(),
+                    );
                 });
             }
             Block::Quote(text) => {
@@ -1134,7 +1195,7 @@ pub fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block]) {
                     .show(ui, |ui| {
                         let rect = ui.max_rect();
                         ui.add(
-                            egui::Label::new(inline_job(text, 13.5, theme::text_dim(), false))
+                            egui::Label::new(inline_cached(text, 13.5, theme::text_dim(), false))
                                 .wrap(),
                         );
                         ui.painter().vline(
@@ -1154,7 +1215,19 @@ pub fn markdown_ui(ui: &mut egui::Ui, blocks: &[Block]) {
                         egui::ScrollArea::horizontal()
                             .id_salt(ui.next_auto_id())
                             .show(ui, |ui| {
-                                ui.add(egui::Label::new(code_job_plain(code, lang, 12.0)).extend());
+                                ui.add(
+                                    egui::Label::new(cached_job(
+                                        (
+                                            "code",
+                                            code,
+                                            lang.map(|l| l.name),
+                                            theme::text(),
+                                            theme::rust(),
+                                        ),
+                                        || code_job_plain(code, lang, 12.0),
+                                    ))
+                                    .extend(),
+                                );
                             });
                     });
                 ui.add_space(4.0);
@@ -1410,5 +1483,12 @@ mod tests {
         assert!(!k.iter().any(|(s, _)| *s == "z"));
         let p = kinds("x = \"\"\"zwei\nZeilen\"\"\" # k", &PYTHON);
         assert!(p.contains(&("\"\"\"zwei\nZeilen\"\"\"", Kind::String)));
+    }
+
+    #[test]
+    fn python_maskierte_dreifach_anfuehrung() {
+        assert_eq!(triple_end(r#""""a\"""b""" c"#, "\"\"\""), Some(12));
+        assert_eq!(triple_end(r#""""ohne Ende"#, "\"\"\""), None);
+        assert_eq!(triple_end("\"\"\"\\", "\"\"\""), None);
     }
 }

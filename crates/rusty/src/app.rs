@@ -122,6 +122,12 @@ const SIDEBAR_BOOKMARKS: usize = 12;
 /// Höchstzahl Vorschläge unter der Adressleiste.
 const SUGGESTIONS: usize = 8;
 
+/// Feste Kennung der Adressleiste, damit andere Stellen sehen, ob gerade
+/// darin getippt wird.
+fn address_bar_id() -> egui::Id {
+    egui::Id::unique("rusty-address-bar")
+}
+
 /// Aktionen, die nach dem Zeichnen ausgeführt werden.
 enum Action {
     OpenIndex,
@@ -823,7 +829,7 @@ impl RustyApp {
                 list.insert(to, item);
                 None
             }
-            BookmarkAction::Import(path) => Some(match bookmarks::import_file(&path) {
+            BookmarkAction::Imported(result) => Some(match result {
                 Ok(parsed) if parsed.bookmarks.is_empty() && parsed.skipped == 0 => {
                     "Keine Lesezeichen in der Datei gefunden.".to_owned()
                 }
@@ -833,14 +839,14 @@ impl RustyApp {
                     let mut note = format!("{added} Lesezeichen übernommen.");
                     if total > added {
                         note.push_str(&format!(
-                            " {} waren schon da oder über der Grenze von {}.",
+                            "\n{} waren schon da oder über der Grenze von {}.",
                             total - added,
                             bookmarks::BOOKMARK_LIMIT
                         ));
                     }
                     if parsed.skipped > 0 {
                         note.push_str(&format!(
-                            " {} Links übersprungen (keine Web- oder Ordner-Adresse, oder zu lang).",
+                            "\n{} Links übersprungen (keine Web- oder Ordner-Adresse, oder zu lang).",
                             parsed.skipped
                         ));
                     }
@@ -1007,7 +1013,10 @@ impl RustyApp {
                 let last = self.tabs.len() - 1;
                 self.select(last);
             }
-            self.address = self.tabs[self.active].address();
+            // Nicht überschreiben, was gerade in der Adressleiste getippt wird.
+            if !ctx.memory(|m| m.has_focus(address_bar_id())) {
+                self.address = self.tabs[self.active].address();
+            }
         }
         if let Some(crate::downloads::Request::ShowInFolder(file)) = self.downloads.popover(ctx) {
             if let TabKind::Files(f) = &mut self.tabs[self.active].kind {
@@ -2224,6 +2233,7 @@ impl RustyApp {
         }
 
         let edit = egui::TextEdit::singleline(&mut self.address)
+            .id(address_bar_id())
             .hint_text("Suchen, Adresse oder Ordner eingeben")
             .desired_width(ui.available_width() - 34.0)
             .frame(egui::Frame::NONE)
@@ -2649,7 +2659,7 @@ impl Page<'_> {
                 }
             }
             TabKind::Bookmarks(page) => {
-                if let Some(a) = page.show(ui, &self.settings.bookmarks) {
+                if let Some(a) = page.show(ui, &self.settings.bookmarks, active) {
                     actions.push(Action::Bookmarks(a));
                 }
             }
