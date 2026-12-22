@@ -322,12 +322,15 @@ impl FilePickerState {
     }
 
     /// Zeichnet die Auswahl als Sheet oben über der Seite `page`.
+    /// `keyboard`: Nur die aktive Hälfte der geteilten Ansicht nimmt
+    /// Pfeile, Enter und Escape an.
     pub fn ui(
         &mut self,
         ctx: &egui::Context,
         id: egui::Id,
         page: egui::Rect,
         host: &str,
+        keyboard: bool,
     ) -> PickerOutcome {
         self.poll(ctx);
         ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, id.with("dim")))
@@ -511,11 +514,13 @@ impl FilePickerState {
         });
         // Nur wenn kein Textfeld (Filter, Adressleiste …) die Tastatur hat:
         // sonst bestätigte ein Enter dort ungewollt den Upload.
-        let keyboard_free = ctx.memory(|m| m.focused()).is_none();
-        let (up, down, enter) = (
+        // Und nur in der aktiven Hälfte der geteilten Ansicht.
+        let keyboard_free = keyboard && ctx.memory(|m| m.focused()).is_none();
+        let (up, down, enter, escape) = (
             up && keyboard_free,
             down && keyboard_free,
             enter && keyboard_free,
+            escape && keyboard,
         );
         if (up || down) && self.confirm.is_none() {
             let visible = self.visible();

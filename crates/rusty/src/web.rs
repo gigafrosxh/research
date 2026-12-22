@@ -597,9 +597,10 @@ pub struct WebTab {
     pub(crate) zoom_host: Option<String>,
     /// Maustasten, deren Drücken an die Seite ging (Bits je Taste).
     pressed: Cell<u8>,
-    /// Wo die linke Maustaste gedrückt wurde: Ein Ziehen (Text markieren)
-    /// zählt nicht als Klick für Downloads.
-    press_pos: Cell<Option<egui::Pos2>>,
+    /// Wo und auf welcher Seite (Generation) die Maustaste gedrückt wurde.
+    /// Ein Ziehen (Text markieren) oder ein Seitenwechsel bis zum
+    /// Loslassen zählt nicht als Klick für Downloads.
+    press_pos: Cell<Option<(egui::Pos2, u64)>>,
     /// Darf die Seite Tastatureingaben bekommen? In der geteilten Ansicht
     /// nur die aktive Hälfte.
     pub keyboard: bool,
@@ -1232,6 +1233,16 @@ impl WebTab {
             {
                 continue;
             }
+            // Einmal zu weit gezogen, bleibt es ein Ziehen, auch wenn der
+            // Zeiger zurückkehrt.
+            if let egui::Event::PointerMoved(pos) = event
+                && self
+                    .press_pos
+                    .get()
+                    .is_some_and(|(p, _)| p.distance(pos) > CLICK_SLOP)
+            {
+                self.press_pos.set(None);
+            }
             match event {
                 egui::Event::PointerMoved(pos) if on_page(pos) => {
                     self.webview
@@ -1257,15 +1268,17 @@ impl WebTab {
                     };
                     let action = if pressed {
                         self.pressed.set(self.pressed.get() | bit);
-                        self.press_pos.set(Some(pos));
+                        self.press_pos.set(Some((pos, self.state.generation.get())));
                         MouseButtonAction::Down
                     } else {
                         // Ein Klick, dessen Drücken die Seite auch bekam, auf
                         // der Seite losgelassen und ohne zu ziehen.
+                        let generation = self.state.generation.get();
                         let still = self
                             .press_pos
                             .get()
-                            .is_some_and(|p| p.distance(pos) <= CLICK_SLOP);
+                            .is_some_and(|(p, g)| g == generation && p.distance(pos) <= CLICK_SLOP);
+                        self.press_pos.set(None);
                         if self.pressed.get() & bit != 0
                             && on_page(pos)
                             && still
@@ -1348,7 +1361,14 @@ impl WebTab {
                 focused,
             } => {
                 let host = self.url().host_str().unwrap_or("Diese Seite").to_owned();
-                match dialog_ui(&ctx, area_id, rect, &host, dialog, value, focused) {
+                // Nur die aktive Hälfte holt sich den Fokus für das
+                // Eingabefeld eines prompt().
+                let mut focus_done = *focused || !keyboard;
+                let answer = dialog_ui(&ctx, area_id, rect, &host, dialog, value, &mut focus_done);
+                if keyboard {
+                    *focused = focus_done;
+                }
+                match answer {
                     Some(true) => Next::Confirm,
                     Some(false) => Next::Close,
                     None if escape => Next::Close,
@@ -1366,7 +1386,7 @@ impl WebTab {
             }
             PageControl::File { state, .. } => {
                 let host = self.url().host_str().unwrap_or("diese Seite").to_owned();
-                match state.ui(&ctx, area_id, rect, &host) {
+                match state.ui(&ctx, area_id, rect, &host, keyboard) {
                     crate::filepicker::PickerOutcome::Open => Next::Keep,
                     crate::filepicker::PickerOutcome::Cancel => Next::Close,
                     crate::filepicker::PickerOutcome::Chosen(paths) => Next::Files(paths),

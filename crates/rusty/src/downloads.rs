@@ -43,15 +43,45 @@ const MAX_CONFIRM_PER_PAGE: usize = 5;
 const ARM_DELAY: Duration = Duration::from_millis(600);
 /// Ohne neue Daten so lange, dann gilt der Download als hängend.
 const IDLE_LIMIT: Duration = Duration::from_secs(90);
-/// Summe der Größen aller gerade laufenden Downloads mit bekannter Größe.
-static RESERVED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Noch zu schreibende Bytes aller laufenden Downloads mit bekannter
+/// Größe. Ein Mutex statt eines Zählers: freien Platz prüfen und
+/// reservieren geschieht so in einem Schritt.
+static RESERVED: Mutex<u64> = Mutex::new(0);
 
-/// Gibt reservierten Platz frei, wenn der Download endet, auch bei Fehlern.
+/// Platz, den ein Download noch braucht. Geschriebene Bytes verringern
+/// ihn (sie stecken dann schon im freien Platz), der Rest wird frei, wenn
+/// der Download endet, auch bei Fehlern.
 struct Reservation(u64);
+
+impl Reservation {
+    /// Prüft unter der Sperre, ob `total` neben den anderen Downloads in
+    /// `free` passt, und reserviert es. `Err` mit dem freien Platz, wenn
+    /// nicht; `Ok((reservation, knapp))` sonst.
+    fn take(total: u64, free: u64) -> Result<(Self, bool), u64> {
+        let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+        let needed = total.saturating_add(*reserved);
+        if needed.saturating_add(MIN_FREE) > free {
+            return Err(free);
+        }
+        *reserved = reserved.saturating_add(total);
+        Ok((Self(total), needed.saturating_add(RESERVE) > free))
+    }
+
+    /// `n` Bytes sind geschrieben.
+    fn written(&mut self, n: u64) {
+        let n = n.min(self.0);
+        if n > 0 {
+            self.0 -= n;
+            let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+            *reserved = reserved.saturating_sub(n);
+        }
+    }
+}
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        RESERVED.fetch_sub(self.0, Ordering::SeqCst);
+        let rest = self.0;
+        self.written(rest);
     }
 }
 
@@ -1168,19 +1198,16 @@ fn save(
     // Laufende Downloads haben ihren Platz schon verplant: Ihre Größe
     // zählt mit, bis sie fertig sind (die Reservierung lebt bis zum Ende
     // dieser Funktion).
-    let _reservation = match (total, free_space(dir)) {
-        (Some(total), Some(free)) => {
-            let others = RESERVED.fetch_add(total, Ordering::SeqCst);
-            let reservation = Reservation(total);
-            let needed = total.saturating_add(others);
-            if needed.saturating_add(MIN_FREE) > free {
-                return Err(format!("nicht genug Platz ({} frei)", size(free)));
+    let mut reservation = match (total, free_space(dir)) {
+        (Some(total), Some(free)) => match Reservation::take(total, free) {
+            Ok((reservation, tight)) => {
+                if tight {
+                    set(progress, |p| p.warning = Some("wenig freier Platz".into()));
+                }
+                Some(reservation)
             }
-            if needed.saturating_add(RESERVE) > free {
-                set(progress, |p| p.warning = Some("wenig freier Platz".into()));
-            }
-            Some(reservation)
-        }
+            Err(free) => return Err(format!("nicht genug Platz ({} frei)", size(free))),
+        },
         _ => None,
     };
     // Ein paralleler Download kann denselben Namen gewählt haben: dann den
@@ -1207,7 +1234,15 @@ fn save(
             p.warning = Some(format!("ohne Quarantäne-Merkmal ({e})"))
         });
     }
-    copy(reader, &mut file, dir, ctx, progress, cancel)?;
+    copy(
+        reader,
+        &mut file,
+        dir,
+        ctx,
+        progress,
+        cancel,
+        reservation.as_mut(),
+    )?;
     drop(file);
     // Unter der Sperre: Wer bis hier nicht abgebrochen hat, bekommt die
     // Datei; ein Abbruch danach gilt nicht mehr.
@@ -1321,18 +1356,24 @@ fn unique_path_ignoring(dir: &Path, name: &str, own_part: &Path) -> Option<PathB
 /// überschreiben (bei Namensgleichheit „name 2“ usw.).
 pub fn write_new_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    // Erst in `name.part` schreiben und dann umbenennen: Bricht Rusty
+    // mittendrin ab, liegt keine halbe Datei unter dem fertigen Namen.
     for _ in 0..5 {
-        let path = unique_path(dir, name).ok_or("kein freier Dateiname")?;
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let target = unique_path(dir, name).ok_or("kein freier Dateiname")?;
+        let part = part_path(&target);
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&part) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.to_string()),
         };
-        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-            drop(file);
-            let _ = fs::remove_file(&path);
-            return Err(e.to_string());
-        }
+        // Räumt die Teildatei bei jedem Ausgang weg; nach dem Umbenennen
+        // gibt es sie nicht mehr, dann ist das Löschen ein stiller Fehlschlag.
+        let _guard = PartGuard(Some(part.clone()));
+        file.write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|e| e.to_string())?;
+        drop(file);
+        let (path, _) = finish(dir, name, &part)?;
         return Ok(path);
     }
     Err("kein freier Dateiname".into())
@@ -1420,6 +1461,7 @@ fn copy(
     ctx: &egui::Context,
     progress: &Mutex<Progress>,
     cancel: &AtomicBool,
+    mut reservation: Option<&mut Reservation>,
 ) -> Result<(), String> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut received = 0u64;
@@ -1437,6 +1479,9 @@ fn copy(
         };
         file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         received += n as u64;
+        if let Some(r) = reservation.as_deref_mut() {
+            r.written(n as u64);
+        }
         // Ein endloser Strom darf die Platte nicht füllen.
         if received - checked > 32 << 20 {
             checked = received;
@@ -1520,6 +1565,19 @@ fn quarantine(_path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reservierung_schrumpft_mit_geschriebenen_bytes() {
+        // Passt nicht: mehr als frei minus Mindestreserve.
+        assert!(Reservation::take(10, MIN_FREE).is_err());
+        // Riesige Größenangaben laufen nicht über.
+        assert!(Reservation::take(u64::MAX, 1 << 40).is_err());
+        let (mut r, _) = Reservation::take(1000, u64::MAX / 2).unwrap();
+        r.written(600);
+        assert_eq!(r.0, 400);
+        r.written(10_000);
+        assert_eq!(r.0, 0);
+    }
 
     #[test]
     fn namen_werden_bereinigt() {
