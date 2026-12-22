@@ -735,15 +735,25 @@ impl RustyApp {
                         request.name,
                         request.origin,
                         request.by_extension,
+                        request.source,
                     );
                 }
             }
         }
-        // Unter einer Datei-Adresse kam eine Webseite: im aktuellen Tab
-        // zeigen, sonst in einem neuen.
-        for url in self.downloads.tick() {
-            if let TabKind::Web(w) = &self.tabs[self.active].kind {
-                w.load_as_page(url);
+        // Unter einer Datei-Adresse kam eine Webseite: in dem Tab zeigen,
+        // der sie wollte, solange er noch auf derselben Seite steht; sonst
+        // in einem neuen.
+        for (url, source) in self.downloads.tick() {
+            let origin_tab = source.and_then(|(id, page)| {
+                self.tabs.iter().position(
+                    |t| matches!(&t.kind, TabKind::Web(w) if w.id() == id && w.url() == page),
+                )
+            });
+            if let Some(i) = origin_tab {
+                if let TabKind::Web(w) = &self.tabs[i].kind {
+                    w.load(url);
+                }
+                self.select(i);
             } else if let Some(w) = self.engine().open(url) {
                 self.tabs.push(Tab {
                     kind: TabKind::Web(Box::new(w)),
@@ -785,11 +795,8 @@ impl RustyApp {
             return;
         };
         let host = w.url().host_str().unwrap_or("").to_owned();
-        let allowed = self
-            .settings
-            .tracker_allow
-            .iter()
-            .any(|h| *h == host.trim_start_matches("www."));
+        let key = crate::blocker::site_key(&host);
+        let allowed = self.settings.tracker_allow.contains(&key);
         let blocked = w.state.blocked.borrow().clone();
         let (choice, rect) = crate::blocker::popover(
             ctx,
@@ -811,8 +818,7 @@ impl RustyApp {
             && ctx
                 .input(|i| i.pointer.interact_pos())
                 .is_none_or(|p| !anchor.contains(p));
-        let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if outside || escape {
+        if outside {
             self.blocker_open = false;
         }
     }
@@ -938,7 +944,7 @@ impl RustyApp {
             // sie als Seite zu zeigen.
             if crate::downloads::looks_like_download(&url) {
                 self.downloads
-                    .start(ctx, url, None, crate::downloads::Origin::User, true);
+                    .start(ctx, url, None, crate::downloads::Origin::User, true, None);
                 return;
             }
             self.open_url(url);
@@ -1789,7 +1795,7 @@ impl RustyApp {
                                     .settings
                                     .tracker_allow
                                     .iter()
-                                    .any(|h| *h == host.trim_start_matches("www."));
+                                    .any(|h| *h == crate::blocker::site_key(&host));
                             let count: u32 = w.state.blocked.borrow().values().sum();
                             let response =
                                 crate::blocker::shield_button(ui, count as usize, active);
@@ -2212,6 +2218,13 @@ impl eframe::App for RustyApp {
         self.tab_bar(ui);
         self.toolbar(ui);
         self.status_bar(ui);
+        // Escape schließt offene Listen, bevor die Seite die Taste bekommt.
+        if (self.downloads.open || self.blocker_open)
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.downloads.close();
+            self.blocker_open = false;
+        }
         self.content(ui);
         // Erst die Aktionen dieses Bildes (sie zählen Tabs nach dem Stand,
         // den man gesehen hat), dann neue und geschlossene Fenster.
