@@ -5,6 +5,7 @@
 mod app;
 mod archive;
 mod deep_search;
+mod dir_size;
 mod explorer;
 mod fileops;
 mod git;

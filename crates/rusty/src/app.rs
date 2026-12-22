@@ -151,6 +151,10 @@ enum Action {
     Find,
     /// Cmd+Shift+R: Leseansicht im Web-Tab.
     ToggleReader,
+    /// Host nicht mehr als Kachel auf der Startseite zeigen.
+    HideSite(String),
+    /// Ordner aus „Zuletzt geöffnet“ nehmen.
+    ForgetFolder(String),
     /// Explorer im aktiven Tab zwischen Raster und Liste umschalten.
     ToggleGrid,
     Back,
@@ -1028,6 +1032,16 @@ impl RustyApp {
                         None => Some(Palette::new()),
                     };
                 }
+                Action::HideSite(host) => {
+                    if !self.settings.hidden_sites.contains(&host) {
+                        self.settings.hidden_sites.push(host);
+                    }
+                    self.save_settings();
+                }
+                Action::ForgetFolder(path) => {
+                    self.settings.recent_folders.retain(|p| *p != path);
+                    self.save_settings();
+                }
                 Action::ToggleReader => {
                     if let TabKind::Web(w) = &mut self.tabs[self.active].kind {
                         w.toggle_reader();
@@ -1077,6 +1091,11 @@ impl RustyApp {
         // Adressleiste folgt dem Tab, solange niemand darin tippt.
         if !self.address_editing {
             self.address = self.tabs[self.active].address();
+        }
+        // Geöffnete Ordner für „Zuletzt geöffnet“ auf der Startseite.
+        if matches!(self.tabs[self.active].kind, TabKind::Files(_)) {
+            let path = self.tabs[self.active].address();
+            self.settings.remember_folder(&path);
         }
     }
 
@@ -1865,12 +1884,20 @@ impl RustyApp {
     }
 
     fn content(&mut self, ui: &mut egui::Ui) {
+        // Kacheln nur berechnen, wenn die Startseite zu sehen ist.
+        let top = if matches!(self.tabs[self.active].kind, TabKind::Start) {
+            self.history
+                .top_sites(8, &self.settings.hidden_sites, history::now())
+        } else {
+            Vec::new()
+        };
+        let folders = self.settings.recent_folders.clone();
         let actions = &mut self.actions;
         let search = &self.search;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| match &mut self.tabs[self.active].kind {
-                TabKind::Start => start_page(ui, actions),
+                TabKind::Start => start_page(ui, actions, &top, &folders),
                 TabKind::Web(w) => w.show(ui),
                 TabKind::Files(f) => f.show(ui),
                 TabKind::Search(s) => match s.show(ui, search) {
@@ -2211,7 +2238,12 @@ fn tagged_page(ui: &mut egui::Ui, tag: &str) -> Option<Action> {
     action
 }
 
-fn start_page(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+fn start_page(
+    ui: &mut egui::Ui,
+    actions: &mut Vec<Action>,
+    top: &[history::TopSite],
+    folders: &[String],
+) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.2).max(24.0));
         ui.label(
@@ -2244,57 +2276,153 @@ fn start_page(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
         ui.data_mut(|d| d.insert_temp(id, query));
 
         ui.add_space(28.0);
-        let tiles = [
-            (icon::CUBE, "rust-lang.org", "https://www.rust-lang.org"),
-            (icon::GLOBE, "servo.org", "https://servo.org"),
-            (icon::FOLDER_SIMPLE, "Dateien", "~"),
-            (icon::BOOK_OPEN, "docs.rs", "https://docs.rs"),
+        // Meistbesuchte Seiten aus dem Verlauf, sonst feste Vorschläge.
+        let fixed = [
+            (icon::CUBE, "rust-lang.org", "https://www.rust-lang.org", ""),
+            (icon::GLOBE, "servo.org", "https://servo.org", ""),
+            (icon::FOLDER_SIMPLE, "Dateien", "~", ""),
+            (icon::BOOK_OPEN, "docs.rs", "https://docs.rs", ""),
         ];
+        let tiles: Vec<(&str, &str, &str, &str)> = if top.is_empty() {
+            fixed.to_vec()
+        } else {
+            top.iter()
+                .map(|s| {
+                    (
+                        icon::GLOBE,
+                        s.host.as_str(),
+                        s.url.as_str(),
+                        s.title.as_str(),
+                    )
+                })
+                .collect()
+        };
         let tile_w = 128.0;
         let gap = 14.0;
-        let total = tiles.len() as f32 * tile_w + (tiles.len() - 1) as f32 * gap;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
-            for (glyph, label, target) in tiles {
+        // Höchstens vier Kacheln pro Reihe.
+        for row in tiles.chunks(4) {
+            let total = row.len() as f32 * tile_w + (row.len() - 1) as f32 * gap;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
+                for &(glyph, label, target, title) in row {
+                    let (rect, response) =
+                        ui.allocate_exact_size(egui::vec2(tile_w, 84.0), egui::Sense::click());
+                    let fill = if response.hovered() {
+                        theme::hover()
+                    } else {
+                        theme::chrome()
+                    };
+                    let stroke = if response.hovered() {
+                        theme::rust_deep()
+                    } else {
+                        theme::hairline()
+                    };
+                    ui.painter().rect(
+                        rect,
+                        CornerRadius::same(12),
+                        fill,
+                        Stroke::new(1.0, stroke),
+                        egui::StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        rect.center() - egui::vec2(0.0, 12.0),
+                        egui::Align2::CENTER_CENTER,
+                        glyph,
+                        egui::FontId::proportional(24.0),
+                        theme::rust(),
+                    );
+                    ui.painter().text(
+                        rect.center() + egui::vec2(0.0, 18.0),
+                        egui::Align2::CENTER_CENTER,
+                        label,
+                        egui::FontId::proportional(13.0),
+                        theme::text(),
+                    );
+                    let response = if title.is_empty() {
+                        response
+                    } else {
+                        response.on_hover_text(title)
+                    };
+                    if response.clicked() {
+                        actions.push(Action::Navigate(target.to_owned()));
+                    }
+                    if !top.is_empty() {
+                        response.context_menu(|ui| {
+                            if ui
+                                .button(format!("{}  Nicht mehr anzeigen", icon::EYE_SLASH))
+                                .clicked()
+                            {
+                                actions.push(Action::HideSite(label.to_owned()));
+                                ui.close();
+                            }
+                        });
+                    }
+                }
+            });
+            ui.add_space(gap);
+        }
+
+        // Zuletzt geöffnete Ordner als schmale Zeilen.
+        if !folders.is_empty() {
+            ui.add_space(18.0);
+            ui.label(
+                RichText::new("Zuletzt geöffnet")
+                    .size(12.0)
+                    .color(theme::text_dim()),
+            );
+            ui.add_space(4.0);
+            let width = 4.0 * tile_w + 3.0 * gap;
+            for path in folders.iter().take(6) {
+                let name = std::path::Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.clone());
                 let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(tile_w, 84.0), egui::Sense::click());
-                let fill = if response.hovered() {
-                    theme::hover()
-                } else {
-                    theme::chrome()
-                };
-                let stroke = if response.hovered() {
-                    theme::rust_deep()
-                } else {
-                    theme::hairline()
-                };
-                ui.painter().rect(
-                    rect,
-                    CornerRadius::same(12),
-                    fill,
-                    Stroke::new(1.0, stroke),
-                    egui::StrokeKind::Inside,
-                );
+                    ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
+                if response.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, CornerRadius::same(8), theme::hover());
+                }
                 ui.painter().text(
-                    rect.center() - egui::vec2(0.0, 12.0),
-                    egui::Align2::CENTER_CENTER,
-                    glyph,
-                    egui::FontId::proportional(24.0),
+                    rect.left_center() + egui::vec2(12.0, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    icon::FOLDER_SIMPLE,
+                    egui::FontId::proportional(16.0),
                     theme::rust(),
                 );
-                ui.painter().text(
-                    rect.center() + egui::vec2(0.0, 18.0),
-                    egui::Align2::CENTER_CENTER,
-                    label,
-                    egui::FontId::proportional(13.0),
+                let name_galley = ui.painter().layout_no_wrap(
+                    name,
+                    egui::FontId::proportional(14.0),
                     theme::text(),
                 );
+                let name_w = name_galley.size().x;
+                ui.painter().galley(
+                    rect.left_center() + egui::vec2(36.0, -name_galley.size().y / 2.0),
+                    name_galley,
+                    theme::text(),
+                );
+                ui.painter().text(
+                    rect.left_center() + egui::vec2(48.0 + name_w, 0.0),
+                    egui::Align2::LEFT_CENTER,
+                    path,
+                    egui::FontId::proportional(12.0),
+                    theme::text_dim(),
+                );
                 if response.clicked() {
-                    actions.push(Action::Navigate(target.to_owned()));
+                    actions.push(Action::Navigate(path.clone()));
                 }
+                response.context_menu(|ui| {
+                    if ui
+                        .button(format!("{}  Aus der Liste nehmen", icon::X))
+                        .clicked()
+                    {
+                        actions.push(Action::ForgetFolder(path.clone()));
+                        ui.close();
+                    }
+                });
             }
-        });
+        }
     });
 }
 
