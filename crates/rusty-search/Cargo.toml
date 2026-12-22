@@ -1,0 +1,19 @@
+[package]
+name = "rusty-search"
+description = "Eigene Suchmaschine von Rusty: höflicher Web-Crawler und lokaler Volltext-Index"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tantivy = "0.27"
+ureq = "3"
+texting_robots = "0.2"
+scraper = "0.29"
+url = "2"
+dirs = "6"
+
+[[bin]]
+name = "rusty-crawl"
+path = "src/bin/rusty-crawl.rs"
