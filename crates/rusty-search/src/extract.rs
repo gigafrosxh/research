@@ -24,6 +24,51 @@ pub struct Page {
 /// Elemente, deren Text nie sichtbar ist.
 const HIDDEN: &[&str] = &["script", "style", "noscript", "template", "svg", "head"];
 
+/// Tiefer verschachteltes HTML wird nicht ausgewertet. Normale Seiten
+/// liegen weit unter 100 Ebenen; bei zehntausenden Ebenen braucht der
+/// HTML-Parser dagegen Sekunden bis Minuten.
+pub const MAX_NESTING: usize = 1500;
+
+/// Schätzt die größte Verschachtelungstiefe, ohne zu parsen: zählt
+/// öffnende und schließende Tags, ohne leere Elemente wie `<br>` und ohne
+/// selbstschließende Tags. Lieber etwas zu hoch als zu niedrig.
+pub fn estimated_nesting(html: &str) -> usize {
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ];
+    let bytes = html.as_bytes();
+    let (mut depth, mut max) = (0usize, 0usize);
+    let mut i = 0;
+    while let Some(pos) = bytes[i..].iter().position(|&b| b == b'<') {
+        i += pos + 1;
+        let closing = bytes.get(i) == Some(&b'/');
+        let start = if closing { i + 1 } else { i };
+        let end = bytes[start..]
+            .iter()
+            .position(|b| !b.is_ascii_alphanumeric())
+            .map_or(bytes.len(), |p| start + p);
+        if end == start {
+            continue;
+        }
+        let name = html[start..end].to_ascii_lowercase();
+        if closing {
+            depth = depth.saturating_sub(1);
+        } else if !VOID.contains(&name.as_str()) {
+            let self_closing = bytes[end..]
+                .iter()
+                .position(|&b| b == b'>')
+                .is_some_and(|p| p > 0 && bytes[end + p - 1] == b'/');
+            if !self_closing {
+                depth += 1;
+                max = max.max(depth);
+            }
+        }
+        i = end;
+    }
+    max
+}
+
 /// Höchstzahl gesammelter Links pro Seite. Schützt vor Seiten mit
 /// zehntausenden Links (Speicher, Warteschlange des Crawlers).
 pub const MAX_LINKS: usize = 1000;
@@ -99,8 +144,13 @@ pub fn robots_directives<S: AsRef<str>>(values: &[S]) -> (bool, bool) {
     let mut follow = true;
     for value in values {
         for token in value.as_ref().split([',', ' ']) {
-            // X-Robots-Tag kann einen Bot voranstellen: "otherbot: noindex".
-            let token = token.rsplit(':').next().unwrap_or(token).trim();
+            // Werte mit Doppelpunkt sind Parameter wie
+            // "max-image-preview:none" oder ein Bot-Präfix ("otherbot:"):
+            // nie als eigene Anweisung lesen.
+            let token = token.trim();
+            if token.contains(':') {
+                continue;
+            }
             match token.to_ascii_lowercase().as_str() {
                 "noindex" => index = false,
                 "nofollow" => follow = false,
@@ -269,9 +319,17 @@ mod tests {
     }
 
     #[test]
+    fn verschachtelung_wird_geschaetzt() {
+        assert_eq!(estimated_nesting("<div><p>a<br>b</p><img src=x></div>"), 2);
+        assert_eq!(estimated_nesting("<a/><b></b><c>"), 1);
+        assert_eq!(estimated_nesting(&"<div>".repeat(5000)), 5000);
+        assert_eq!(estimated_nesting("a < b"), 0);
+    }
+
+    #[test]
     fn tiefe_verschachtelung_ohne_absturz() {
         let base = Url::parse("https://example.com/").unwrap();
-        let depth = 50_000;
+        let depth = 20_000;
         let html = format!("{}tief{}", "<div>".repeat(depth), "</div>".repeat(depth));
         let page = extract(&base, &html);
         assert!(page.body.contains("tief"));
@@ -302,6 +360,10 @@ mod tests {
         assert_eq!(
             robots_directives(&["otherbot: noarchive, nofollow"]),
             (true, false)
+        );
+        assert_eq!(
+            robots_directives(&["max-image-preview:none, max-snippet:-1"]),
+            (true, true)
         );
         let url = Url::parse("https://example.com/").unwrap();
         let page = extract(

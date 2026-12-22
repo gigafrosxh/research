@@ -59,6 +59,19 @@ impl Tab {
         }
     }
 
+    /// Adresse für die gespeicherte Sitzung. Suchen bekommen eine eigene
+    /// interne Adresse, damit z. B. die Suche nach „main.rs“ nach einem
+    /// Neustart nicht als Website https://main.rs/ geöffnet wird.
+    fn session_address(&self) -> String {
+        match &self.kind {
+            TabKind::Search(s) => {
+                let q: String = url::form_urlencoded::byte_serialize(s.query.as_bytes()).collect();
+                format!("{SEARCH_PREFIX}{q}")
+            }
+            _ => self.address(),
+        }
+    }
+
     fn address(&self) -> String {
         match &self.kind {
             TabKind::Start => String::new(),
@@ -75,6 +88,8 @@ impl Tab {
 const INDEX_ADDRESS: &str = "rusty:index";
 /// Interne Adresse der Einstellungen.
 const SETTINGS_ADDRESS: &str = "rusty:settings";
+/// Interne Adresse einer Suche in der gespeicherten Sitzung.
+const SEARCH_PREFIX: &str = "rusty:search?q=";
 
 /// Aktionen, die nach dem Zeichnen ausgeführt werden.
 enum Action {
@@ -107,6 +122,14 @@ pub struct RustyApp {
     search: SearchService,
     settings: Settings,
     settings_path: Option<PathBuf>,
+    /// `false`, wenn die Einstellungsdatei existiert, aber nicht lesbar war:
+    /// dann nie überschreiben.
+    settings_writable: bool,
+    /// Zuletzt erfolgreich gespeicherte Sitzung; nach einem Fehlschlag wird
+    /// beim nächsten Durchlauf erneut gespeichert.
+    session_saved: Option<(Vec<String>, usize)>,
+    /// Zuletzt angewendetes Systemdesign (für „Wie das System“).
+    system_theme: Option<egui::Theme>,
     tabs: Vec<Tab>,
     active: usize,
     address: String,
@@ -132,15 +155,22 @@ impl RustyApp {
         started: std::time::Instant,
     ) -> Self {
         let settings_path = Settings::default_path();
-        let settings = settings_path
-            .as_deref()
-            .map(Settings::load)
-            .unwrap_or_default();
+        let (mut settings, settings_writable) = match settings_path.as_deref() {
+            Some(path) => {
+                let loaded = Settings::load(path);
+                (loaded.settings, loaded.writable)
+            }
+            None => (Settings::default(), false),
+        };
         theme::install_fonts(&cc.egui_ctx);
         theme::apply(&cc.egui_ctx, settings.mode, settings.accent, settings.zoom);
 
+        // Ist Rusty beim letzten Mal abgestürzt, werden Webseiten der Sitzung
+        // nicht neu geladen: Eine Seite, die Servo zum Absturz bringt, soll
+        // nicht bei jedem Start wieder zuschlagen.
+        let crashed = !settings.clean_exit;
         // Kommandozeile geht vor, sonst je nach Einstellung die letzte Sitzung.
-        let (targets, active) = if !open.is_empty() {
+        let (mut targets, mut active) = if !open.is_empty() {
             (open, 0)
         } else {
             match settings.startup {
@@ -149,12 +179,26 @@ impl RustyApp {
                 Startup::Dateien => (vec!["~".to_owned()], 0),
             }
         };
+        if crashed {
+            let before = targets.len();
+            targets.retain(|t| !(t.starts_with("http://") || t.starts_with("https://")));
+            if targets.len() != before {
+                eprintln!(
+                    "Rusty: letzter Lauf nicht sauber beendet, Webseiten der Sitzung nicht neu geladen"
+                );
+                active = 0;
+            }
+        }
+        settings.clean_exit = false;
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
             engine: None,
             search: SearchService::open(),
             settings,
             settings_path,
+            settings_writable,
+            session_saved: None,
+            system_theme: cc.egui_ctx.system_theme(),
             tabs: vec![Tab {
                 kind: TabKind::Start,
             }],
@@ -177,6 +221,8 @@ impl RustyApp {
         if active > 0 {
             app.actions.push(Action::Select(active));
         }
+        // clean_exit = false sofort festhalten.
+        app.write_settings();
         app
     }
 
@@ -185,26 +231,42 @@ impl RustyApp {
         self.engine.get_or_insert_with(|| Engine::new(&self.ctx))
     }
 
-    /// Schreibt die Einstellungen auf die Platte.
+    /// Schreibt die Einstellungen samt aktueller Sitzung auf die Platte.
     fn save_settings(&mut self) {
-        self.settings.session = self.tabs.iter().map(Tab::address).collect();
+        self.settings.session = self.tabs.iter().map(Tab::session_address).collect();
         self.settings.session_active = self.active;
-        if let Some(path) = &self.settings_path
-            && let Err(err) = self.settings.save(path)
-        {
-            eprintln!("Rusty: Einstellungen nicht gespeichert: {err}");
+        self.write_settings();
+    }
+
+    fn write_settings(&mut self) {
+        if !self.settings_writable {
+            return;
+        }
+        let Some(path) = &self.settings_path else {
+            return;
+        };
+        match self.settings.save(path) {
+            Ok(()) => {
+                self.session_saved =
+                    Some((self.settings.session.clone(), self.settings.session_active));
+            }
+            Err(err) => {
+                eprintln!("Rusty: Einstellungen nicht gespeichert: {err}");
+                self.session_saved = None;
+            }
         }
     }
 
-    /// Sichert die Sitzung, wenn sich Tabs geändert haben, höchstens alle
-    /// [`SESSION_SAVE_INTERVAL`].
+    /// Sichert die Sitzung, wenn sich Tabs geändert haben oder das letzte
+    /// Speichern fehlschlug, höchstens alle [`SESSION_SAVE_INTERVAL`].
     fn autosave_session(&mut self) {
         if self.session_checked.elapsed() < SESSION_SAVE_INTERVAL {
             return;
         }
         self.session_checked = std::time::Instant::now();
-        let session: Vec<String> = self.tabs.iter().map(Tab::address).collect();
-        if session != self.settings.session || self.active != self.settings.session_active {
+        let session: Vec<String> = self.tabs.iter().map(Tab::session_address).collect();
+        let current = Some((session, self.active));
+        if current != self.session_saved {
             self.save_settings();
         }
     }
@@ -239,6 +301,18 @@ impl RustyApp {
             self.open_index();
             return;
         }
+        // Gespeicherte Suche aus der letzten Sitzung: suchen, aber nicht
+        // erneut im Verlauf merken (sonst käme gelöschter Verlauf zurück).
+        if let Some(q) = input.strip_prefix(SEARCH_PREFIX) {
+            let query: String = url::form_urlencoded::parse(format!("q={q}").as_bytes())
+                .map(|(_, v)| v.into_owned())
+                .next()
+                .unwrap_or_default();
+            if !query.is_empty() {
+                self.show_search(query, false);
+            }
+            return;
+        }
         if input == SETTINGS_ADDRESS || input == "rusty://settings" {
             self.open_settings();
             return;
@@ -271,10 +345,16 @@ impl RustyApp {
 
     /// Zeigt Suchergebnisse für `query` im aktuellen Tab.
     fn search(&mut self, query: String) {
+        self.show_search(query, true);
+    }
+
+    fn show_search(&mut self, query: String, remember: bool) {
         if let TabKind::Web(w) = &self.tabs[self.active].kind {
             w.set_active(false);
         }
-        self.remember(&query);
+        if remember {
+            self.remember(&query);
+        }
         self.tabs[self.active].kind =
             TabKind::Search(Box::new(SearchTab::new(&self.search, query)));
         self.address = self.tabs[self.active].address();
@@ -392,6 +472,13 @@ impl RustyApp {
             .position(|t| matches!(t.kind, TabKind::Index(_)))
         {
             self.select(i);
+            return;
+        }
+        // Eine leere Startseite wiederverwenden (z. B. beim Wiederherstellen
+        // der Sitzung), statt einen weiteren Tab anzuhängen.
+        if matches!(self.tabs[self.active].kind, TabKind::Start) {
+            self.tabs[self.active].kind = TabKind::Index(Box::new(IndexTab::new()));
+            self.address = INDEX_ADDRESS.to_owned();
             return;
         }
         self.tabs.push(Tab {
@@ -929,6 +1016,14 @@ impl eframe::App for RustyApp {
             engine.spin();
         }
         self.shortcuts(&ctx);
+        // „Wie das System“: einem Wechsel des Systemdesigns sofort folgen.
+        if self.settings.mode == theme::Mode::System {
+            let system = ctx.system_theme();
+            if system != self.system_theme {
+                self.system_theme = system;
+                self.apply_theme();
+            }
+        }
         // Crawler-Meldungen auch für unsichtbare Tabs abholen.
         for tab in &mut self.tabs {
             if let TabKind::Index(i) = &mut tab.kind {
@@ -966,6 +1061,7 @@ impl eframe::App for RustyApp {
     }
 
     fn on_exit(&mut self) {
+        self.settings.clean_exit = true;
         self.save_settings();
         // Web-Ansichten vor der Engine freigeben.
         self.tabs.clear();

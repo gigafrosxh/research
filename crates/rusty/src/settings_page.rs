@@ -29,19 +29,18 @@ pub fn show(ui: &mut egui::Ui, s: &mut Settings, path: Option<&Path>) -> Option<
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
         .show(ui, |ui| {
+            // Zentriert über Abstände statt über Margin (die ist auf i8 begrenzt).
             let width = ui.available_width().min(720.0);
             let margin = ((ui.available_width() - width) / 2.0).max(16.0);
-            egui::Frame::new()
-                .inner_margin(egui::Margin {
-                    left: margin as i8,
-                    right: 16,
-                    top: 28,
-                    bottom: 28,
-                })
-                .show(ui, |ui| {
+            ui.add_space(28.0);
+            ui.horizontal(|ui| {
+                ui.add_space(margin);
+                ui.vertical(|ui| {
                     ui.set_max_width(width);
                     page(ui, s, path, &mut action);
                 });
+            });
+            ui.add_space(28.0);
         });
     action
 }

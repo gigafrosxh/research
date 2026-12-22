@@ -242,7 +242,7 @@ struct Guard {
     /// dürfen privat sein: Wer `http://localhost:8080` selbst als Start
     /// angibt, will das. Links und Weiterleitungen dürfen den Crawler aber
     /// nicht ins lokale Netz schicken (SSRF).
-    private_seed_hosts: HashSet<String>,
+    private_seed_hosts: HashSet<(String, u16)>,
 }
 
 impl Guard {
@@ -256,7 +256,7 @@ impl Guard {
             .seeds
             .iter()
             .filter(|u| resolves_private(u))
-            .filter_map(|u| u.host_str().map(str::to_owned))
+            .filter_map(host_port)
             .collect();
         Self {
             same_host: config.same_host,
@@ -282,11 +282,17 @@ impl Guard {
         if !self.host_allowed(url) {
             return Err(format!("{host} gehört nicht zu den Start-Websites"));
         }
-        if !self.private_seed_hosts.contains(host) && resolves_private(url) {
+        let exempt = host_port(url).is_some_and(|hp| self.private_seed_hosts.contains(&hp));
+        if !exempt && resolves_private(url) {
             return Err(format!("{host} zeigt auf eine lokale oder private Adresse"));
         }
         Ok(())
     }
+}
+
+/// Host und Port: Eine lokale Start-Adresse gibt nur genau diesen Port frei.
+fn host_port(url: &Url) -> Option<(String, u16)> {
+    Some((url.host_str()?.to_owned(), url.port_or_known_default()?))
 }
 
 /// `true`, wenn der Host auf mindestens eine nicht öffentliche IP zeigt
@@ -330,6 +336,25 @@ pub fn is_public(ip: IpAddr) -> bool {
                 return is_public(IpAddr::V4(v4));
             }
             let seg = v6.segments();
+            let embedded = |hi: u16, lo: u16| {
+                IpAddr::V4(std::net::Ipv4Addr::new(
+                    (hi >> 8) as u8,
+                    hi as u8,
+                    (lo >> 8) as u8,
+                    lo as u8,
+                ))
+            };
+            // IPv4 in IPv6 verpackt: ::a.b.c.d (veraltet), NAT64
+            // 64:ff9b::/96 und 6to4 2002::/16 auf die IPv4 prüfen.
+            if seg[..6] == [0; 6] && !(v6.is_loopback() || v6.is_unspecified()) {
+                return is_public(embedded(seg[6], seg[7]));
+            }
+            if seg[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return is_public(embedded(seg[6], seg[7]));
+            }
+            if seg[0] == 0x2002 {
+                return is_public(embedded(seg[1], seg[2]));
+            }
             !(v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -445,6 +470,9 @@ impl<'a> Fetcher<'a> {
                 Err(e) => return Outcome::Failed(e.to_string()),
             };
             let html = decode(&bytes, &content_type);
+            if extract::estimated_nesting(&html) > extract::MAX_NESTING {
+                return Outcome::Skipped("HTML zu tief verschachtelt".into());
+            }
             let mut page = extract::extract(&current, &html);
             let (index, follow) = extract::robots_directives(&header_robots);
             page.indexable &= index;
@@ -479,8 +507,14 @@ impl<'a> Fetcher<'a> {
             return Rules::AllowAll;
         };
         for _ in 0..=MAX_REDIRECTS {
+            // Zeigt robots.txt auf ein Ziel, das wir nicht abrufen dürfen,
+            // gilt die Website als gesperrt (nicht als „alles erlaubt“).
             if self.guard.check(&current).is_err() {
-                return Rules::AllowAll;
+                return Rules::DisallowAll;
+            }
+            // Auch robots.txt zählt als Abruf beim Host (Wartezeit).
+            if let Some(host) = current.host_str() {
+                self.last_fetch.insert(host.to_owned(), Instant::now());
             }
             let mut response = match self.agent.get(current.as_str()).call() {
                 Ok(r) => r,
@@ -511,6 +545,8 @@ impl<'a> Fetcher<'a> {
                         None => return Rules::AllowAll,
                     }
                 }
+                // 429: Der Server bittet um Pause, also vorerst nichts.
+                429 => return Rules::DisallowAll,
                 400..=499 => return Rules::AllowAll,
                 _ => return Rules::DisallowAll,
             }
@@ -531,6 +567,7 @@ fn header(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option<Str
 /// aus `<meta charset>` in den ersten 1024 Bytes, sonst UTF-8. Ein BOM geht
 /// immer vor.
 pub fn decode(bytes: &[u8], content_type: &str) -> String {
+    let content_type = content_type.to_ascii_lowercase();
     let from_header = content_type
         .split(';')
         .filter_map(|p| p.trim().strip_prefix("charset="))
@@ -776,12 +813,20 @@ mod tests {
             "fd00::1",
             "fe80::1",
             "::ffff:127.0.0.1",
+            "::127.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "2002:7f00:1::1",
         ] {
             assert!(!is_public(ip.parse().unwrap()), "{ip}");
         }
         for ip in ["1.1.1.1", "140.82.112.3", "2606:4700::1111"] {
             assert!(is_public(ip.parse().unwrap()), "{ip}");
         }
+    }
+
+    #[test]
+    fn zeichensatz_aus_header_ohne_gross_klein() {
+        assert!(decode(b"Gr\xfc\xdfe", "text/html; Charset=ISO-8859-1").contains("Grüße"));
     }
 
     #[test]
