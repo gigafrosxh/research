@@ -13,12 +13,15 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 
-struct Job {
-    path: PathBuf,
-    bytes: Vec<u8>,
+enum Job {
+    Write { path: PathBuf, bytes: Vec<u8> },
+    /// Meldet sich, sobald alles davor geschrieben ist.
+    Flush(Sender<()>),
 }
 
 static WRITER: Mutex<Option<Sender<Job>>> = Mutex::new(None);
+/// Dateien, deren letztes Schreiben scheiterte; siehe [`take_failed`].
+static FAILED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 /// Zweites Fenster: nichts schreiben, sonst überschreiben sich zwei
 /// laufende Rusty gegenseitig Verlauf und Tags.
 static READONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -37,7 +40,10 @@ pub fn claim_instance(dir: &Path) -> bool {
     {
         Ok(file) => file,
         // Ohne Sperrdatei (z. B. schreibgeschützt) lieber normal laufen.
-        Err(_) => return true,
+        Err(e) => {
+            eprintln!("Rusty: Sperrdatei nicht angelegt ({e}), zwei Fenster könnten sich überschreiben");
+            return true;
+        }
     };
     match file.try_lock() {
         Ok(()) => {
@@ -48,7 +54,10 @@ pub fn claim_instance(dir: &Path) -> bool {
             READONLY.store(true, Ordering::Relaxed);
             false
         }
-        Err(fs::TryLockError::Error(_)) => true,
+        Err(fs::TryLockError::Error(e)) => {
+            eprintln!("Rusty: Sperre nicht möglich ({e}), zwei Fenster könnten sich überschreiben");
+            true
+        }
     }
 }
 
@@ -89,21 +98,65 @@ pub fn save_later(path: PathBuf, bytes: Vec<u8>) {
     if readonly() {
         return;
     }
+    send(Job::Write { path, bytes });
+}
+
+fn send(job: Job) {
     let mut guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let tx = guard.get_or_insert_with(|| {
         let (tx, rx) = mpsc::channel::<Job>();
         std::thread::spawn(move || {
             for job in rx {
-                if let Err(e) = write_atomic(&job.path, &job.bytes) {
-                    eprintln!("Rusty: {} nicht gespeichert: {e}", job.path.display());
+                match job {
+                    Job::Write { path, bytes } => write_logged(&path, &bytes),
+                    Job::Flush(done) => {
+                        let _ = done.send(());
+                    }
                 }
             }
         });
         tx
     });
-    if let Err(mpsc::SendError(job)) = tx.send(Job { path, bytes }) {
-        // Thread weg (sollte nicht passieren): direkt schreiben.
-        let _ = write_atomic(&job.path, &job.bytes);
+    if let Err(mpsc::SendError(job)) = tx.send(job) {
+        // Thread weg (sollte nicht passieren): direkt erledigen.
+        match job {
+            Job::Write { path, bytes } => write_logged(&path, &bytes),
+            Job::Flush(done) => {
+                let _ = done.send(());
+            }
+        }
+    }
+}
+
+fn write_logged(path: &Path, bytes: &[u8]) {
+    let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    match write_atomic(path, bytes) {
+        Ok(()) => failed.retain(|p| p != path),
+        Err(e) => {
+            eprintln!("Rusty: {} nicht gespeichert: {e}", path.display());
+            if !failed.iter().any(|p| p == path) {
+                failed.push(path.to_path_buf());
+            }
+        }
+    }
+}
+
+/// Scheiterte das letzte Schreiben von `path`? Setzt die Meldung zurück;
+/// der Aufrufer schreibt dann erneut.
+pub fn take_failed(path: &Path) -> bool {
+    let mut failed = FAILED.lock().unwrap_or_else(|e| e.into_inner());
+    let before = failed.len();
+    failed.retain(|p| p != path);
+    failed.len() != before
+}
+
+/// Wartet, bis alles bisher Abgegebene geschrieben ist (höchstens
+/// `timeout`). Beim Beenden, damit der Thread nicht mit dem Programm endet.
+pub fn flush(timeout: std::time::Duration) {
+    let (tx, rx) = mpsc::channel();
+    send(Job::Flush(tx));
+    if rx.recv_timeout(timeout).is_err() {
+        eprintln!("Rusty: Speichern beim Beenden dauerte zu lange");
     }
 }
 
@@ -118,13 +171,8 @@ mod tests {
         for i in 0..50 {
             save_later(path.clone(), format!("{i}").into_bytes());
         }
-        // Warten, bis der Thread fertig ist.
-        for _ in 0..200 {
-            if fs::read_to_string(&path).ok().as_deref() == Some("49") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
+        flush(std::time::Duration::from_secs(10));
+        assert!(!take_failed(&path));
         assert_eq!(fs::read_to_string(&path).unwrap(), "49");
         let leftovers = fs::read_dir(&dir)
             .unwrap()

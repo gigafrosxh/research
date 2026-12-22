@@ -250,6 +250,12 @@ impl Settings {
     /// Speichert atomar nach `path`. Die temporäre Datei ist pro Prozess
     /// eindeutig, damit sich zwei offene Rusty-Fenster nicht in die Quere
     /// kommen; auf die Platte geschrieben wird mit `sync_all`.
+    /// Inhalt der Datei, zum Schreiben im Hintergrund.
+    pub fn to_bytes(&self) -> io::Result<Vec<u8>> {
+        serde_json::to_vec_pretty(self).map_err(io::Error::other)
+    }
+
+    #[cfg(test)]
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;

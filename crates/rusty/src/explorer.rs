@@ -794,7 +794,9 @@ impl ExplorerTab {
             if trash {
                 self.trash_selected(&ctx);
             }
-            if rename && let Some(path) = self.selected.clone() {
+            // Nur sichtbare Einträge: ein weggefilterter bleibt unberührt.
+            if rename && let Some(i) = self.selected_index(&visible) {
+                let path = self.entries[i].path.clone();
                 self.start_rename(&path);
             }
         }
@@ -962,29 +964,11 @@ impl ExplorerTab {
                         ui.add_space(6.0);
                         ui.label(RichText::new(glyph).size(18.0).color(color));
                         if let Some(r) = renaming {
-                            let mut output = egui::TextEdit::singleline(&mut r.name)
-                                .desired_width(ui.available_width() - 8.0)
-                                .show(ui);
-                            let edit = output.response.clone();
-                            if r.focus {
-                                // Wie im Finder: Name ohne Endung markieren.
-                                edit.request_focus();
-                                let stem = stem_len(&r.name);
-                                output.state.cursor.set_char_range(Some(
-                                    egui::text::CCursorRange::two(
-                                        egui::text::CCursor::new(0),
-                                        egui::text::CCursor::new(stem),
-                                    ),
-                                ));
-                                output.state.store(ui.ctx(), edit.id);
-                                r.focus = false;
-                            }
-                            if edit.lost_focus() {
-                                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                                    cancel_rename = true;
-                                } else {
-                                    commit_rename = true;
-                                }
+                            let width = ui.available_width() - 8.0;
+                            match rename_edit(ui, r, width) {
+                                Some(true) => commit_rename = true,
+                                Some(false) => cancel_rename = true,
+                                None => {}
                             }
                         } else {
                             let name = if entry.hidden {
@@ -1098,6 +1082,7 @@ impl ExplorerTab {
         self.grid_columns = columns;
         let rows = visible.len().div_ceil(columns);
         let ctx = ui.ctx().clone();
+        let mut rename_done = None;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show_rows(ui, CELL.y, rows, |ui, range| {
@@ -1157,6 +1142,27 @@ impl ExplorerTab {
                                     color,
                                 );
                             }
+                            // Umbenennen: Eingabefeld statt des Namens.
+                            if let Some(r) =
+                                self.renaming.as_mut().filter(|r| r.path == entry.path)
+                            {
+                                let name_rect = egui::Rect::from_min_size(
+                                    egui::pos2(cell.left() + 2.0, cell.top() + 76.0),
+                                    egui::vec2(cell.width() - 4.0, 24.0),
+                                );
+                                let done = ui
+                                    .scope_builder(
+                                        egui::UiBuilder::new().max_rect(name_rect),
+                                        |ui| rename_edit(ui, r, name_rect.width()),
+                                    )
+                                    .inner;
+                                if done.is_some() {
+                                    rename_done = done;
+                                }
+                                self.entry_response(&response, visible, index, open, menu);
+                                continue;
+                            }
+                            let entry = &self.entries[index];
                             // Name unter dem Symbol, höchstens zwei Zeilen.
                             let color = if entry.hidden {
                                 theme::text_dim()
@@ -1194,6 +1200,11 @@ impl ExplorerTab {
                     });
                 }
             });
+        match rename_done {
+            Some(true) => self.commit_rename(&ctx),
+            Some(false) => self.renaming = None,
+            None => {}
+        }
     }
 
     fn menu_action(
@@ -1495,6 +1506,33 @@ fn context_menu(ui: &mut egui::Ui, path: &Path) -> Option<MenuItem> {
 
 /// Anzahl Zeichen vor der Endung (`bericht.pdf` → 7). Versteckte Dateien
 /// wie `.zshrc` und Namen ohne Endung werden ganz markiert.
+/// Eingabefeld zum Umbenennen (Liste und Raster). `Some(true)`: Name
+/// übernehmen, `Some(false)`: abbrechen (Escape).
+fn rename_edit(ui: &mut egui::Ui, r: &mut Renaming, width: f32) -> Option<bool> {
+    let mut output = egui::TextEdit::singleline(&mut r.name)
+        .desired_width(width)
+        .show(ui);
+    let edit = output.response.clone();
+    if r.focus {
+        // Wie im Finder: Name ohne Endung markieren.
+        edit.request_focus();
+        let stem = stem_len(&r.name);
+        output
+            .state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(stem),
+            )));
+        output.state.store(ui.ctx(), edit.id);
+        r.focus = false;
+    }
+    if edit.lost_focus() {
+        return Some(!ui.input(|i| i.key_pressed(egui::Key::Escape)));
+    }
+    None
+}
+
 fn stem_len(name: &str) -> usize {
     match name.rfind('.') {
         Some(i) if i > 0 => name[..i].chars().count(),

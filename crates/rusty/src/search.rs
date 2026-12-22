@@ -91,24 +91,53 @@ impl VisitIndexer {
         std::thread::spawn(move || {
             let mut recent: std::collections::HashMap<String, std::time::Instant> =
                 std::collections::HashMap::new();
-            for job in rx {
+            // Seiten, die noch aus dem Index müssen. Ist der Index gerade
+            // belegt (der Crawler hält ihn), bleiben sie hier und werden
+            // später erneut versucht, statt verloren zu gehen.
+            let mut to_remove: Vec<String> = Vec::new();
+            let flush = |to_remove: &mut Vec<String>| {
+                if to_remove.is_empty() {
+                    return;
+                }
+                let Ok(mut writer) = index.writer() else {
+                    return;
+                };
+                for u in to_remove.iter() {
+                    writer.remove(u);
+                }
+                match writer.commit() {
+                    Ok(_) => {
+                        to_remove.clear();
+                        index.refresh();
+                    }
+                    Err(e) => eprintln!("Rusty: Seiten nicht aus dem Index entfernt: {e}"),
+                }
+            };
+            loop {
+                let job = match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        flush(&mut to_remove);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        // Rusty schließt den Indexer: Offenes noch versuchen.
+                        flush(&mut to_remove);
+                        break;
+                    }
+                };
                 let (url, job_round) = match job {
                     VisitJob::Remove(urls) => {
-                        if let Ok(mut writer) = index.writer() {
-                            for u in &urls {
-                                writer.remove(u);
-                            }
-                            if let Err(e) = writer.commit() {
-                                eprintln!("Rusty: Seiten nicht aus dem Index entfernt: {e}");
-                            }
-                            index.refresh();
-                        }
+                        to_remove.extend(urls);
+                        flush(&mut to_remove);
                         continue;
                     }
                     VisitJob::Index(url, r) => (url, r),
                 };
+                // Nicht abbrechen: Später eingereihte Löschaufträge müssen
+                // noch laufen, nur Abrufe fallen weg.
                 if thread_stop.load(Ordering::Relaxed) {
-                    break;
+                    continue;
                 }
                 if job_round != thread_round.load(Ordering::Relaxed) {
                     continue;
@@ -148,7 +177,14 @@ impl VisitIndexer {
                     recent.insert(key.clone(), std::time::Instant::now());
                 }
                 if let Some(indexed) = indexed {
-                    let _ = done_tx.send((key, indexed));
+                    // Während des Abrufs wurde der Verlauf gelöscht oder der
+                    // Besuchsindex abgeschaltet: Seite gleich wieder raus.
+                    let cancelled = thread_stop.load(Ordering::Relaxed)
+                        || job_round != thread_round.load(Ordering::Relaxed);
+                    if cancelled || done_tx.send((key, indexed.clone())).is_err() {
+                        to_remove.push(indexed);
+                        flush(&mut to_remove);
+                    }
                 }
             }
         });
