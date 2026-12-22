@@ -186,6 +186,8 @@ pub struct RustyApp {
     address_focus: bool,
     address_editing: bool,
     actions: Vec<Action>,
+    /// Downloads dieser Sitzung.
+    downloads: crate::downloads::Downloads,
     /// Zeitpunkt der letzten Prüfung, ob sich die offenen Tabs geändert
     /// haben (für das Sichern der Sitzung nach einem Absturz).
     session_checked: std::time::Instant,
@@ -315,6 +317,7 @@ impl RustyApp {
             address_focus: restore.iter().all(|(t, ..)| t.is_empty()),
             address_editing: false,
             actions: Vec::new(),
+            downloads: crate::downloads::Downloads::new(),
             session_checked: std::time::Instant::now(),
             started: Some(started),
             history: History::default_path()
@@ -696,6 +699,36 @@ impl RustyApp {
     }
 
     /// Entfernt Tabs, deren Seite sich mit `window.close()` geschlossen hat.
+    /// Startet die Downloads, die Seiten angestoßen haben, und zeigt die
+    /// Download-Liste.
+    fn start_downloads(&mut self, ctx: &egui::Context) {
+        for tab in &self.tabs {
+            if let TabKind::Web(w) = &tab.kind {
+                for request in w.take_downloads() {
+                    self.downloads
+                        .start(ctx, request.url, request.name, request.origin);
+                }
+            }
+        }
+        if let Some(crate::downloads::Request::ShowInFolder(file)) = self.downloads.popover(ctx) {
+            if let TabKind::Files(f) = &mut self.tabs[self.active].kind {
+                f.reveal(ctx, file);
+            } else {
+                let parent = file.parent().map(PathBuf::from).unwrap_or_default();
+                let mut explorer = ExplorerTab::new(ctx, parent);
+                explorer.show_hidden = self.settings.show_hidden;
+                explorer.select_when_loaded(file);
+                self.tabs.push(Tab {
+                    kind: TabKind::Files(Box::new(explorer)),
+                    pinned: false,
+                });
+                let last = self.tabs.len() - 1;
+                self.select(last);
+            }
+            self.address = self.tabs[self.active].address();
+        }
+    }
+
     fn close_closed_tabs(&mut self) {
         for i in (0..self.tabs.len()).rev() {
             if matches!(&self.tabs[i].kind, TabKind::Web(w) if w.state.closed.get()) {
@@ -812,6 +845,13 @@ impl RustyApp {
             return;
         }
         if let Some(url) = web::parse_address(&input) {
+            // Eine Datei wie `.dmg` oder `.zip` lädt man herunter, statt
+            // sie als Seite zu zeigen.
+            if crate::downloads::looks_like_download(&url) {
+                self.downloads
+                    .start(ctx, url, None, crate::downloads::Origin::User);
+                return;
+            }
             self.open_url(url);
             self.address = self.tabs[self.active].address();
         } else {
@@ -1630,9 +1670,12 @@ impl RustyApp {
                         _ => 1.0,
                     };
                     let zoomed = (page_zoom - 1.0).abs() > 0.001;
-                    let right_icons = (3.0 + f32::from(u8::from(is_web))) * 38.0
-                        + 12.0
-                        + if zoomed { 62.0 } else { 0.0 };
+                    let has_downloads = !self.downloads.is_empty();
+                    let right_icons =
+                        (3.0 + f32::from(u8::from(is_web)) + f32::from(u8::from(has_downloads)))
+                            * 38.0
+                            + 12.0
+                            + if zoomed { 62.0 } else { 0.0 };
                     let width = (ui.available_width() - right_icons).max(160.0);
                     self.address_field(ui, width, loading);
 
@@ -1644,6 +1687,9 @@ impl RustyApp {
                         }
                         if icon_button(ui, icon::COPY, !address.is_empty(), "Adresse kopieren") {
                             ui.ctx().copy_text(address.clone());
+                        }
+                        if has_downloads {
+                            self.downloads.button(ui);
                         }
                         if is_web {
                             let glyph = RichText::new(icon::BOOK_OPEN_TEXT).size(17.0);
@@ -2063,6 +2109,7 @@ impl eframe::App for RustyApp {
         // den man gesehen hat), dann neue und geschlossene Fenster.
         self.run_actions(&ctx);
         self.adopt_new_tabs();
+        self.start_downloads(&ctx);
         self.close_closed_tabs();
         self.apply_page_zoom();
         self.record_visits();
@@ -2089,6 +2136,8 @@ impl eframe::App for RustyApp {
     }
 
     fn on_exit(&mut self) {
+        // Halbe Downloads räumen ihre `.part`-Datei selbst weg.
+        self.downloads.cancel_all();
         self.settings.clean_exit = true;
         self.save_settings();
         self.history_dirty = true;

@@ -15,10 +15,10 @@ use servo::{
     ColorPicker, ContextMenu, ContextMenuAction, ContextMenuItem, CreateNewWebViewRequest, Cursor,
     DeviceIntRect, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, FilePicker,
     InputEvent, Key, KeyState, KeyboardEvent, LoadStatus, Modifiers, MouseButton,
-    MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey, RenderingContext, RgbColor,
-    SelectElement, SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog,
-    SoftwareRenderingContext, UserContentManager, UserScript, WebView, WebViewBuilder,
-    WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey, NavigationRequest,
+    RenderingContext, RgbColor, SelectElement, SelectElementOptionOrOptgroup, Servo, ServoBuilder,
+    SimpleDialog, SoftwareRenderingContext, UserContentManager, UserScript, WebView,
+    WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use url::Url;
 
@@ -52,6 +52,21 @@ const SELECT_FOCUS_SCRIPT: &str = r#"document.addEventListener("mousedown", func
   if (s && !s.disabled && document.activeElement !== s) s.focus({ preventScroll: true });
 }, true);"#;
 
+/// Servo 0.9 kann keine Downloads. Links mit `download`-Attribut würden die
+/// Datei als Seite öffnen; das Skript leitet sie auf eine Adresse um, die
+/// `request_navigation` abfängt und als Download startet. `.invalid` löst
+/// nie auf, falls das Abfangen einmal fehlt.
+pub const DOWNLOAD_HOST: &str = "rusty-download.invalid";
+const DOWNLOAD_SCRIPT: &str = r#"document.addEventListener("click", function (e) {
+  if (e.defaultPrevented || e.button !== 0) return;
+  const a = e.target && e.target.closest ? e.target.closest("a[download][href]") : null;
+  if (!a || !/^(https?|data):/i.test(a.href)) return;
+  e.preventDefault();
+  const name = a.getAttribute("download") || "";
+  location.href = "http://rusty-download.invalid/?u=" + encodeURIComponent(a.href) +
+    "&n=" + encodeURIComponent(name);
+}, false);"#;
+
 impl Engine {
     pub fn new(ctx: &egui::Context) -> Self {
         let servo = ServoBuilder::default()
@@ -63,6 +78,7 @@ impl Engine {
             SELECT_FOCUS_SCRIPT.to_owned(),
             None,
         )));
+        content.add_script(Rc::new(UserScript::new(DOWNLOAD_SCRIPT.to_owned(), None)));
         Self {
             servo,
             ctx: ctx.clone(),
@@ -163,6 +179,35 @@ pub struct PageState {
     /// Von der Seite geöffnete Tabs (`window.open`, `target=_blank`),
     /// die die App noch übernehmen muss.
     new_tabs: RefCell<Vec<WebTab>>,
+    /// Downloads, die die Seite oder das Kontextmenü angestoßen hat.
+    downloads: RefCell<Vec<DownloadRequest>>,
+}
+
+/// Ein Download, den die App starten soll.
+pub struct DownloadRequest {
+    pub url: Url,
+    /// Name aus dem `download`-Attribut.
+    pub name: Option<String>,
+    pub origin: crate::downloads::Origin,
+}
+
+/// Erkennt die Umleitung des Download-Skripts.
+fn download_redirect(url: &Url) -> Option<(Url, Option<String>)> {
+    if url.host_str() != Some(DOWNLOAD_HOST) {
+        return None;
+    }
+    let mut target = None;
+    let mut name = None;
+    for (key, value) in url.query_pairs() {
+        match key.as_ref() {
+            "u" => target = Url::parse(&value).ok(),
+            "n" if !value.trim().is_empty() => name = Some(value.into_owned()),
+            _ => {}
+        }
+    }
+    target
+        .filter(|t| matches!(t.scheme(), "http" | "https" | "data"))
+        .map(|t| (t, name))
 }
 
 impl PageState {
@@ -183,6 +228,7 @@ impl PageState {
             cursor: Cell::new(egui::CursorIcon::Default),
             status: RefCell::new(None),
             new_tabs: RefCell::new(Vec::new()),
+            downloads: RefCell::new(Vec::new()),
         }
     }
 }
@@ -215,6 +261,26 @@ impl WebViewDelegate for PageState {
         self.can_go_back.set(current > 0);
         self.can_go_forward.set(current + 1 < entries.len());
         self.ctx.request_repaint();
+    }
+
+    fn request_navigation(&self, _webview: WebView, request: NavigationRequest) {
+        let download = download_redirect(&request.url).or_else(|| {
+            crate::downloads::looks_like_download(&request.url).then(|| (request.url.clone(), None))
+        });
+        match download {
+            Some((url, name)) => {
+                self.downloads.borrow_mut().push(DownloadRequest {
+                    url,
+                    name,
+                    origin: crate::downloads::Origin::Page,
+                });
+                request.deny();
+                self.ctx.request_repaint();
+            }
+            // Unser Kunsthost darf nie wirklich geladen werden.
+            None if request.url.host_str() == Some(DOWNLOAD_HOST) => request.deny(),
+            None => request.allow(),
+        }
     }
 
     fn notify_closed(&self, _webview: WebView) {
@@ -413,6 +479,11 @@ impl WebTab {
     /// Tabs, die die Seite seit dem letzten Aufruf geöffnet hat.
     pub fn take_new_tabs(&self) -> Vec<WebTab> {
         std::mem::take(&mut *self.state.new_tabs.borrow_mut())
+    }
+
+    /// Downloads, die die Seite angestoßen hat.
+    pub fn take_downloads(&self) -> Vec<DownloadRequest> {
+        std::mem::take(&mut *self.state.downloads.borrow_mut())
     }
 }
 
@@ -1080,6 +1151,7 @@ impl WebTab {
                 match menu_ui(&ctx, area_id, at, menu) {
                     (Some(MenuChoice::Action(action)), _) => Next::Action(action),
                     (Some(MenuChoice::Reader), _) => Next::Reader,
+                    (Some(MenuChoice::Download(url)), _) => Next::Download(url),
                     (None, area) if escape || clicked_elsewhere(&ctx, area) => Next::Close,
                     (None, _) => Next::Keep,
                 }
@@ -1118,6 +1190,14 @@ impl WebTab {
                 picker.submit();
             }
             (Next::Action(action), PageControl::Menu(menu)) => menu.select(action),
+            (Next::Download(url), PageControl::Menu(menu)) => {
+                menu.dismiss();
+                self.state.downloads.borrow_mut().push(DownloadRequest {
+                    url,
+                    name: None,
+                    origin: crate::downloads::Origin::User,
+                });
+            }
             (Next::Reader, PageControl::Menu(menu)) => {
                 menu.dismiss();
                 self.toggle_reader();
@@ -1144,6 +1224,7 @@ enum Next {
     Action(ContextMenuAction),
     Reader,
     Files(Vec<std::path::PathBuf>),
+    Download(Url),
 }
 
 /// Zustand eines Popups (Auswahlliste, Farbwähler) nach einem Bild.
@@ -1168,10 +1249,11 @@ impl Popup {
 enum MenuChoice {
     Action(ContextMenuAction),
     Reader,
+    Download(Url),
 }
 
 /// Rahmen für Popups über der Seite, wie die Vorschläge der Adressleiste.
-fn popup_frame() -> egui::Frame {
+pub(crate) fn popup_frame() -> egui::Frame {
     egui::Frame::new()
         .fill(theme::chrome())
         .stroke(egui::Stroke::new(1.0, theme::hairline()))
@@ -1186,7 +1268,7 @@ fn popup_frame() -> egui::Frame {
 }
 
 /// Wurde in diesem Bild außerhalb des Popups mit der Fläche `area` geklickt?
-fn clicked_elsewhere(ctx: &egui::Context, area: egui::Rect) -> bool {
+pub(crate) fn clicked_elsewhere(ctx: &egui::Context, area: egui::Rect) -> bool {
     let Some(pos) = ctx.input(|i| {
         i.pointer
             .any_pressed()
@@ -1492,6 +1574,21 @@ fn menu_ui(
                 ui.add_space(2.0);
                 ui.separator();
                 ui.add_space(2.0);
+                let info = menu.element_info();
+                let savable = |u: &Option<Url>| {
+                    u.clone()
+                        .filter(|u| matches!(u.scheme(), "http" | "https" | "data"))
+                };
+                if let Some(link) = savable(&info.link_url)
+                    && popup_row(ui, "Link herunterladen", true, false)
+                {
+                    choice = Some(MenuChoice::Download(link));
+                }
+                if let Some(image) = savable(&info.image_url)
+                    && popup_row(ui, "Bild speichern", true, false)
+                {
+                    choice = Some(MenuChoice::Download(image));
+                }
                 if popup_row(ui, "In Leseansicht öffnen", true, false) {
                     choice = Some(MenuChoice::Reader);
                 }

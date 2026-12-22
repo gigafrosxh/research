@@ -295,6 +295,19 @@ impl ExplorerTab {
             .unwrap_or_else(|| self.path.display().to_string())
     }
 
+    /// Öffnet den Ordner einer Datei und wählt die Datei aus.
+    pub fn reveal(&mut self, ctx: &egui::Context, file: PathBuf) {
+        if let Some(parent) = file.parent() {
+            self.navigate(ctx, parent.to_path_buf());
+            self.pending_select = Some(file);
+        }
+    }
+
+    /// Wählt `file` aus, sobald der laufende Ladevorgang fertig ist.
+    pub fn select_when_loaded(&mut self, file: PathBuf) {
+        self.pending_select = Some(file);
+    }
+
     /// Wechselt in einen Ordner und merkt sich den alten für „Zurück“.
     pub fn navigate(&mut self, ctx: &egui::Context, path: PathBuf) {
         if path != self.path {
