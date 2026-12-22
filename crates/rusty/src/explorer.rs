@@ -62,6 +62,15 @@ pub struct ExplorerTab {
     /// Ausgangspunkt für Shift-Klick.
     anchor: Option<PathBuf>,
     filter: String,
+    /// Filter durchsucht auch alle Unterordner.
+    deep: bool,
+    deep_search: Option<crate::deep_search::DeepSearch>,
+    /// Ausgewählter Treffer der Unterordner-Suche.
+    deep_selected: Option<PathBuf>,
+    /// Filterfeld soll den Fokus bekommen (Cmd+F).
+    filter_focus: bool,
+    /// Hatte das Filterfeld im letzten Bild den Fokus?
+    filter_had_focus: bool,
     pub(crate) show_hidden: bool,
     sort_by: SortBy,
     sort_desc: bool,
@@ -251,6 +260,11 @@ impl ExplorerTab {
             extra: HashSet::new(),
             anchor: None,
             filter: String::new(),
+            deep: false,
+            deep_search: None,
+            deep_selected: None,
+            filter_focus: false,
+            filter_had_focus: false,
             show_hidden: false,
             sort_by: SortBy::Name,
             sort_desc: false,
@@ -317,6 +331,154 @@ impl ExplorerTab {
 
     pub fn can_go_forward(&self) -> bool {
         !self.future.is_empty()
+    }
+
+    /// Cmd+F: Filterfeld fokussieren; ist es schon fokussiert, schaltet
+    /// ein zweites Cmd+F die Suche in Unterordnern um.
+    pub fn focus_filter(&mut self) {
+        if self.filter_had_focus {
+            self.deep = !self.deep;
+        }
+        self.filter_focus = true;
+    }
+
+    /// Zeigt die Liste gerade Treffer aus Unterordnern?
+    fn deep_active(&self) -> bool {
+        self.deep && !self.filter.trim().is_empty()
+    }
+
+    /// Treffer der Suche in Unterordnern, mit Ordner relativ zum aktuellen.
+    fn deep_view(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let query = self.filter.trim().to_owned();
+        if !self
+            .deep_search
+            .as_ref()
+            .is_some_and(|s| s.is_for(&self.path, &query, self.show_hidden))
+        {
+            self.deep_selected = None;
+            self.deep_search = Some(crate::deep_search::DeepSearch::start(
+                &ctx,
+                &self.path,
+                &query,
+                self.show_hidden,
+            ));
+        }
+        let Some(search) = &mut self.deep_search else {
+            return;
+        };
+        search.poll();
+        if search.hits.is_empty() {
+            ui.add_space(40.0);
+            ui.vertical_centered(|ui| {
+                let text = if search.done {
+                    "Keine Treffer in diesem Ordner und seinen Unterordnern"
+                } else {
+                    "Sucht in Unterordnern…"
+                };
+                ui.label(RichText::new(text).color(theme::text_dim()));
+            });
+            return;
+        }
+        let mut open = None;
+        let mut reveal = None;
+        let root = self.path.clone();
+        let row_height = 30.0;
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
+            .show_rows(ui, row_height, search.hits.len(), |ui, range| {
+                for i in range {
+                    let entry = &search.hits[i];
+                    let selected = self.deep_selected.as_ref() == Some(&entry.path);
+                    let (rect, response) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), row_height),
+                        egui::Sense::click(),
+                    );
+                    if selected {
+                        ui.painter()
+                            .rect_filled(rect, 6.0, theme::rust().gamma_multiply(0.22));
+                    } else if response.hovered() {
+                        ui.painter().rect_filled(rect, 6.0, theme::hover());
+                    }
+                    let (glyph, color) = file_icon(entry);
+                    let painter = ui.painter();
+                    painter.text(
+                        egui::pos2(rect.left() + 20.0, rect.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        glyph,
+                        egui::FontId::proportional(17.0),
+                        color,
+                    );
+                    let name = painter.layout_no_wrap(
+                        entry.name.clone(),
+                        egui::FontId::proportional(14.0),
+                        theme::text(),
+                    );
+                    let name_width = name.size().x;
+                    painter.galley(
+                        egui::pos2(rect.left() + 38.0, rect.center().y - name.size().y / 2.0),
+                        name,
+                        theme::text(),
+                    );
+                    // Ordner, in dem der Treffer liegt, relativ zum aktuellen.
+                    let folder = entry
+                        .path
+                        .parent()
+                        .and_then(|p| p.strip_prefix(&root).ok())
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    painter.text(
+                        egui::pos2(rect.left() + 52.0 + name_width, rect.center().y),
+                        egui::Align2::LEFT_CENTER,
+                        folder,
+                        egui::FontId::proportional(12.5),
+                        theme::text_dim(),
+                    );
+                    if response.clicked() {
+                        self.deep_selected = Some(entry.path.clone());
+                    }
+                    if response.double_clicked() {
+                        open = Some(entry.clone());
+                    }
+                    response.context_menu(|ui| {
+                        if ui.button("Öffnen").clicked() {
+                            open = Some(entry.clone());
+                            ui.close();
+                        }
+                        if ui.button("Im Ordner zeigen").clicked() {
+                            reveal = Some(entry.path.clone());
+                            ui.close();
+                        }
+                        if ui.button("Pfad kopieren").clicked() {
+                            ui.ctx().copy_text(entry.path.display().to_string());
+                            ui.close();
+                        }
+                    });
+                }
+            });
+        if let Some(entry) = open {
+            if entry.is_dir {
+                self.leave_deep();
+                self.navigate(&ctx, entry.path);
+            } else if let Err(err) = open::that_detached(&entry.path) {
+                self.flash(&format!("{}: {err}", entry.path.display()), true);
+            }
+        }
+        if let Some(path) = reveal
+            && let Some(parent) = path.parent()
+        {
+            self.leave_deep();
+            self.navigate(&ctx, parent.to_path_buf());
+            self.select_only(path);
+        }
+    }
+
+    /// Unterordner-Suche verlassen und den Filter leeren.
+    fn leave_deep(&mut self) {
+        self.deep = false;
+        self.filter.clear();
+        self.deep_search = None;
+        self.deep_selected = None;
     }
 
     fn load(&mut self, ctx: &egui::Context, path: PathBuf) {
@@ -697,11 +859,35 @@ impl ExplorerTab {
                         .on_hover_text("Versteckte Dateien anzeigen")
                         .clicked()
                         .then(|| self.show_hidden = !self.show_hidden);
-                        ui.add(
+                        if ui
+                            .add(
+                                egui::Button::new(RichText::new(icon::TREE_STRUCTURE).size(17.0))
+                                    .selected(self.deep)
+                                    .min_size(egui::vec2(30.0, 28.0)),
+                            )
+                            .on_hover_text(theme::keys("Auch Unterordner durchsuchen (⌘F zweimal)"))
+                            .clicked()
+                        {
+                            self.deep = !self.deep;
+                        }
+                        let hint = if self.deep {
+                            "Unterordner durchsuchen"
+                        } else {
+                            "Filtern"
+                        };
+                        let filter = ui.add(
                             egui::TextEdit::singleline(&mut self.filter)
-                                .hint_text(format!("{}  Filtern", icon::MAGNIFYING_GLASS))
+                                .hint_text(format!("{}  {hint}", icon::MAGNIFYING_GLASS))
                                 .desired_width(180.0),
                         );
+                        if std::mem::take(&mut self.filter_focus) {
+                            filter.request_focus();
+                        }
+                        if filter.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            self.filter.clear();
+                            self.deep = false;
+                        }
+                        self.filter_had_focus = filter.has_focus();
                     });
                 });
                 ui.horizontal(|ui| {
@@ -842,6 +1028,10 @@ impl ExplorerTab {
                     });
                     return;
                 }
+                if self.deep_active() {
+                    self.deep_view(ui);
+                    return;
+                }
                 let mut menu = None;
                 if self.grid {
                     self.grid_view(ui, &visible, &mut open, &mut menu);
@@ -875,6 +1065,18 @@ impl ExplorerTab {
     }
 
     pub fn status_text(&self) -> String {
+        if self.deep_active()
+            && let Some(search) = &self.deep_search
+        {
+            let n = search.hits.len();
+            return if !search.done {
+                format!("{n} Treffer in Unterordnern · sucht…")
+            } else if search.truncated {
+                format!("{n} Treffer in Unterordnern (Suche begrenzt)")
+            } else {
+                format!("{n} Treffer in Unterordnern")
+            };
+        }
         let visible = self.visible().len();
         if self.op.is_some() {
             "Arbeitet…".to_owned()
