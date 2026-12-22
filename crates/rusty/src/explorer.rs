@@ -1129,7 +1129,7 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
-fn format_time(time: Option<SystemTime>) -> String {
+pub(crate) fn format_time(time: Option<SystemTime>) -> String {
     let Some(time) = time else {
         return "–".to_owned();
     };
@@ -1141,8 +1141,12 @@ fn format_time(time: Option<SystemTime>) -> String {
         0..=59 => "gerade eben".to_owned(),
         60..=3599 => format!("vor {} Min.", secs / 60),
         3600..=86_399 => format!("vor {} Std.", secs / 3600),
-        86_400..=2_591_999 => format!("vor {} Tagen", secs / 86_400),
-        _ => format!("vor {} Monaten", secs / 2_592_000),
+        86_400..=172_799 => "gestern".to_owned(),
+        172_800..=2_591_999 => format!("vor {} Tagen", secs / 86_400),
+        2_592_000..=5_183_999 => "vor 1 Monat".to_owned(),
+        5_184_000..=31_535_999 => format!("vor {} Monaten", secs / 2_592_000),
+        31_536_000..=63_071_999 => "vor 1 Jahr".to_owned(),
+        _ => format!("vor {} Jahren", secs / 31_536_000),
     }
 }
 

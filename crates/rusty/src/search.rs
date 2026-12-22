@@ -67,6 +67,8 @@ pub struct SearchTab {
     scope: Scope,
     page: usize,
     results: Result<Results, String>,
+    /// Laufende Suche im Hintergrund; ihr Ergebnis ersetzt `results`.
+    results_pending: Option<Receiver<Result<Results, String>>>,
     files: Option<Vec<FileHit>>,
     files_pending: Option<Receiver<Vec<FileHit>>>,
     /// Bricht die laufende Dateisuche ab, sobald sie nicht mehr gebraucht
@@ -82,6 +84,7 @@ impl SearchTab {
             scope: Scope::Web,
             page: 0,
             results: Ok(Results::default()),
+            results_pending: None,
             files: None,
             files_pending: None,
             files_cancel: None,
@@ -114,16 +117,46 @@ impl SearchTab {
         self.files_cancel = Some(cancel);
     }
 
+    /// Startet die Websuche in einem eigenen Thread, damit ein großer Index
+    /// das Fenster nie anhält.
     fn run(&mut self, service: &SearchService) {
-        self.results = match &service.index {
-            Some(index) => index
-                .search(&self.query, self.page * PAGE_SIZE, PAGE_SIZE)
-                .map_err(|e| e.to_string()),
-            None => Err(service
+        let Some(index) = service.index.clone() else {
+            self.results = Err(service
                 .error
                 .clone()
-                .unwrap_or_else(|| "Index nicht verfügbar".into())),
+                .unwrap_or_else(|| "Index nicht verfügbar".into()));
+            return;
         };
+        let (tx, rx) = mpsc::channel();
+        let query = self.query.clone();
+        let offset = self.page * PAGE_SIZE;
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                index
+                    .search(&query, offset, PAGE_SIZE)
+                    .map_err(|e| e.to_string()),
+            );
+        });
+        self.results_pending = Some(rx);
+    }
+
+    fn poll_results(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.results_pending else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(results) => {
+                self.results = results;
+                self.results_pending = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.results = Err("Die Suche ist abgebrochen".into());
+                self.results_pending = None;
+            }
+        }
     }
 
     pub fn status_text(&self) -> String {
@@ -133,6 +166,9 @@ impl SearchTab {
                 None => "Durchsuche Dateien…".into(),
             };
         }
+        if self.results_pending.is_some() {
+            return "Suche…".into();
+        }
         match &self.results {
             Ok(r) => format!("{} Treffer in {} ms · eigener Index", r.total, r.took_ms),
             Err(_) => "Suche nicht verfügbar".into(),
@@ -140,6 +176,7 @@ impl SearchTab {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, service: &SearchService) -> Option<SearchAction> {
+        self.poll_results(ui.ctx());
         let mut action = None;
         let mut new_page = None;
         let mut new_query = None;
@@ -219,6 +256,16 @@ impl SearchTab {
                     ui.separator();
                     if self.scope == Scope::Files {
                         self.files_ui(ui, &mut action);
+                        return;
+                    }
+                    if self.results_pending.is_some()
+                        && self.results.as_ref().is_ok_and(|r| r.hits.is_empty())
+                    {
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new("Suche…").color(theme::text_dim()));
+                        });
                         return;
                     }
                     let results = match &self.results {
