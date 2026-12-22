@@ -188,6 +188,80 @@ impl VisitIndexer {
     }
 }
 
+/// Suchwörter für die Hervorhebung: klein, ohne Operatoren und Anführungszeichen.
+fn query_terms(query: &str) -> Vec<String> {
+    query
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2)
+        .filter(|w| !matches!(*w, "AND" | "OR" | "NOT"))
+        .map(str::to_lowercase)
+        .collect()
+}
+
+/// Byte-Bereiche in `text`, an denen ein Suchwort steht (ohne Rücksicht
+/// auf Groß-/Kleinschreibung), sortiert und ohne Überlappung.
+fn highlight_ranges(text: &str, terms: &[String]) -> Vec<(usize, usize)> {
+    // Kleinschreibung zeichenweise, damit die Byte-Positionen zum Original
+    // passen (ß, İ usw. ändern sonst die Länge).
+    let mut lower = String::with_capacity(text.len());
+    let mut map = Vec::with_capacity(text.len());
+    for (i, c) in text.char_indices() {
+        let l: String = c.to_lowercase().collect();
+        let l = if l.len() == c.len_utf8() {
+            l
+        } else {
+            c.to_string()
+        };
+        for _ in 0..l.len() {
+            map.push(i);
+        }
+        lower.push_str(&l);
+    }
+    map.push(text.len());
+    let mut ranges = Vec::new();
+    for term in terms {
+        let mut from = 0;
+        while let Some(pos) = lower[from..].find(term.as_str()) {
+            let start = from + pos;
+            let end = start + term.len();
+            ranges.push((map[start], map[end]));
+            from = end;
+        }
+    }
+    ranges.sort();
+    let mut merged: Vec<(usize, usize)> = Vec::new();
+    for (s, e) in ranges {
+        match merged.last_mut() {
+            Some(last) if s <= last.1 => last.1 = last.1.max(e),
+            _ => merged.push((s, e)),
+        }
+    }
+    merged
+}
+
+/// Text mit hervorgehobenen Suchwörtern (fett, Akzentfarbe, Hintergrund).
+fn highlighted(text: &str, terms: &[String], size: f32, color: Color32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let normal = egui::TextFormat {
+        font_id: egui::FontId::proportional(size),
+        color,
+        ..Default::default()
+    };
+    let strong = egui::TextFormat {
+        color: theme::rust(),
+        background: theme::rust().gamma_multiply(0.15),
+        ..normal.clone()
+    };
+    let mut at = 0;
+    for (s, e) in highlight_ranges(text, terms) {
+        job.append(&text[at..s], 0.0, normal.clone());
+        job.append(&text[s..e], 0.0, strong.clone());
+        at = e;
+    }
+    job.append(&text[at..], 0.0, normal);
+    job
+}
+
 /// Darf eine besuchte Seite erneut abgerufen und indexiert werden?
 /// Adressen mit Zugangsdaten oder Parametern bleiben draußen: Bei Links wie
 /// `…/reset?token=…` ist die Adresse selbst der Schlüssel, und ein zweiter
@@ -433,15 +507,25 @@ impl SearchTab {
                             return;
                         }
                     };
-                    ui.label(
-                        RichText::new(format!(
-                            "{} Treffer in {} ms · {} Seiten im eigenen Index",
-                            results.total,
-                            results.took_ms,
-                            service.len()
-                        ))
-                        .color(theme::text_dim()),
-                    );
+                    let (text_query, site) = rusty_search::index::split_site(&self.query);
+                    let terms = query_terms(&text_query);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} Treffer in {} ms · {} Seiten im eigenen Index",
+                                results.total,
+                                results.took_ms,
+                                service.len()
+                            ))
+                            .color(theme::text_dim()),
+                        );
+                        if let Some(site) = &site {
+                            ui.label(
+                                RichText::new(format!("{}  nur {site}", icon::FUNNEL))
+                                    .color(theme::rust()),
+                            );
+                        }
+                    });
                     ui.add_space(14.0);
 
                     if results.hits.is_empty() {
@@ -489,7 +573,7 @@ impl SearchTab {
                                 );
                             });
                             ui.add_space(2.0);
-                            ui.label(RichText::new(&best.snippet).size(15.0));
+                            ui.label(highlighted(&best.snippet, &terms, 15.0, theme::text()));
                             ui.add_space(4.0);
                             let link =
                                 ui.link(RichText::new(format!("Quelle: {}", best.title)).small());
@@ -510,9 +594,12 @@ impl SearchTab {
                             ui.label(RichText::new(host).small().color(theme::text_dim()));
                         });
                         let title = ui.add(
-                            egui::Label::new(
-                                RichText::new(&hit.title).size(17.0).color(theme::copper()),
-                            )
+                            egui::Label::new(highlighted(
+                                &hit.title,
+                                &terms,
+                                17.0,
+                                theme::copper(),
+                            ))
                             .sense(egui::Sense::click()),
                         );
                         if title.hovered() {
@@ -526,7 +613,7 @@ impl SearchTab {
                                 .small()
                                 .color(theme::green().gamma_multiply(0.8)),
                         );
-                        ui.label(RichText::new(&hit.snippet).color(theme::text()));
+                        ui.label(highlighted(&hit.snippet, &terms, 14.0, theme::text()));
                         ui.add_space(14.0);
                     }
 
@@ -943,6 +1030,20 @@ pub(crate) fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hervorhebung() {
+        let terms = query_terms("Rust AND buch");
+        assert_eq!(terms, ["rust", "buch"]);
+        let text = "Das RUST-Buch über Rust";
+        let r = highlight_ranges(text, &terms);
+        let parts: Vec<&str> = r.iter().map(|&(s, e)| &text[s..e]).collect();
+        assert_eq!(parts, ["RUST", "Buch", "Rust"]);
+        // Umlaute und ß verschieben keine Positionen.
+        let text = "Straße über Rust";
+        let r = highlight_ranges(text, &["rust".into()]);
+        assert_eq!(&text[r[0].0..r[0].1], "Rust");
+    }
 
     #[test]
     fn geheime_adressen_nicht_indexieren() {
