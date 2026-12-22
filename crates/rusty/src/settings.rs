@@ -79,6 +79,8 @@ pub struct Settings {
     pub recent_folders: Vec<String>,
     /// Hosts, die auf der Startseite nicht als Kachel erscheinen sollen.
     pub hidden_sites: Vec<String>,
+    /// Seitenzoom pro Host (nur Werte ungleich 100 %).
+    pub page_zoom: std::collections::BTreeMap<String, f32>,
     /// `false`, solange Rusty läuft; `true` nach sauberem Beenden. Ist es
     /// beim Start `false`, ist Rusty abgestürzt, und Webseiten der letzten
     /// Sitzung werden nicht automatisch neu geladen.
@@ -104,9 +106,34 @@ impl Default for Settings {
             bookmarks: default_bookmarks(),
             recent_folders: Vec::new(),
             hidden_sites: Vec::new(),
+            page_zoom: Default::default(),
             clean_exit: true,
             index_visits: false,
         }
+    }
+}
+
+/// Zoomstufen für Webseiten, wie in Safari.
+pub const PAGE_ZOOM_STEPS: [f32; 13] = [
+    0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
+];
+
+/// Nächste Zoomstufe über (`up`) oder unter `current`.
+pub fn next_page_zoom(current: f32, up: bool) -> f32 {
+    let eps = 0.001;
+    if up {
+        PAGE_ZOOM_STEPS
+            .iter()
+            .copied()
+            .find(|s| *s > current + eps)
+            .unwrap_or(PAGE_ZOOM_STEPS[PAGE_ZOOM_STEPS.len() - 1])
+    } else {
+        PAGE_ZOOM_STEPS
+            .iter()
+            .rev()
+            .copied()
+            .find(|s| *s < current - eps)
+            .unwrap_or(PAGE_ZOOM_STEPS[0])
     }
 }
 
@@ -296,6 +323,34 @@ impl Settings {
         self.session_pinned = self.session_pinned.min(self.session.len());
         self.recent_folders.truncate(RECENT_FOLDERS);
         self.hidden_sites.truncate(500);
+        self.page_zoom
+            .retain(|_, z| z.is_finite() && (*z - 1.0).abs() > 0.001);
+        for zoom in self.page_zoom.values_mut() {
+            *zoom = zoom.clamp(
+                PAGE_ZOOM_STEPS[0],
+                PAGE_ZOOM_STEPS[PAGE_ZOOM_STEPS.len() - 1],
+            );
+        }
+        while self.page_zoom.len() > 1000 {
+            self.page_zoom.pop_first();
+        }
+    }
+
+    /// Gemerkter Seitenzoom für `host`, sonst 100 %.
+    pub fn page_zoom_for(&self, host: &str) -> f32 {
+        self.page_zoom.get(host).copied().unwrap_or(1.0)
+    }
+
+    /// Merkt sich den Seitenzoom für `host`; 100 % wird vergessen.
+    pub fn set_page_zoom(&mut self, host: &str, zoom: f32) {
+        if host.is_empty() {
+            return;
+        }
+        if (zoom - 1.0).abs() < 0.001 {
+            self.page_zoom.remove(host);
+        } else {
+            self.page_zoom.insert(host.to_owned(), zoom);
+        }
     }
 
     /// Merkt sich einen geöffneten Ordner für die Startseite.
@@ -439,5 +494,27 @@ mod tests {
         fs::create_dir_all(&path).unwrap();
         assert!(!Settings::load(&path).writable);
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn seitenzoom_stufen_und_pro_host() {
+        assert_eq!(next_page_zoom(1.0, true), 1.1);
+        assert_eq!(next_page_zoom(1.0, false), 0.9);
+        assert_eq!(next_page_zoom(1.17, true), 1.25);
+        assert_eq!(next_page_zoom(3.0, true), 3.0);
+        assert_eq!(next_page_zoom(0.5, false), 0.5);
+        let mut s = Settings::default();
+        s.set_page_zoom("example.org", 1.25);
+        s.set_page_zoom("", 2.0);
+        assert_eq!(s.page_zoom_for("example.org"), 1.25);
+        assert_eq!(s.page_zoom_for("andere.org"), 1.0);
+        s.set_page_zoom("example.org", 1.0);
+        assert!(s.page_zoom.is_empty());
+        s.page_zoom.insert("kaputt".into(), f32::NAN);
+        s.page_zoom.insert("riesig".into(), 40.0);
+        s.page_zoom.insert("normal".into(), 1.0);
+        s.sanitize();
+        assert_eq!(s.page_zoom.len(), 1);
+        assert_eq!(s.page_zoom_for("riesig"), 3.0);
     }
 }

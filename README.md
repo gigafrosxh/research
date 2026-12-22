@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.10.0, Webseiten mit Dialogen, Auswahllisten, Kontextmenü und neuen Tabs.** Vieles ist noch einfach gehalten.
+> Status: **0.11.0, mit Datei-Uploads und Seitenzoom pro Website.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -20,6 +20,8 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 - **Befehlspalette** (ab 0.5.0, ⌘K): Befehle, offene Tabs, Lesezeichen, Orte und Verlauf
   in einem Suchfeld, mit unscharfer Suche
 - **Tabs** lassen sich per Ziehen umsortieren; ⌘⇧T holt geschlossene Tabs zurück
+- **Dateien hochladen** (ab 0.11.0) über eine eigene Dateiauswahl im Stil des Explorers, mit `accept`-Filter und Mehrfachauswahl
+- **Seitenzoom pro Website** (ab 0.11.0, ⌘+/⌘−/⌘0 im Web-Tab), wird pro Host gemerkt
 - **Web-Steuerelemente** (ab 0.10.0): `alert`/`confirm`/`prompt` als Dialog, Auswahllisten und Farbwähler, deutsches Kontextmenü, `target=_blank` und `window.open` öffnen neue Tabs, Mauszeiger und Link-Adresse in der Statusleiste
 - **Startseite** (ab 0.9.0) mit meistbesuchten Seiten aus dem Verlauf und zuletzt geöffneten Ordnern
 - **Ordnergröße berechnen** im Explorer (ab 0.9.0, Rechtsklick), Hardlinks einmal gezählt
@@ -132,6 +134,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.8.0 | Leseansicht, ZIP-Archive ansehen und entpacken |
 | 0.9.0 | Startseite mit meistbesuchten Seiten, Ordnergrößen |
 | 0.10.0 | Dialoge, Auswahllisten, Farbwähler, Kontextmenü, neue Tabs aus Webseiten |
+| 0.11.0 | Datei-Uploads mit eigener Dateiauswahl, Seitenzoom pro Website |
 | später | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
