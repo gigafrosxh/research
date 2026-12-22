@@ -19,12 +19,63 @@ thread_local! {
     static LAST_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
-type Listing = (PathBuf, Result<Vec<Entry>, String>);
+/// Art eines Eintrags, nach Auflösen symbolischer Links.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Dir,
+    /// Reguläre Datei; nur diese lassen sich hochladen.
+    File,
+    /// Gerät, FIFO, Socket oder kaputter Link: nie wählbar.
+    Other,
+}
+
+/// Ein Eintrag der Dateiauswahl.
+struct Item {
+    name: String,
+    path: PathBuf,
+    kind: Kind,
+    size: u64,
+}
+
+impl Item {
+    fn is_dir(&self) -> bool {
+        self.kind == Kind::Dir
+    }
+}
+
+/// Bestimmt die Art von `path`. Symlinks werden aufgelöst: ein Link auf
+/// einen Ordner ist ein Ordner (zum Hineinwechseln), nie eine „Datei“, die
+/// beim Hochladen einen ganzen Ordner mitnähme.
+fn kind_of(path: &Path) -> (Kind, u64) {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_dir() => (Kind::Dir, 0),
+        Ok(m) if m.is_file() => (Kind::File, m.len()),
+        _ => (Kind::Other, 0),
+    }
+}
+
+fn to_items(entries: Vec<Entry>) -> Vec<Item> {
+    entries
+        .into_iter()
+        .filter(|e| !e.hidden)
+        .map(|e| {
+            let (kind, size) = kind_of(&e.path);
+            Item {
+                name: e.name,
+                path: e.path,
+                kind,
+                size,
+            }
+        })
+        .collect()
+}
+
+type Listing = (PathBuf, Result<Vec<Item>, String>);
 
 /// Zustand der offenen Dateiauswahl.
 pub struct FilePickerState {
     dir: PathBuf,
-    entries: Vec<Entry>,
+    entries: Vec<Item>,
     loading: Option<Receiver<Listing>>,
     error: Option<String>,
     /// Ausgewählte Pfade in der Reihenfolge der Auswahl.
@@ -38,6 +89,10 @@ pub struct FilePickerState {
     directory: bool,
     /// Zuvor besuchte Ordner für „Zurück“.
     back: Vec<PathBuf>,
+    /// Ordner, deren Upload noch bestätigt werden muss.
+    confirm: Option<Vec<PathBuf>>,
+    /// Hinweis nach einer abgelehnten Wahl.
+    error_note: Option<String>,
 }
 
 /// Ergebnis eines Bildes mit offener Dateiauswahl.
@@ -71,8 +126,12 @@ impl FilePickerState {
             multiple,
             directory,
             back: Vec::new(),
+            confirm: None,
+            error_note: None,
         };
+        let selected = std::mem::take(&mut state.selected);
         state.load(start);
+        state.selected = selected;
         state
     }
 
@@ -80,11 +139,17 @@ impl FilePickerState {
         let (tx, rx) = mpsc::channel();
         let target = dir.clone();
         std::thread::spawn(move || {
-            let _ = tx.send((target.clone(), explorer::read_dir(&target)));
+            let listing = explorer::read_dir(&target).map(to_items);
+            let _ = tx.send((target, listing));
         });
         self.dir = dir;
         self.loading = Some(rx);
         self.error = None;
+        // Nichts aus dem alten Ordner darf wählbar bleiben, bis der neue da ist.
+        self.entries.clear();
+        self.selected.clear();
+        self.anchor = None;
+        self.confirm = None;
     }
 
     fn navigate(&mut self, dir: PathBuf) {
@@ -109,7 +174,6 @@ impl FilePickerState {
                 }
                 match result {
                     Ok(mut entries) => {
-                        entries.retain(|e| !e.hidden);
                         sort_entries(&mut entries);
                         self.entries = entries;
                     }
@@ -127,12 +191,22 @@ impl FilePickerState {
         }
     }
 
-    /// Lässt sich der Eintrag auswählen und zurückgeben?
-    fn selectable(&self, entry: &Entry) -> bool {
-        if self.directory {
-            entry.is_dir
-        } else {
-            entry.is_dir || accepts(&entry.name, &self.accept)
+    /// Lässt sich der Eintrag anklicken (Ordner zum Öffnen oder Wählen,
+    /// passende reguläre Dateien)?
+    fn selectable(&self, entry: &Item) -> bool {
+        match entry.kind {
+            Kind::Dir => true,
+            Kind::File => !self.directory && accepts(&entry.name, &self.accept),
+            Kind::Other => false,
+        }
+    }
+
+    /// Darf der Eintrag als Ergebnis zurückgegeben werden?
+    fn returnable(&self, entry: &Item) -> bool {
+        match entry.kind {
+            Kind::Dir => self.directory,
+            Kind::File => !self.directory && accepts(&entry.name, &self.accept),
+            Kind::Other => false,
         }
     }
 
@@ -143,6 +217,7 @@ impl FilePickerState {
 
     /// Klick auf Eintrag `index` mit den gedrückten Sondertasten.
     fn click(&mut self, index: usize, command: bool, shift: bool) {
+        self.error_note = None;
         let path = self.entries[index].path.clone();
         if self.multiple
             && shift
@@ -158,7 +233,7 @@ impl FilePickerState {
                 self.selected = visible[a..=b]
                     .iter()
                     .map(|i| &self.entries[*i])
-                    .filter(|e| self.selectable(e) && (!e.is_dir || self.directory))
+                    .filter(|e| self.returnable(e))
                     .map(|e| e.path.clone())
                     .collect();
                 return;
@@ -177,35 +252,61 @@ impl FilePickerState {
     }
 
     /// Was „Öffnen“ jetzt zurückgäbe; `None`, wenn noch nichts passt.
+    /// Zählt nur, was gerade sichtbar und ausdrücklich markiert ist; ein
+    /// Ordner wird nie stillschweigend (etwa der geöffnete) freigegeben.
     fn choice(&self) -> Option<Vec<PathBuf>> {
+        if self.loading.is_some() {
+            return None;
+        }
+        let visible = self.visible();
         let chosen: Vec<PathBuf> = self
             .selected
             .iter()
             .filter(|p| {
-                self.entries
+                visible
                     .iter()
+                    .map(|i| &self.entries[*i])
                     .find(|e| e.path == **p)
-                    .is_some_and(|e| self.selectable(e) && (e.is_dir == self.directory))
+                    .is_some_and(|e| self.returnable(e))
             })
             .cloned()
             .collect();
-        if !chosen.is_empty() {
-            return Some(chosen);
-        }
-        // Ordnerauswahl ohne markierten Ordner: der geöffnete Ordner.
-        (self.directory && self.loading.is_none() && self.error.is_none())
-            .then(|| vec![self.dir.clone()])
+        (!chosen.is_empty()).then_some(chosen)
     }
 
     /// Ein einzelner markierter Ordner, den Enter öffnen würde.
     fn selected_folder(&self) -> Option<PathBuf> {
         match self.selected.as_slice() {
-            [one] if one.is_dir() && !self.directory => Some(one.clone()),
+            [one]
+                if !self.directory && self.entries.iter().any(|e| e.path == *one && e.is_dir()) =>
+            {
+                Some(one.clone())
+            }
             _ => None,
         }
     }
 
-    fn finish(&self, paths: Vec<PathBuf>) -> PickerOutcome {
+    /// Prüft die Wahl unmittelbar vor der Übergabe noch einmal auf der
+    /// Platte: Eine Datei kann inzwischen ein Ordner oder Link geworden sein.
+    /// Ordner gehen erst nach einer Rückfrage hinaus.
+    fn finish(&mut self, paths: Vec<PathBuf>) -> PickerOutcome {
+        let want = if self.directory {
+            Kind::Dir
+        } else {
+            Kind::File
+        };
+        if let Some(bad) = paths.iter().find(|p| kind_of(p).0 != want) {
+            self.error_note = Some(format!(
+                "{} hat sich geändert, bitte neu wählen",
+                bad.file_name().unwrap_or_default().to_string_lossy()
+            ));
+            self.load(self.dir.clone());
+            return PickerOutcome::Open;
+        }
+        if self.directory && self.confirm.as_ref() != Some(&paths) {
+            self.confirm = Some(paths);
+            return PickerOutcome::Open;
+        }
         LAST_DIR.with(|d| *d.borrow_mut() = Some(self.dir.clone()));
         PickerOutcome::Chosen(paths)
     }
@@ -242,113 +343,151 @@ impl FilePickerState {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(what).strong().size(14.0));
                         ui.label(
-                            RichText::new(format!("für {host}"))
-                                .size(11.5)
-                                .color(theme::text_dim()),
+                            RichText::new(format!(
+                                "angefragt von der Seite in diesem Tab ({host})"
+                            ))
+                            .size(11.5)
+                            .color(theme::text_dim()),
                         );
                     });
                     ui.add_space(6.0);
-                    // Werkzeugleiste: Zurück, Hoch, Pfad, Filter.
-                    ui.horizontal(|ui| {
-                        if ui
-                            .add_enabled(!self.back.is_empty(), egui::Button::new(icon::CARET_LEFT))
-                            .on_hover_text("Zurück")
-                            .clicked()
-                            && let Some(prev) = self.back.pop()
-                        {
-                            self.selected.clear();
-                            self.filter.clear();
-                            self.load(prev);
-                        }
-                        let parent = self.dir.parent().map(Path::to_path_buf);
-                        if ui
-                            .add_enabled(parent.is_some(), egui::Button::new(icon::ARROW_UP))
-                            .on_hover_text("Übergeordneter Ordner")
-                            .clicked()
-                        {
-                            go_to = parent;
-                        }
-                        ui.label(
-                            RichText::new(format!("{} {}", icon::FOLDER, display_dir(&self.dir)))
-                                .color(theme::text()),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.filter)
-                                    .hint_text(format!("{} Filtern", icon::MAGNIFYING_GLASS))
-                                    .desired_width(160.0),
-                            );
-                        });
-                    });
-                    ui.add_space(4.0);
-                    ui.separator();
-                    let body = height - 140.0;
-                    let size = egui::vec2(ui.available_width(), body);
-                    ui.allocate_ui_with_layout(
-                        size,
-                        egui::Layout::left_to_right(egui::Align::Min),
-                        |ui| {
-                            ui.set_max_height(body);
-                            // Orte wie in der Seitenleiste des Explorers.
-                            ui.vertical(|ui| {
-                                ui.set_width(150.0);
-                                ui.set_min_height(body);
-                                ui.label(RichText::new("Orte").size(11.0).color(theme::text_dim()));
-                                for (glyph, name, dir) in explorer::places() {
-                                    let current = dir == self.dir;
-                                    if ui
-                                        .selectable_label(current, format!("{glyph}  {name}"))
-                                        .clicked()
-                                    {
-                                        go_to = Some(dir);
-                                    }
-                                }
-                            });
-                            ui.separator();
-                            ui.vertical(|ui| {
-                                ui.set_min_height(body);
-                                self.list_ui(ui, body, command, shift, &mut go_to, &mut outcome);
-                            });
-                        },
-                    );
-                    ui.separator();
-                    // Fuß: Zusammenfassung, Abbrechen, Öffnen.
-                    ui.horizontal(|ui| {
-                        let summary = match self.selected.len() {
-                            0 if self.directory => "Ordner wählen oder diesen öffnen".to_owned(),
-                            0 => self.accept_text(),
-                            1 => self.selected[0]
-                                .file_name()
-                                .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_default(),
-                            n => format!("{n} ausgewählt"),
-                        };
-                        ui.label(RichText::new(summary).size(12.0).color(theme::text_dim()));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let choice = self.choice();
-                            let open = ui.add_enabled(
-                                choice.is_some(),
-                                egui::Button::new(
-                                    RichText::new("Öffnen").color(egui::Color32::WHITE),
-                                )
-                                .fill(theme::rust())
-                                .min_size(egui::vec2(80.0, 26.0)),
-                            );
-                            if open.clicked()
-                                && let Some(paths) = choice
-                            {
-                                outcome = self.finish(paths);
-                            }
+                    if let Some(paths) = self.confirm.clone() {
+                        self.confirm_ui(ui, &paths, &mut outcome);
+                    } else {
+                        ui.add_space(6.0);
+                        // Werkzeugleiste: Zurück, Hoch, Pfad, Filter.
+                        ui.horizontal(|ui| {
                             if ui
-                                .add(
-                                    egui::Button::new("Abbrechen").min_size(egui::vec2(80.0, 26.0)),
+                                .add_enabled(
+                                    !self.back.is_empty(),
+                                    egui::Button::new(icon::CARET_LEFT),
                                 )
+                                .on_hover_text("Zurück")
+                                .clicked()
+                                && let Some(prev) = self.back.pop()
+                            {
+                                self.selected.clear();
+                                self.filter.clear();
+                                self.load(prev);
+                            }
+                            let parent = self.dir.parent().map(Path::to_path_buf);
+                            if ui
+                                .add_enabled(parent.is_some(), egui::Button::new(icon::ARROW_UP))
+                                .on_hover_text("Übergeordneter Ordner")
                                 .clicked()
                             {
-                                outcome = PickerOutcome::Cancel;
+                                go_to = parent;
                             }
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} {}",
+                                    icon::FOLDER,
+                                    display_dir(&self.dir)
+                                ))
+                                .color(theme::text()),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.filter)
+                                            .hint_text(format!(
+                                                "{} Filtern",
+                                                icon::MAGNIFYING_GLASS
+                                            ))
+                                            .desired_width(160.0),
+                                    );
+                                },
+                            );
                         });
-                    });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        let body = height - 140.0;
+                        let size = egui::vec2(ui.available_width(), body);
+                        ui.allocate_ui_with_layout(
+                            size,
+                            egui::Layout::left_to_right(egui::Align::Min),
+                            |ui| {
+                                ui.set_max_height(body);
+                                // Orte wie in der Seitenleiste des Explorers.
+                                ui.vertical(|ui| {
+                                    ui.set_width(150.0);
+                                    ui.set_min_height(body);
+                                    ui.label(
+                                        RichText::new("Orte").size(11.0).color(theme::text_dim()),
+                                    );
+                                    for (glyph, name, dir) in explorer::places() {
+                                        let current = dir == self.dir;
+                                        if ui
+                                            .selectable_label(current, format!("{glyph}  {name}"))
+                                            .clicked()
+                                        {
+                                            go_to = Some(dir);
+                                        }
+                                    }
+                                });
+                                ui.separator();
+                                ui.vertical(|ui| {
+                                    ui.set_min_height(body);
+                                    self.list_ui(
+                                        ui,
+                                        body,
+                                        command,
+                                        shift,
+                                        &mut go_to,
+                                        &mut outcome,
+                                    );
+                                });
+                            },
+                        );
+                        ui.separator();
+                        // Fuß: Zusammenfassung, Abbrechen, Öffnen.
+                        ui.horizontal(|ui| {
+                            let summary = match self.selected.len() {
+                                _ if self.error_note.is_some() => {
+                                    self.error_note.clone().unwrap_or_default()
+                                }
+                                0 if self.directory => {
+                                    "Ordner markieren, der hochgeladen werden soll".to_owned()
+                                }
+                                0 => self.accept_text(),
+                                1 => self.selected[0]
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                                n => format!("{n} ausgewählt"),
+                            };
+                            ui.label(RichText::new(summary).size(12.0).color(theme::text_dim()));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let choice = self.choice();
+                                    let open = ui.add_enabled(
+                                        choice.is_some(),
+                                        egui::Button::new(
+                                            RichText::new("Öffnen").color(egui::Color32::WHITE),
+                                        )
+                                        .fill(theme::rust())
+                                        .min_size(egui::vec2(80.0, 26.0)),
+                                    );
+                                    if open.clicked()
+                                        && let Some(paths) = choice
+                                    {
+                                        outcome = self.finish(paths);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new("Abbrechen")
+                                                .min_size(egui::vec2(80.0, 26.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        outcome = PickerOutcome::Cancel;
+                                    }
+                                },
+                            );
+                        });
+                    }
                 });
             });
 
@@ -361,7 +500,15 @@ impl FilePickerState {
                 i.key_pressed(egui::Key::Escape),
             )
         });
-        if up || down {
+        // Nur wenn kein Textfeld (Filter, Adressleiste …) die Tastatur hat:
+        // sonst bestätigte ein Enter dort ungewollt den Upload.
+        let keyboard_free = ctx.memory(|m| m.focused()).is_none();
+        let (up, down, enter) = (
+            up && keyboard_free,
+            down && keyboard_free,
+            enter && keyboard_free,
+        );
+        if (up || down) && self.confirm.is_none() {
             let visible = self.visible();
             let current = self
                 .selected
@@ -376,10 +523,14 @@ impl FilePickerState {
                 self.click(index, false, false);
             }
         }
-        if escape {
+        if escape && self.confirm.is_some() {
+            self.confirm = None;
+        } else if escape {
             outcome = PickerOutcome::Cancel;
         } else if enter && matches!(outcome, PickerOutcome::Open) {
-            if let Some(folder) = self.selected_folder() {
+            if let Some(paths) = self.confirm.clone() {
+                outcome = self.finish(paths);
+            } else if let Some(folder) = self.selected_folder() {
                 go_to = Some(folder);
             } else if let Some(paths) = self.choice() {
                 outcome = self.finish(paths);
@@ -445,12 +596,12 @@ impl FilePickerState {
                     } else {
                         theme::text_dim().gamma_multiply(0.55)
                     };
-                    let glyph = if entry.is_dir {
+                    let glyph = if entry.is_dir() {
                         icon::FOLDER
                     } else {
                         icon::FILE
                     };
-                    let glyph_color = if entry.is_dir && !selected {
+                    let glyph_color = if entry.is_dir() && !selected {
                         theme::rust()
                     } else {
                         color
@@ -470,7 +621,7 @@ impl FilePickerState {
                         egui::FontId::proportional(13.0),
                         color,
                     );
-                    if !entry.is_dir {
+                    if entry.kind == Kind::File {
                         painter.text(
                             rect.right_center() - egui::vec2(10.0, 0.0),
                             egui::Align2::RIGHT_CENTER,
@@ -491,13 +642,62 @@ impl FilePickerState {
         }
         if let Some(index) = double {
             let entry = &self.entries[index];
-            if entry.is_dir {
+            if entry.is_dir() {
                 *go_to = Some(entry.path.clone());
-            } else if self.selectable(entry) && !self.directory {
+            } else if self.returnable(entry) {
                 let path = entry.path.clone();
                 *outcome = self.finish(vec![path]);
             }
         }
+    }
+
+    /// Rückfrage vor dem Hochladen ganzer Ordner.
+    fn confirm_ui(&mut self, ui: &mut egui::Ui, paths: &[PathBuf], outcome: &mut PickerOutcome) {
+        ui.add_space(8.0);
+        for path in paths {
+            ui.label(
+                RichText::new(format!("{} {}", icon::FOLDER, display_dir(path)))
+                    .strong()
+                    .size(14.0),
+            );
+        }
+        ui.add_space(6.0);
+        ui.label(
+            "Der Ordner wird mit allen Unterordnern übergeben, auch mit versteckten \
+             Dateien. Die Seite kann alles darin lesen.",
+        );
+        let sensitive = paths.iter().any(|p| {
+            p.parent().is_none() || dirs::home_dir().is_some_and(|h| h == *p || h.starts_with(p))
+        });
+        if sensitive {
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "{} Das ist dein Benutzerordner oder liegt darüber.",
+                    icon::WARNING
+                ))
+                .color(theme::amber()),
+            );
+        }
+        ui.add_space(12.0);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Hochladen").color(egui::Color32::WHITE))
+                        .fill(theme::rust())
+                        .min_size(egui::vec2(90.0, 26.0)),
+                )
+                .clicked()
+            {
+                *outcome = self.finish(paths.to_vec());
+            }
+            if ui
+                .add(egui::Button::new("Zurück").min_size(egui::vec2(80.0, 26.0)))
+                .clicked()
+            {
+                self.confirm = None;
+            }
+        });
     }
 
     fn accept_text(&self) -> String {
@@ -551,16 +751,16 @@ fn accepts(name: &str, accept: &[String]) -> bool {
 }
 
 /// Ordner zuerst, sonst natürlich nach Namen.
-fn sort_entries(entries: &mut [Entry]) {
+fn sort_entries(entries: &mut [Item]) {
     entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
+        b.is_dir()
+            .cmp(&a.is_dir())
             .then_with(|| explorer::natural_cmp(&a.name, &b.name))
     });
 }
 
 /// Indizes der Einträge, deren Name den Filtertext enthält.
-fn visible_entries(entries: &[Entry], filter: &str) -> Vec<usize> {
+fn visible_entries(entries: &[Item], filter: &str) -> Vec<usize> {
     let needle = filter.trim().to_lowercase();
     entries
         .iter()
@@ -588,15 +788,12 @@ fn display_dir(dir: &Path) -> String {
 mod tests {
     use super::*;
 
-    fn entry(name: &str, is_dir: bool) -> Entry {
-        Entry {
+    fn entry(name: &str, is_dir: bool) -> Item {
+        Item {
             name: name.to_owned(),
             path: PathBuf::from("/x").join(name),
-            is_dir,
+            kind: if is_dir { Kind::Dir } else { Kind::File },
             size: 0,
-            modified: None,
-            hidden: false,
-            git: None,
         }
     }
 
@@ -646,6 +843,8 @@ mod tests {
             multiple: true,
             directory: false,
             back: Vec::new(),
+            confirm: None,
+            error_note: None,
         };
         state.click(1, false, false);
         state.click(3, false, true);
@@ -659,6 +858,31 @@ mod tests {
         // Ein markierter Ordner ist keine Datei zum Hochladen.
         state.click(0, false, false);
         assert_eq!(state.choice(), None);
-        assert_eq!(state.selected_folder(), None); // existiert nicht auf der Platte
+        assert_eq!(state.selected_folder(), Some(PathBuf::from("/x/ordner")));
+        // Weggefilterte Dateien zählen nicht mit.
+        state.click(1, false, false);
+        state.click(3, true, false);
+        state.filter = "c.".into();
+        assert_eq!(state.choice(), Some(vec![PathBuf::from("/x/c.png")]));
+        // Geräte, FIFOs und kaputte Links sind nie wählbar.
+        state.entries[2].kind = Kind::Other;
+        state.accept.clear();
+        assert!(!state.selectable(&state.entries[2]));
+    }
+
+    #[test]
+    fn symlink_auf_ordner_ist_keine_datei() {
+        let dir = std::env::temp_dir().join(format!("rusty-picker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("geheim")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("geheim"), dir.join("link.txt")).unwrap();
+        assert_eq!(kind_of(&dir.join("a.txt")).0, Kind::File);
+        assert_eq!(kind_of(&dir.join("geheim")).0, Kind::Dir);
+        #[cfg(unix)]
+        assert_eq!(kind_of(&dir.join("link.txt")).0, Kind::Dir);
+        assert_eq!(kind_of(&dir.join("fehlt")).0, Kind::Other);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -100,8 +100,22 @@ impl History {
                 },
             );
             if self.visits.len() > LIMIT {
-                self.evicted
-                    .extend(self.visits.drain(LIMIT..).filter_map(|v| v.indexed));
+                let dropped: Vec<String> = self
+                    .visits
+                    .drain(LIMIT..)
+                    .filter_map(|v| v.indexed)
+                    .collect();
+                // Nur Indexeinträge, auf die kein verbliebener Besuch mehr
+                // zeigt (mehrere Adressen können zur selben Seite führen).
+                for indexed in dropped {
+                    if !self
+                        .visits
+                        .iter()
+                        .any(|v| v.indexed.as_deref() == Some(&indexed))
+                    {
+                        self.evicted.push(indexed);
+                    }
+                }
             }
         }
         true
@@ -310,6 +324,24 @@ mod tests {
             .count();
         assert_eq!(backups, 1);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn verdraengen_loescht_nur_unbenutzte_indexeintraege() {
+        let mut h = History::default();
+        h.record("https://alt.org/", "Alt", 1);
+        h.set_indexed("https://alt.org/", "https://ziel.org/");
+        h.record("https://umleitung.org/", "Neu", 2);
+        h.set_indexed("https://umleitung.org/", "https://ziel.org/");
+        for i in 0..LIMIT - 1 {
+            h.record(&format!("https://x{i}.org/"), "", 3 + i as u64);
+        }
+        // „alt.org“ ist verdrängt, aber „umleitung.org“ zeigt noch auf
+        // dieselbe indexierte Seite: Sie bleibt im Index.
+        assert!(h.visits.iter().all(|v| v.url != "https://alt.org/"));
+        assert!(h.evicted.is_empty());
+        h.record("https://noch-einer.org/", "", 1_000_000);
+        assert_eq!(h.evicted, vec!["https://ziel.org/".to_owned()]);
     }
 
     #[test]

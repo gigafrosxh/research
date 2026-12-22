@@ -299,9 +299,10 @@ impl Writer {
         let f = self.fields;
         self.writer
             .delete_term(Term::from_field_text(f.url, &page.url));
+        // Wie bei der site:-Suche: ohne abschließenden Punkt.
         let host = url::Url::parse(&page.url)
             .ok()
-            .and_then(|u| u.host_str().map(str::to_owned))
+            .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').to_owned()))
             .unwrap_or_default();
         self.writer.add_document(doc!(
             f.url => page.url.as_str(),

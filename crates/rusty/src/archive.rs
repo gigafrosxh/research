@@ -25,14 +25,24 @@ pub fn is_zip(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
 }
 
-/// Inhaltsverzeichnis als Text für die Vorschau.
-pub fn listing(path: &Path) -> Result<String, String> {
+/// Höchstens so viele Einträge zählt die Vorschau für die Summen.
+const PREVIEW_COUNT: usize = 20_000;
+
+/// Inhaltsverzeichnis als Text für die Vorschau. `wanted` meldet, ob die
+/// Vorschau noch gebraucht wird; sonst bricht das Auflisten ab.
+pub fn listing(path: &Path, wanted: &dyn Fn() -> bool) -> Result<String, String> {
     let file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| format!("Kein gültiges ZIP: {e}"))?;
     let mut files = 0usize;
     let mut total = 0u64;
     let mut lines = Vec::new();
-    for i in 0..zip.len() {
+    // Sehr große Archive nur anzählen: Summen über alle Einträge kosten
+    // sonst Zeit und Speicher, ohne dass man sie sieht.
+    let counted = zip.len().min(PREVIEW_COUNT);
+    for i in 0..counted {
+        if i % 512 == 0 && !wanted() {
+            return Err("abgebrochen".to_owned());
+        }
         let entry = zip.by_index_raw(i).map_err(|e| e.to_string())?;
         let name = entry.name().map(|n| n.into_owned()).unwrap_or_default();
         if !entry.is_dir() {
@@ -47,10 +57,17 @@ pub fn listing(path: &Path) -> Result<String, String> {
             });
         }
     }
-    let mut text = format!(
-        "ZIP-Archiv: {files} Dateien, entpackt {}\n\n",
-        format_size(total)
-    );
+    let mut text = if counted < zip.len() {
+        format!(
+            "ZIP-Archiv: {} Einträge (zu viele zum Zählen der Größe)\n\n",
+            zip.len()
+        )
+    } else {
+        format!(
+            "ZIP-Archiv: {files} Dateien, entpackt {}\n\n",
+            format_size(total)
+        )
+    };
     text.push_str(&lines.join("\n"));
     if zip.len() > PREVIEW_ENTRIES {
         text.push_str(&format!("\n… und {} weitere", zip.len() - PREVIEW_ENTRIES));
@@ -77,16 +94,21 @@ pub fn extract(path: &Path) -> Result<PathBuf, String> {
     let root = single_root(&mut zip);
     let name = root.as_deref().map_or(stem, std::ffi::OsStr::new);
     // Ordner exklusiv anlegen; gibt es den Namen inzwischen, nächster Name.
-    let mut target = fileops::unique_path(dir, name);
+    // Nur ein Ordner, den dieser Aufruf selbst angelegt hat, darf später
+    // beim Aufräumen gelöscht werden.
+    let mut created = None;
     for _ in 0..20 {
-        match fs::create_dir(&target) {
-            Ok(()) => break,
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                target = fileops::unique_path(dir, name);
+        let candidate = fileops::unique_path(dir, name);
+        match fs::create_dir(&candidate) {
+            Ok(()) => {
+                created = Some(candidate);
+                break;
             }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.to_string()),
         }
     }
+    let target = created.ok_or("Kein freier Ordnername zum Entpacken gefunden")?;
     let result = extract_into(&mut zip, &target, root.as_deref());
     if let Err(err) = result {
         // Der Ordner ist eben erst entstanden, alles darin stammt von uns.
@@ -117,11 +139,49 @@ fn single_root(zip: &mut zip::ZipArchive<fs::File>) -> Option<String> {
     root
 }
 
+/// Legt die Ordner `relative` unterhalb von `target` Stück für Stück an.
+/// Ein vorhandener Teil muss ein echter Ordner sein, nie ein Link: Tauscht
+/// ein anderes Programm währenddessen einen Ordner gegen einen Link aus,
+/// bricht das Entpacken ab, statt außerhalb des Ziels zu schreiben.
+fn make_dirs(target: &Path, relative: &Path) -> io::Result<()> {
+    let mut current = target.to_path_buf();
+    for part in relative.components() {
+        current.push(part);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(io::Error::other(format!(
+                    "{} ist kein Ordner",
+                    current.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => match fs::create_dir(&current) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(&current)?;
+                    if !meta.is_dir() || meta.file_type().is_symlink() {
+                        return Err(io::Error::other("Ordner wurde ausgetauscht"));
+                    }
+                }
+                Err(e) => return Err(e),
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Liegt `path` (nach Auflösen aller Links) noch im Zielordner?
+fn inside(base: &Path, path: &Path) -> bool {
+    path.canonicalize().is_ok_and(|p| p.starts_with(base))
+}
+
 fn extract_into(
     zip: &mut zip::ZipArchive<fs::File>,
     target: &Path,
     strip: Option<&str>,
 ) -> Result<(), String> {
+    let base = target.canonicalize().map_err(|e| e.to_string())?;
     let mut written = 0u64;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(|e| e.to_string())?;
@@ -145,11 +205,15 @@ fn extract_into(
             continue;
         }
         if entry.is_dir() {
-            fs::create_dir_all(&out).map_err(|e| format!("{shown}: {e}"))?;
+            make_dirs(target, &relative).map_err(|e| format!("{shown}: {e}"))?;
             continue;
         }
-        if let Some(parent) = out.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("{shown}: {e}"))?;
+        if let Some(parent) = relative.parent() {
+            make_dirs(target, parent).map_err(|e| format!("{shown}: {e}"))?;
+        }
+        let parent = out.parent().unwrap_or(target);
+        if !inside(&base, parent) {
+            return Err(format!("{shown}: Ziel liegt außerhalb des Ordners"));
         }
         // Eine Datei darf nie durch einen Link aus einem früheren Eintrag
         // nach außen schreiben: create_new legt nur neue Dateien an, und
@@ -211,7 +275,7 @@ mod tests {
         assert_eq!(out, dir.join("Projekt"));
         assert_eq!(fs::read_to_string(out.join("docs/b.md")).unwrap(), "y");
         assert!(
-            listing(&archive)
+            listing(&archive, &|| true)
                 .unwrap()
                 .starts_with("ZIP-Archiv: 2 Dateien")
         );
@@ -234,5 +298,21 @@ mod tests {
         // Halb entpackter Ordner ist wieder weg.
         assert!(!dir.join("boese").exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ordner_anlegen_folgt_keinem_link() {
+        let dir = temp("link");
+        let outside = temp("draussen");
+        fs::create_dir(dir.join("ziel")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("ziel/a")).unwrap();
+        // Ein ausgetauschter Zwischenordner (Link) bricht ab.
+        assert!(make_dirs(&dir.join("ziel"), Path::new("a/b")).is_err());
+        assert!(!outside.join("b").exists());
+        make_dirs(&dir.join("ziel"), Path::new("c/d")).unwrap();
+        assert!(dir.join("ziel/c/d").is_dir());
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&outside).unwrap();
     }
 }

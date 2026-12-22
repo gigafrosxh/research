@@ -695,6 +695,15 @@ impl RustyApp {
             .unwrap_or_default();
     }
 
+    /// Entfernt Tabs, deren Seite sich mit `window.close()` geschlossen hat.
+    fn close_closed_tabs(&mut self) {
+        for i in (0..self.tabs.len()).rev() {
+            if matches!(&self.tabs[i].kind, TabKind::Web(w) if w.state.closed.get()) {
+                self.close_tab(i);
+            }
+        }
+    }
+
     /// Setzt den gemerkten Seitenzoom, sobald ein Web-Tab auf einem neuen
     /// Host landet.
     fn apply_page_zoom(&mut self) {
@@ -1159,8 +1168,12 @@ impl RustyApp {
             self.address = self.tabs[self.active].address();
         }
         // Geöffnete Ordner für „Zuletzt geöffnet“ auf der Startseite.
-        if matches!(self.tabs[self.active].kind, TabKind::Files(_)) {
-            let path = self.tabs[self.active].address();
+        // Nur verlustfrei darstellbare Pfade: Ein nicht-UTF-8-Name würde
+        // beim Speichern verändert und führte später in einen anderen Ordner.
+        if let TabKind::Files(f) = &self.tabs[self.active].kind
+            && let Some(path) = f.path.to_str()
+        {
+            let path = path.to_owned();
             self.settings.remember_folder(&path);
         }
     }
@@ -2046,9 +2059,12 @@ impl eframe::App for RustyApp {
         self.toolbar(ui);
         self.status_bar(ui);
         self.content(ui);
-        self.adopt_new_tabs();
-        self.apply_page_zoom();
+        // Erst die Aktionen dieses Bildes (sie zählen Tabs nach dem Stand,
+        // den man gesehen hat), dann neue und geschlossene Fenster.
         self.run_actions(&ctx);
+        self.adopt_new_tabs();
+        self.close_closed_tabs();
+        self.apply_page_zoom();
         self.record_visits();
         self.autosave_session();
 
@@ -2502,7 +2518,9 @@ fn start_page(
                     theme::text_dim(),
                 );
                 if response.clicked() {
-                    actions.push(Action::Navigate(path.clone()));
+                    // Direkt als Pfad öffnen, nicht über die Adressleiste
+                    // (die Leerzeichen am Rand abschneiden würde).
+                    actions.push(Action::OpenFolder(PathBuf::from(path)));
                 }
                 response.context_menu(|ui| {
                     if ui

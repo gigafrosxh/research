@@ -43,7 +43,16 @@ impl Progress {
 #[derive(Default)]
 pub struct DirSizes {
     jobs: Mutex<std::collections::HashMap<PathBuf, Arc<Progress>>>,
+    /// Warteschlange für die wenigen Arbeits-Threads: Auch bei einer
+    /// Auswahl von tausend Ordnern laufen höchstens `WORKERS` gleichzeitig.
+    queue: Arc<Mutex<std::collections::VecDeque<Job>>>,
+    workers: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+type Job = (PathBuf, Arc<Progress>, egui::Context);
+
+/// Höchstens so viele Ordner werden gleichzeitig vermessen.
+const WORKERS: usize = 4;
 
 impl DirSizes {
     /// Startet die Berechnung für `dir` (eine laufende wird neu gestartet).
@@ -53,13 +62,45 @@ impl DirSizes {
         if let Some(old) = jobs.insert(dir.to_path_buf(), progress.clone()) {
             old.cancel();
         }
-        let dir = dir.to_path_buf();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            measure(&dir, &progress, &ctx);
-            progress.done.store(true, Ordering::Relaxed);
-            ctx.request_repaint();
-        });
+        drop(jobs);
+        self.queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back((dir.to_path_buf(), progress, ctx.clone()));
+        if self.workers.fetch_add(1, Ordering::SeqCst) >= WORKERS {
+            // Genug Threads unterwegs; einer davon holt den Auftrag ab.
+            self.workers.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        let queue = self.queue.clone();
+        let workers = self.workers.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rusty-dirsize".into())
+            .spawn(move || {
+                loop {
+                    let job = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                    let Some((dir, progress, ctx)) = job else {
+                        break;
+                    };
+                    if !progress.stop.load(Ordering::Relaxed) {
+                        measure(&dir, &progress, &ctx);
+                    }
+                    progress.done.store(true, Ordering::Relaxed);
+                    ctx.request_repaint();
+                }
+                workers.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            // Kein Thread zu bekommen: Auftrag als unvollständig beenden,
+            // statt die Oberfläche abstürzen zu lassen.
+            self.workers.fetch_sub(1, Ordering::SeqCst);
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, progress, ctx)) = queue.pop_back() {
+                progress.skipped.fetch_add(1, Ordering::Relaxed);
+                progress.done.store(true, Ordering::Relaxed);
+                ctx.request_repaint();
+            }
+        }
     }
 
     pub fn get(&self, dir: &Path) -> Option<Arc<Progress>> {
@@ -95,11 +136,19 @@ fn measure(root: &Path, progress: &Progress, ctx: &egui::Context) {
             progress.skipped.fetch_add(1, Ordering::Relaxed);
             continue;
         };
-        for item in items.flatten() {
+        for item in items {
             if progress.stop.load(Ordering::Relaxed) {
                 return;
             }
-            let Ok(kind) = item.file_type() else { continue };
+            // Jeder unlesbare Eintrag macht das Ergebnis „unvollständig“.
+            let Ok(item) = item else {
+                progress.skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let Ok(kind) = item.file_type() else {
+                progress.skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
             if kind.is_symlink() {
                 continue;
             }
@@ -107,7 +156,10 @@ fn measure(root: &Path, progress: &Progress, ctx: &egui::Context) {
                 stack.push(item.path());
                 continue;
             }
-            let Ok(meta) = item.metadata() else { continue };
+            let Ok(meta) = item.metadata() else {
+                progress.skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
             if !first_link(&meta, &mut seen) {
                 continue;
             }
