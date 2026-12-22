@@ -5,9 +5,9 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.1.0, erster Prototyp.** Vieles ist noch einfach gehalten.
+> Status: **0.2.0, mit eigener Suchmaschine.** Vieles ist noch einfach gehalten.
 
-## Funktionen in 0.1.0
+## Funktionen
 
 - **Tabs**, die eine Webseite, einen Ordner, die Startseite oder Suchergebnisse zeigen
 - **Adressleiste** für alles: URL, Suchbegriff oder Ordnerpfad (`~/Documents`)
@@ -15,7 +15,14 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 - **Datei-Explorer** nach dem Vorbild von rustyfiles: Ordner werden im Hintergrund
   gelesen, damit die Oberfläche nie hängt. Sortieren, Filtern, versteckte Dateien,
   Brotkrumen-Pfad, Vorschau mit der Leertaste, Öffnen mit Doppelklick
-- **Seitenleiste** mit Favoriten, Orten und Tags
+- **Seitenleiste** mit Favoriten, Orten, Tags und letzten Suchen
+- **Eigene Suchmaschine** (ab 0.2.0): ein höflicher Crawler (beachtet `robots.txt`
+  und `Crawl-delay`, wartet pro Website mindestens 1 s, respektiert `noindex`/`nofollow`)
+  baut einen lokalen Volltext-Index mit [tantivy](https://github.com/quickwit-oss/tantivy).
+  Suchbegriffe in der Adressleiste landen auf Rustys Ergebnisseite mit Sofortantwort,
+  Seitenwechsel und einem Reiter **Dateien** für die Suche im Benutzerordner.
+  Den Crawler steuerst du auf der Seite **Suchindex** (`rusty:index`).
+  Es werden keine Suchanfragen an fremde Dienste geschickt.
 
 ## Tastenkürzel
 
@@ -48,6 +55,15 @@ cargo run --release -p rusty
 ```
 
 Der erste Build kompiliert Servo und dauert je nach Rechner 15 bis 40 Minuten.
+Für schnelle Versuche reicht `cargo run -p rusty` ohne `--release`.
+
+### Suchindex über die Kommandozeile
+
+```sh
+cargo run -p rusty-search --bin rusty-crawl -- crawl --max 300 https://www.rust-lang.org/
+cargo run -p rusty-search --bin rusty-crawl -- search ownership borrowing
+cargo run -p rusty-search --bin rusty-crawl -- stats
+```
 
 ## Fahrplan
 

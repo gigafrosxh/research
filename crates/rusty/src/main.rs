@@ -5,6 +5,8 @@
 mod app;
 mod explorer;
 mod git;
+mod local_files;
+mod search;
 mod theme;
 mod web;
 

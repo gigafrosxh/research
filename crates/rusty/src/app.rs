@@ -10,6 +10,7 @@ use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use egui_phosphor::regular as icon;
 
 use crate::explorer::{self, ExplorerTab};
+use crate::search::{IndexTab, SearchAction, SearchService, SearchTab};
 use crate::theme;
 use crate::web::{self, Engine, WebTab};
 
@@ -21,8 +22,10 @@ enum TabKind {
     Web(Box<WebTab>),
     /// Ein Ordner im Datei-Explorer.
     Files(Box<ExplorerTab>),
-    /// Ergebnisse der eigenen Suchmaschine (ab 0.2.0 mit echtem Index).
-    Search(String),
+    /// Ergebnisse der eigenen Suchmaschine.
+    Search(Box<SearchTab>),
+    /// Verwaltung des Suchindex und des Crawlers.
+    Index(Box<IndexTab>),
 }
 
 struct Tab {
@@ -35,7 +38,8 @@ impl Tab {
             TabKind::Start => "Start".to_owned(),
             TabKind::Web(w) => w.title(),
             TabKind::Files(f) => f.title(),
-            TabKind::Search(q) => format!("{q} – Suche"),
+            TabKind::Search(s) => format!("{} – Suche", s.query),
+            TabKind::Index(_) => "Suchindex".to_owned(),
         }
     }
 
@@ -45,6 +49,7 @@ impl Tab {
             TabKind::Web(_) => (icon::GLOBE, theme::TEXT_DIM),
             TabKind::Files(_) => (icon::FOLDER_SIMPLE, theme::RUST),
             TabKind::Search(_) => (icon::MAGNIFYING_GLASS, theme::RUST),
+            TabKind::Index(_) => (icon::DATABASE, theme::RUST),
         }
     }
 
@@ -53,13 +58,19 @@ impl Tab {
             TabKind::Start => String::new(),
             TabKind::Web(w) => w.url().to_string(),
             TabKind::Files(f) => f.path.display().to_string(),
-            TabKind::Search(q) => q.clone(),
+            TabKind::Search(s) => s.query.clone(),
+            TabKind::Index(_) => INDEX_ADDRESS.to_owned(),
         }
     }
 }
 
+/// Interne Adresse der Seite „Suchindex“.
+const INDEX_ADDRESS: &str = "rusty:index";
+
 /// Aktionen, die nach dem Zeichnen ausgeführt werden.
 enum Action {
+    OpenIndex,
+    Remember(String),
     NewTab,
     CloseTab(usize),
     Select(usize),
@@ -74,6 +85,9 @@ enum Action {
 
 pub struct RustyApp {
     engine: Option<Engine>,
+    search: SearchService,
+    /// Letzte Suchanfragen, neueste zuerst.
+    history: Vec<String>,
     tabs: Vec<Tab>,
     active: usize,
     address: String,
@@ -90,6 +104,8 @@ impl RustyApp {
         theme::apply(&cc.egui_ctx);
         let mut app = Self {
             engine: Some(Engine::new(&cc.egui_ctx)),
+            search: SearchService::open(),
+            history: Vec::new(),
             tabs: vec![Tab {
                 kind: TabKind::Start,
             }],
@@ -130,6 +146,10 @@ impl RustyApp {
         if input.is_empty() {
             return;
         }
+        if input == INDEX_ADDRESS || input == "rusty://index" {
+            self.open_index();
+            return;
+        }
         // Lokale Pfade öffnen den Datei-Explorer.
         if web::is_local_path(&input) {
             let expanded = expand_home(&input);
@@ -141,7 +161,8 @@ impl RustyApp {
             match url::Url::from_file_path(&expanded) {
                 Ok(url) => self.open_url(url),
                 Err(()) => {
-                    self.tabs[self.active].kind = TabKind::Search(input);
+                    self.tabs[self.active].kind =
+                        TabKind::Search(Box::new(SearchTab::new(&self.search, input)));
                 }
             }
             self.address = self.tabs[self.active].address();
@@ -150,7 +171,12 @@ impl RustyApp {
         if let Some(url) = web::parse_address(&input) {
             self.open_url(url);
         } else {
-            self.tabs[self.active].kind = TabKind::Search(input);
+            if let TabKind::Web(w) = &self.tabs[self.active].kind {
+                w.set_active(false);
+            }
+            self.remember(&input);
+            self.tabs[self.active].kind =
+                TabKind::Search(Box::new(SearchTab::new(&self.search, input)));
         }
         self.address = self.tabs[self.active].address();
     }
@@ -192,9 +218,35 @@ impl RustyApp {
         }
     }
 
+    /// Merkt sich eine Suchanfrage für „Letzte Suchen“.
+    fn remember(&mut self, query: &str) {
+        self.history.retain(|q| q != query);
+        self.history.insert(0, query.to_owned());
+        self.history.truncate(8);
+    }
+
+    /// Wechselt zur Seite „Suchindex“ oder öffnet sie in einem neuen Tab.
+    fn open_index(&mut self) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t.kind, TabKind::Index(_)))
+        {
+            self.select(i);
+            return;
+        }
+        self.tabs.push(Tab {
+            kind: TabKind::Index(Box::new(IndexTab::new())),
+        });
+        let last = self.tabs.len() - 1;
+        self.select(last);
+    }
+
     fn run_actions(&mut self, ctx: &egui::Context) {
         for action in std::mem::take(&mut self.actions) {
             match action {
+                Action::OpenIndex => self.open_index(),
+                Action::Remember(q) => self.remember(&q),
                 Action::NewTab => {
                     self.tabs.push(Tab {
                         kind: TabKind::Start,
@@ -329,6 +381,21 @@ impl RustyApp {
                 ] {
                     if sidebar_item(ui, glyph, name, false) {
                         self.actions.push(Action::Navigate(url.to_owned()));
+                    }
+                }
+                ui.add_space(12.0);
+                section(ui, "Suche");
+                let on_index = matches!(self.tabs[self.active].kind, TabKind::Index(_));
+                if sidebar_item(ui, icon::DATABASE, "Suchindex", on_index) {
+                    self.actions.push(Action::OpenIndex);
+                }
+                if !self.history.is_empty() {
+                    ui.add_space(12.0);
+                    section(ui, "Letzte Suchen");
+                    for query in self.history.iter().take(5) {
+                        if sidebar_item(ui, icon::CLOCK_COUNTER_CLOCKWISE, query, false) {
+                            self.actions.push(Action::Navigate(query.clone()));
+                        }
                     }
                 }
                 ui.add_space(12.0);
@@ -587,7 +654,8 @@ impl RustyApp {
                         TabKind::Files(f) => f.status_text(),
                         TabKind::Web(w) if w.state.loading.get() => "Lädt…".to_owned(),
                         TabKind::Web(_) => "Fertig".to_owned(),
-                        TabKind::Search(_) => "Eigene Suche · Index noch leer".to_owned(),
+                        TabKind::Search(s) => s.status_text(),
+                        TabKind::Index(i) => i.status_text(&self.search),
                         TabKind::Start => String::new(),
                     };
                     ui.label(RichText::new(text).small().color(theme::TEXT_DIM));
@@ -608,13 +676,20 @@ impl RustyApp {
 
     fn content(&mut self, ui: &mut egui::Ui) {
         let actions = &mut self.actions;
+        let search = &self.search;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG))
             .show(ui, |ui| match &mut self.tabs[self.active].kind {
                 TabKind::Start => start_page(ui, actions),
                 TabKind::Web(w) => w.show(ui),
                 TabKind::Files(f) => f.show(ui),
-                TabKind::Search(q) => search_page(ui, q),
+                TabKind::Search(s) => match s.show(ui, search) {
+                    Some(SearchAction::Open(url)) => actions.push(Action::Navigate(url)),
+                    Some(SearchAction::OpenIndexPage) => actions.push(Action::OpenIndex),
+                    Some(SearchAction::Searched(q)) => actions.push(Action::Remember(q)),
+                    None => {}
+                },
+                TabKind::Index(i) => i.show(ui, search),
             });
     }
 }
@@ -816,63 +891,6 @@ fn start_page(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 }
             }
         });
-    });
-}
-
-fn search_page(ui: &mut egui::Ui, query: &str) {
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        egui::Frame::new()
-            .inner_margin(egui::Margin::symmetric(40, 28))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(icon::MAGNIFYING_GLASS)
-                            .size(20.0)
-                            .color(theme::RUST),
-                    );
-                    ui.label(RichText::new(query).size(22.0).strong());
-                });
-                ui.label(RichText::new("Rusty Suche · eigener Index").color(theme::TEXT_DIM));
-                ui.add_space(14.0);
-
-                // Sofortantwort neben den Treffern, Idee aus dem Gemini-Entwurf.
-                egui::Frame::new()
-                    .fill(theme::RUST.gamma_multiply(0.10))
-                    .stroke(Stroke::new(1.0, theme::RUST_DEEP.gamma_multiply(0.6)))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(18.0)
-                    .show(ui, |ui| {
-                        ui.set_max_width(640.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(icon::SPARKLE).color(theme::RUST));
-                            ui.label(RichText::new("Sofortantwort").strong().color(theme::COPPER));
-                        });
-                        ui.add_space(4.0);
-                        ui.label(
-                            "Hier steht ab Version 0.2.0 eine kurze Antwort aus dem eigenen \
-                             Index, direkt neben den Treffern.",
-                        );
-                    });
-                ui.add_space(16.0);
-
-                egui::Frame::new()
-                    .fill(theme::CHROME)
-                    .stroke(Stroke::new(1.0, theme::HAIRLINE))
-                    .corner_radius(CornerRadius::same(12))
-                    .inner_margin(18.0)
-                    .show(ui, |ui| {
-                        ui.set_max_width(640.0);
-                        ui.label(RichText::new("Der Suchindex ist noch leer").strong());
-                        ui.label(
-                            RichText::new(
-                                "Rustys eigene Suchmaschine mit eigenem Crawler kommt in \
-                                 Version 0.2.0. Bis dahin kannst du Adressen direkt eingeben \
-                                 oder Ordner öffnen.",
-                            )
-                            .color(theme::TEXT_DIM),
-                        );
-                    });
-            });
     });
 }
 
