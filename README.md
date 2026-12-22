@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.11.1, mit Datei-Uploads, Seitenzoom pro Website und den Korrekturen aus dem zweiten Code-Review.** Vieles ist noch einfach gehalten.
+> Status: **0.12.0, mit Downloads, Datei-Uploads und Seitenzoom pro Website.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -22,6 +22,7 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 - **Tabs** lassen sich per Ziehen umsortieren; ⌘⇧T holt geschlossene Tabs zurück
 - **Dateien hochladen** (ab 0.11.0) über eine eigene Dateiauswahl im Stil des Explorers, mit `accept`-Filter und Mehrfachauswahl
 - **Seitenzoom pro Website** (ab 0.11.0, ⌘+/⌘−/⌘0 im Web-Tab), wird pro Host gemerkt
+- **Downloads** (ab 0.12.0): Links mit `download`-Attribut, Links auf Dateien wie `.zip` oder `.dmg` und „Link herunterladen“/„Bild speichern“ im Kontextmenü landen im Download-Ordner. Fortschritt und Liste in der Symbolleiste, „Im Explorer zeigen“. Unter macOS bekommen geladene Dateien das Quarantäne-Merkmal; Seiten dürfen nur drei Downloads in zehn Sekunden anstoßen
 - **Web-Steuerelemente** (ab 0.10.0): `alert`/`confirm`/`prompt` als Dialog, Auswahllisten und Farbwähler, deutsches Kontextmenü, `target=_blank` und `window.open` öffnen neue Tabs, Mauszeiger und Link-Adresse in der Statusleiste
 - **Startseite** (ab 0.9.0) mit meistbesuchten Seiten aus dem Verlauf und zuletzt geöffneten Ordnern
 - **Ordnergröße berechnen** im Explorer (ab 0.9.0, Rechtsklick), Hardlinks einmal gezählt
@@ -140,6 +141,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.10.0 | Dialoge, Auswahllisten, Farbwähler, Kontextmenü, neue Tabs aus Webseiten |
 | 0.11.0 | Datei-Uploads mit eigener Dateiauswahl, Seitenzoom pro Website |
 | 0.11.1 | Review-Funde: sichere Uploads, Auswahllisten ohne künstlichen Klick, ZIP und Ordnergrößen, Index bei Weiterleitungen |
+| 0.12.0 | Downloads mit Fortschritt, Abbruch und Anzeige im Explorer |
 | später | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).

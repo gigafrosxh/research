@@ -6,6 +6,7 @@ mod app;
 mod archive;
 mod deep_search;
 mod dir_size;
+mod downloads;
 mod explorer;
 mod fileops;
 mod filepicker;
