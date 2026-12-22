@@ -104,11 +104,19 @@ fn walk(
     let mut found = 0;
     let mut visited = 0;
     let mut last_send = std::time::Instant::now();
+    // Nicht lesbare Ordner und das Tiefenlimit machen die Suche
+    // unvollständig; das soll die Oberfläche auch so sagen.
+    let mut incomplete = false;
     while let Some((dir, depth)) = queue.pop_front() {
         let Ok(items) = std::fs::read_dir(&dir) else {
+            incomplete = true;
             continue;
         };
-        for item in items.flatten() {
+        for item in items {
+            let Ok(item) = item else {
+                incomplete = true;
+                continue;
+            };
             if stop.load(Ordering::Relaxed) {
                 return false;
             }
@@ -123,7 +131,10 @@ fn walk(
                 continue;
             }
             // Symlinks nicht verfolgen: Schleifen und fremde Laufwerke.
-            let Ok(kind) = item.file_type() else { continue };
+            let Ok(kind) = item.file_type() else {
+                incomplete = true;
+                continue;
+            };
             let is_dir = kind.is_dir();
             if name.to_lowercase().contains(needle) {
                 let meta = item.metadata().ok();
@@ -142,8 +153,12 @@ fn walk(
                     return true;
                 }
             }
-            if is_dir && depth < MAX_DEPTH && !SKIP_DIRS.contains(&name.as_str()) {
-                queue.push_back((item.path(), depth + 1));
+            if is_dir && !SKIP_DIRS.contains(&name.as_str()) {
+                if depth < MAX_DEPTH {
+                    queue.push_back((item.path(), depth + 1));
+                } else {
+                    incomplete = true;
+                }
             }
         }
         // Treffer gesammelt abgeben, höchstens etwa zehnmal pro Sekunde.
@@ -156,7 +171,7 @@ fn walk(
         }
     }
     let _ = tx.send(Msg::Hits(batch));
-    false
+    incomplete
 }
 
 #[cfg(test)]

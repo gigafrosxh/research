@@ -52,6 +52,10 @@ pub struct CrawlConfig {
     /// `localhost:8080`, wenn jemand das selbst eingibt). Für automatisch
     /// abgerufene Adressen, etwa besuchte Seiten, muss das aus sein.
     pub private_seeds: bool,
+    /// Seiten, deren endgültige Adresse (nach Weiterleitungen) schon im
+    /// Index steht, nicht ersetzen. Für besuchte Seiten: Eine bewusst
+    /// gecrawlte Seite darf nicht zum Verlaufseintrag werden.
+    pub skip_existing: bool,
 }
 
 impl Default for CrawlConfig {
@@ -64,6 +68,7 @@ impl Default for CrawlConfig {
             delay: Duration::from_millis(1000),
             timeout: Duration::from_secs(15),
             private_seeds: true,
+            skip_existing: false,
         }
     }
 }
@@ -183,6 +188,13 @@ pub fn crawl(
             continue;
         }
 
+        if config.skip_existing && index.contains(&page.url) {
+            on_event(CrawlEvent::Skipped {
+                url: url.to_string(),
+                reason: "schon im Index".into(),
+            });
+            continue;
+        }
         writer.add(&page)?;
         indexed += 1;
         on_event(CrawlEvent::Indexed {
@@ -342,7 +354,9 @@ impl ureq::unversioned::resolver::Resolver for GuardResolver {
 
 /// Host und Port: Eine lokale Start-Adresse gibt nur genau diesen Port frei.
 fn host_port(url: &Url) -> Option<(String, u16)> {
-    Some((url.host_str()?.to_owned(), url.port_or_known_default()?))
+    // IPv6 ohne Klammern, wie der Resolver den Host sieht.
+    let host = url.host_str()?.trim_matches(['[', ']']).to_owned();
+    Some((host, url.port_or_known_default()?))
 }
 
 /// `true`, wenn die Adresse auf ein lokales oder privates Netz zeigt.
@@ -451,6 +465,13 @@ impl<'a> Fetcher<'a> {
             .http_status_as_error(false)
             // Weiterleitungen verfolgen wir selbst, um jedes Ziel zu prüfen.
             .max_redirects(0)
+            // Ein Proxy löst Ziele selbst auf, an der Adressprüfung vorbei.
+            // Nur wer es ausdrücklich will, crawlt über den System-Proxy.
+            .proxy(if std::env::var_os("RUSTY_CRAWLER_PROXY").is_some() {
+                ureq::Proxy::try_from_env()
+            } else {
+                None
+            })
             .build();
         // Verbunden wird nur mit Adressen, die beim Verbinden selbst geprüft
         // wurden: Ein Name, der bei der Prüfung öffentlich war und beim
@@ -675,6 +696,12 @@ fn sleep_unless_stopped(total: Duration, stop: &StopHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ipv6_host_ohne_klammern() {
+        let url = Url::parse("http://[::1]:8080/a").unwrap();
+        assert_eq!(host_port(&url), Some(("::1".to_owned(), 8080)));
+    }
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 

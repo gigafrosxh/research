@@ -17,8 +17,8 @@ use servo::{
     InputEvent, Key, KeyState, KeyboardEvent, LoadStatus, Modifiers, MouseButton,
     MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey, RenderingContext, RgbColor,
     SelectElement, SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog,
-    SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta,
-    WheelEvent, WheelMode,
+    SoftwareRenderingContext, UserContentManager, UserScript, WebView, WebViewBuilder,
+    WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use url::Url;
 
@@ -40,7 +40,17 @@ impl EventLoopWaker for EguiWaker {
 pub struct Engine {
     servo: Servo,
     ctx: egui::Context,
+    content: Rc<UserContentManager>,
 }
+
+/// Skript für jede Seite: Fokussiert eine Auswahlliste schon beim Drücken
+/// der Maus. Servo 0.9 öffnet die Liste beim Drücken und schließt sie sofort
+/// wieder, wenn das Element erst danach den Fokus bekommt.
+const SELECT_FOCUS_SCRIPT: &str = r#"document.addEventListener("mousedown", function (e) {
+  if (e.button !== 0 || !e.isTrusted) return;
+  const s = e.target && e.target.closest ? e.target.closest("select") : null;
+  if (s && !s.disabled && document.activeElement !== s) s.focus({ preventScroll: true });
+}, true);"#;
 
 impl Engine {
     pub fn new(ctx: &egui::Context) -> Self {
@@ -48,9 +58,15 @@ impl Engine {
             .event_loop_waker(Box::new(EguiWaker(ctx.clone())))
             .build();
         servo.setup_logging();
+        let content = Rc::new(UserContentManager::new(&servo));
+        content.add_script(Rc::new(UserScript::new(
+            SELECT_FOCUS_SCRIPT.to_owned(),
+            None,
+        )));
         Self {
             servo,
             ctx: ctx.clone(),
+            content,
         }
     }
 
@@ -64,9 +80,14 @@ impl Engine {
         let size = PhysicalSize::new(1024, 768);
         let rendering_context = new_rendering_context(size)?;
 
-        let state = Rc::new(PageState::new(self.ctx.clone(), url.clone()));
+        let state = Rc::new(PageState::new(
+            self.ctx.clone(),
+            url.clone(),
+            self.content.clone(),
+        ));
         let webview = WebViewBuilder::new(&self.servo, rendering_context.clone())
             .url(url)
+            .user_content_manager(self.content.clone())
             .delegate(state.clone())
             .build();
         webview.show();
@@ -99,7 +120,11 @@ pub enum PageControl {
         /// Fokus aufs Eingabefeld erst im ersten Bild setzen.
         focused: bool,
     },
-    Select(SelectElement),
+    Select {
+        select: SelectElement,
+        /// Auswahl im Popup; erst „Fertig“ gibt sie an die Seite.
+        chosen: Vec<usize>,
+    },
     Color {
         picker: ColorPicker,
         /// Farbe vor dem Öffnen; Abbrechen stellt sie wieder her.
@@ -115,20 +140,20 @@ pub enum PageControl {
 /// Zustand einer Seite, den Servo über den Delegate meldet.
 pub struct PageState {
     ctx: egui::Context,
+    /// Skripte für jede Seite; neue Fenster bekommen dieselben.
+    content: Rc<UserContentManager>,
     pub title: RefCell<Option<String>>,
     pub url: RefCell<Url>,
     pub loading: Cell<bool>,
     pub can_go_back: Cell<bool>,
     pub can_go_forward: Cell<bool>,
     frame_ready: Cell<bool>,
+    /// Die Seite hat sich mit `window.close()` geschlossen.
+    pub closed: Cell<bool>,
+    /// Zählt neu beginnende Ladevorgänge (neues Dokument, auch Neuladen).
+    pub generation: Cell<u64>,
     /// Offenes Steuerelement der Seite und seine Kennung.
     control: RefCell<Option<(EmbedderControlId, PageControl)>>,
-    /// Wann das Steuerelement kam (siehe `hide_embedder_control`).
-    control_shown: Cell<Option<std::time::Instant>>,
-    /// Auswahlliste, die gleich nach dem Öffnen wieder zuging und noch
-    /// einmal angeklickt werden soll, und wann das zuletzt geschah.
-    reopen: Cell<Option<DeviceIntRect>>,
-    reopened: Cell<Option<std::time::Instant>>,
     /// Tooltip (`title`-Attribut) unter der Maus.
     tooltip: RefCell<Option<(EmbedderControlId, String)>>,
     /// Mauszeiger, den die Seite gerade wünscht.
@@ -141,19 +166,19 @@ pub struct PageState {
 }
 
 impl PageState {
-    fn new(ctx: egui::Context, url: Url) -> Self {
+    fn new(ctx: egui::Context, url: Url, content: Rc<UserContentManager>) -> Self {
         Self {
             ctx,
+            content,
             title: RefCell::new(None),
             url: RefCell::new(url),
             loading: Cell::new(true),
             can_go_back: Cell::new(false),
             can_go_forward: Cell::new(false),
             frame_ready: Cell::new(false),
+            generation: Cell::new(0),
+            closed: Cell::new(false),
             control: RefCell::new(None),
-            control_shown: Cell::new(None),
-            reopen: Cell::new(None),
-            reopened: Cell::new(None),
             tooltip: RefCell::new(None),
             cursor: Cell::new(egui::CursorIcon::Default),
             status: RefCell::new(None),
@@ -180,12 +205,21 @@ impl WebViewDelegate for PageState {
 
     fn notify_load_status_changed(&self, _webview: WebView, status: LoadStatus) {
         self.loading.set(!matches!(status, LoadStatus::Complete));
+        if matches!(status, LoadStatus::Started) {
+            self.generation.set(self.generation.get() + 1);
+        }
         self.ctx.request_repaint();
     }
 
     fn notify_history_changed(&self, _webview: WebView, entries: Vec<Url>, current: usize) {
         self.can_go_back.set(current > 0);
         self.can_go_forward.set(current + 1 < entries.len());
+        self.ctx.request_repaint();
+    }
+
+    fn notify_closed(&self, _webview: WebView) {
+        // `window.close()`: die App entfernt den Tab im nächsten Bild.
+        self.closed.set(true);
         self.ctx.request_repaint();
     }
 
@@ -213,7 +247,10 @@ impl WebViewDelegate for PageState {
                     focused: false,
                 }
             }
-            EmbedderControl::SelectElement(select) => PageControl::Select(select),
+            EmbedderControl::SelectElement(select) => PageControl::Select {
+                chosen: select.selected_options(),
+                select,
+            },
             EmbedderControl::ColorPicker(picker) => PageControl::Color {
                 original: picker.current_color(),
                 picker,
@@ -245,32 +282,12 @@ impl WebViewDelegate for PageState {
         // Ein neues Steuerelement ersetzt ein altes; das alte antwortet
         // beim Verwerfen mit seinem Standardwert.
         *self.control.borrow_mut() = Some((id, control));
-        self.control_shown.set(Some(std::time::Instant::now()));
         self.ctx.request_repaint();
     }
 
     fn hide_embedder_control(&self, _webview: WebView, id: EmbedderControlId) {
         let mut control = self.control.borrow_mut();
-        if let Some((c, current)) = control.as_ref()
-            && *c == id
-        {
-            // Servo (0.9) öffnet Auswahllisten beim Drücken der Maus und
-            // schließt sie sofort wieder, wenn das Element danach den Fokus
-            // bekommt. Beim zweiten Klick ist es schon fokussiert und die
-            // Liste bleibt offen: diesen Klick holen wir einmal selbst nach.
-            if let PageControl::Select(select) = current
-                && self
-                    .control_shown
-                    .get()
-                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500))
-                && self
-                    .reopened
-                    .get()
-                    .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(2))
-            {
-                self.reopen.set(Some(select.position()));
-                self.reopened.set(Some(std::time::Instant::now()));
-            }
+        if control.as_ref().is_some_and(|(c, _)| *c == id) {
             *control = None;
         }
         let mut tooltip = self.tooltip.borrow_mut();
@@ -286,9 +303,14 @@ impl WebViewDelegate for PageState {
             return;
         };
         let blank = Url::parse("about:blank").expect("feste Adresse");
-        let state = Rc::new(PageState::new(self.ctx.clone(), blank));
+        let state = Rc::new(PageState::new(
+            self.ctx.clone(),
+            blank,
+            self.content.clone(),
+        ));
         let webview = request
             .builder(rendering_context.clone())
+            .user_content_manager(self.content.clone())
             .delegate(state.clone())
             .build();
         self.new_tabs
@@ -361,6 +383,8 @@ pub struct WebTab {
     page_rect: egui::Rect,
     /// Host, für den der Seitenzoom zuletzt gesetzt wurde.
     pub(crate) zoom_host: Option<String>,
+    /// Maustasten, deren Drücken an die Seite ging (Bits je Taste).
+    pressed: Cell<u8>,
 }
 
 impl WebTab {
@@ -382,6 +406,7 @@ impl WebTab {
             reader: None,
             page_rect: egui::Rect::NOTHING,
             zoom_host: None,
+            pressed: Cell::new(0),
         }
     }
 
@@ -395,8 +420,10 @@ type ArticleSlot = Rc<RefCell<Option<Result<crate::reader::Article, String>>>>;
 
 /// Zustand der Leseansicht.
 pub struct ReaderState {
-    /// Adresse, für die sie geöffnet wurde; eine andere Seite schließt sie.
+    /// Adresse und Dokument, für die sie geöffnet wurde; eine andere Seite
+    /// oder ein Neuladen schließt sie.
     url: Url,
+    generation: u64,
     article: ArticleSlot,
     /// Schriftgröße für Fließtext in Punkten.
     size: f32,
@@ -405,8 +432,9 @@ pub struct ReaderState {
 /// Zustand der Seitensuche.
 pub struct FindBar {
     pub query: String,
-    /// Zuletzt an die Seite geschickte Anfrage.
+    /// Zuletzt an die Seite geschickte Anfrage und für welches Dokument.
     sent: String,
+    generation: u64,
     /// Antwort der Seite: (aktueller Treffer, Anzahl).
     result: Rc<Cell<Option<(u32, u32)>>>,
     focus: bool,
@@ -417,6 +445,7 @@ impl FindBar {
         Self {
             query: String::new(),
             sent: String::new(),
+            generation: 0,
             result: Rc::new(Cell::new(None)),
             focus: true,
         }
@@ -426,8 +455,14 @@ impl FindBar {
 /// Sucht `q` auf der Seite, markiert alle Treffer und springt zum nächsten
 /// (`dir` 1), vorigen (-1) oder ersten (0). Gibt „aktuell/Anzahl“ zurück.
 /// Servo hat keine eigene Seitensuche, daher als Skript in der Seite.
-const FIND_SCRIPT: &str = r##"(function (q, dir) {
-  const S = window.__rustyFind || (window.__rustyFind = { marks: [], idx: -1, q: "" });
+const FIND_SCRIPT: &str = r##"(function (q, dir, fresh) {
+  // Nur Markierungen und Position merken, nie den Suchbegriff: Skripte der
+  // Seite sehen denselben `window`.
+  let S = window.__rustyFind;
+  if (!S) {
+    S = { marks: [], idx: -1 };
+    Object.defineProperty(window, "__rustyFind", { value: S, enumerable: false });
+  }
   const LIMIT = 1000;
   function clear() {
     for (const m of S.marks) {
@@ -442,25 +477,30 @@ const FIND_SCRIPT: &str = r##"(function (q, dir) {
     m.style.background = current ? "#ff7a1a" : "#ffd27a";
     m.style.color = "#000";
   }
-  if (q !== S.q) {
+  if (fresh) {
     clear();
-    S.q = q;
     if (q && document.body) {
-      const lower = q.toLowerCase();
+      // Unicode-RegExp: Fundstellen gelten im Originaltext, auch wenn
+      // Klein-/Großschreibung die Länge ändert (z. B. "İ").
+      const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
       const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
         acceptNode(n) {
           const p = n.parentElement;
           if (!p || /^(SCRIPT|STYLE|NOSCRIPT|TEXTAREA)$/.test(p.tagName)) return NodeFilter.FILTER_REJECT;
-          return n.nodeValue.toLowerCase().includes(lower) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+          re.lastIndex = 0;
+          return re.test(n.nodeValue) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
         }
       });
       const nodes = [];
       while (walker.nextNode()) nodes.push(walker.currentNode);
       outer: for (const n of nodes) {
-        let node = n, i;
-        while (node && (i = node.nodeValue.toLowerCase().indexOf(lower)) >= 0) {
-          const hit = node.splitText(i);
-          node = hit.splitText(q.length);
+        let node = n;
+        while (node) {
+          re.lastIndex = 0;
+          const found = re.exec(node.nodeValue);
+          if (!found || found[0].length === 0) break;
+          const hit = node.splitText(found.index);
+          node = hit.splitText(found[0].length);
           const m = document.createElement("mark");
           m.className = "__rusty_find";
           hit.parentNode.replaceChild(m, hit);
@@ -485,10 +525,10 @@ const FIND_SCRIPT: &str = r##"(function (q, dir) {
 
 impl WebTab {
     /// Seitensuche ausführen; das Ergebnis landet in `find.result`.
-    fn run_find(&self, query: &str, dir: i32) {
+    fn run_find(&self, query: &str, dir: i32, fresh: bool) {
         let Some(find) = &self.find else { return };
         let script = format!(
-            "{FIND_SCRIPT}({}, {dir})",
+            "{FIND_SCRIPT}({}, {dir}, {fresh})",
             serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into())
         );
         let result = find.result.clone();
@@ -522,6 +562,7 @@ impl WebTab {
             });
         self.reader = Some(ReaderState {
             url: self.url(),
+            generation: self.state.generation.get(),
             article,
             size: 17.0,
         });
@@ -646,7 +687,7 @@ impl WebTab {
     /// Schließt die Suchleiste und entfernt die Markierungen.
     pub fn close_find(&mut self) {
         if self.find.is_some() {
-            self.run_find("", 0);
+            self.run_find("", 0, true);
             self.find = None;
         }
     }
@@ -724,15 +765,18 @@ impl WebTab {
             return;
         }
         let Some(find) = &mut self.find else { return };
-        if find.query != find.sent {
-            // Beim Tippen neu suchen und zum ersten Treffer springen.
+        let generation = self.state.generation.get();
+        if find.query != find.sent || find.generation != generation {
+            // Beim Tippen oder in einem neuen Dokument neu suchen und zum
+            // ersten Treffer springen.
             find.sent = find.query.clone();
+            find.generation = generation;
             find.result.set(None);
             let query = find.query.clone();
-            self.run_find(&query, 0);
+            self.run_find(&query, 0, true);
         } else if let Some(dir) = step {
             let query = find.query.clone();
-            self.run_find(&query, dir);
+            self.run_find(&query, dir, false);
         }
     }
 
@@ -792,7 +836,11 @@ impl WebTab {
     /// Zeichnet die Seite in `ui` und leitet Maus und Tastatur an Servo weiter.
     pub fn show(&mut self, ui: &mut egui::Ui) {
         // Andere Seite geladen: Leseansicht gehört zur alten.
-        if self.reader.as_ref().is_some_and(|r| r.url != self.url()) {
+        if self
+            .reader
+            .as_ref()
+            .is_some_and(|r| r.url != self.url() || r.generation != self.state.generation.get())
+        {
             self.reader = None;
         }
         if self.reader.is_some() {
@@ -835,18 +883,6 @@ impl WebTab {
         }
 
         self.page_rect = rect;
-        if let Some(select) = self.state.reopen.take() {
-            let center = select.center();
-            let point = WebViewPoint::Device(DevicePoint::new(center.x as f32, center.y as f32));
-            for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
-                self.webview
-                    .notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
-                        action,
-                        MouseButton::Primary,
-                        point,
-                    )));
-            }
-        }
         let blocked = self.state.control.borrow().is_some();
         if !blocked && (response.clicked() || response.drag_started()) {
             response.request_focus();
@@ -909,7 +945,15 @@ impl WebTab {
 
         let events = ui.input(|i| i.events.clone());
         for event in events {
-            if blocked && !matches!(event, egui::Event::PointerButton { pressed: false, .. }) {
+            // Bei offenem Dialog oder Menü nur das Loslassen von Tasten
+            // weitergeben, deren Drücken die Seite auch bekommen hat.
+            if blocked
+                && !matches!(
+                    event,
+                    egui::Event::PointerButton { button, pressed: false, .. }
+                        if self.pressed.get() & button_bit(button) != 0
+                )
+            {
                 continue;
             }
             match event {
@@ -927,6 +971,7 @@ impl WebTab {
                 } if rect.contains(pos) || !pressed => {
                     // Loslassen immer weitergeben, auch außerhalb der Seite,
                     // sonst bleibt z. B. eine Textauswahl "hängen".
+                    let bit = button_bit(button);
                     let button = match button {
                         egui::PointerButton::Primary => MouseButton::Primary,
                         egui::PointerButton::Secondary => MouseButton::Secondary,
@@ -935,8 +980,10 @@ impl WebTab {
                         egui::PointerButton::Extra2 => MouseButton::Forward,
                     };
                     let action = if pressed {
+                        self.pressed.set(self.pressed.get() | bit);
                         MouseButtonAction::Down
                     } else {
+                        self.pressed.set(self.pressed.get() & !bit);
                         MouseButtonAction::Up
                     };
                     self.webview.notify_input_event(InputEvent::MouseButton(
@@ -1012,9 +1059,9 @@ impl WebTab {
                     None => Next::Keep,
                 }
             }
-            PageControl::Select(select) => {
+            PageControl::Select { select, chosen } => {
                 let anchor = to_rect(select.position());
-                select_ui(&ctx, area_id, anchor, select).or_escape(escape)
+                select_ui(&ctx, area_id, anchor, select, chosen).or_escape(escape)
             }
             PageControl::Color { picker, .. } => {
                 let anchor = to_rect(picker.position());
@@ -1048,7 +1095,10 @@ impl WebTab {
                     dialog.confirm();
                 }
             }
-            (Next::Confirm, PageControl::Select(select)) => select.submit(),
+            (Next::Confirm, PageControl::Select { mut select, chosen }) => {
+                select.select(chosen);
+                select.submit();
+            }
             (Next::Confirm, PageControl::Color { picker, .. }) => picker.submit(),
             (
                 Next::Close,
@@ -1230,6 +1280,10 @@ fn dialog_ui(
                         field.request_focus();
                         *focused = true;
                     }
+                    // Enter im eigenen Eingabefeld bestätigt.
+                    if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        answer = Some(true);
+                    }
                 }
                 ui.add_space(12.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1251,7 +1305,12 @@ fn dialog_ui(
                 });
             });
         });
-    if answer.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+    // Sonst nur, wenn kein Textfeld (etwa die Adressleiste) die Tastatur hat.
+    if answer.is_none()
+        && !matches!(dialog, SimpleDialog::Prompt(_))
+        && ctx.memory(|m| m.focused()).is_none()
+        && ctx.input(|i| i.key_pressed(egui::Key::Enter))
+    {
         answer = Some(true);
     }
     answer
@@ -1262,10 +1321,10 @@ fn select_ui(
     ctx: &egui::Context,
     id: egui::Id,
     anchor: egui::Rect,
-    select: &mut SelectElement,
+    select: &SelectElement,
+    chosen: &mut Vec<usize>,
 ) -> Popup {
     let multiple = select.allow_select_multiple();
-    let mut chosen = select.selected_options();
     let mut outcome = Popup::Open;
     let mut row = |ui: &mut egui::Ui, option: &servo::SelectElementOption, indent: bool| {
         let label = if indent {
@@ -1282,7 +1341,7 @@ fn select_ui(
                     chosen.push(option.id);
                 }
             } else {
-                chosen = vec![option.id];
+                *chosen = vec![option.id];
                 outcome = Popup::Done;
             }
         }
@@ -1319,7 +1378,6 @@ fn select_ui(
                     });
             });
         });
-    select.select(chosen);
     if matches!(outcome, Popup::Open) && clicked_elsewhere(ctx, area.response.rect) {
         // Mehrfachauswahl übernimmt beim Klick daneben, einfache bricht ab.
         outcome = if multiple { Popup::Done } else { Popup::Cancel };
@@ -1440,6 +1498,11 @@ fn menu_ui(
             });
         });
     (choice, area.response.rect)
+}
+
+/// Ein Bit je Maustaste, für `WebTab::pressed`.
+fn button_bit(button: egui::PointerButton) -> u8 {
+    1 << (button as u8)
 }
 
 fn convert_modifiers(m: egui::Modifiers) -> Modifiers {

@@ -172,6 +172,7 @@ impl VisitIndexer {
                     delay: std::time::Duration::ZERO,
                     timeout: std::time::Duration::from_secs(10),
                     private_seeds: false,
+                    skip_existing: true,
                 };
                 let mut indexed = None;
                 let result = rusty_search::crawl(&config, &index, &StopHandle::default(), |e| {

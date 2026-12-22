@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.11.0, mit Datei-Uploads und Seitenzoom pro Website.** Vieles ist noch einfach gehalten.
+> Status: **0.11.1, mit Datei-Uploads, Seitenzoom pro Website und den Korrekturen aus dem zweiten Code-Review.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -111,6 +111,10 @@ cargo run -p rusty-search --bin rusty-crawl -- search ownership borrowing
 cargo run -p rusty-search --bin rusty-crawl -- stats
 ```
 
+Der Crawler verbindet sich direkt und ignoriert einen System-Proxy, weil ein
+Proxy die Ziele selbst auflöst und damit die Sperre für lokale Adressen umgeht.
+Wer über einen Proxy crawlen muss, setzt `RUSTY_CRAWLER_PROXY=1`.
+
 ### Tempo messen
 
 ```sh
@@ -135,6 +139,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.9.0 | Startseite mit meistbesuchten Seiten, Ordnergrößen |
 | 0.10.0 | Dialoge, Auswahllisten, Farbwähler, Kontextmenü, neue Tabs aus Webseiten |
 | 0.11.0 | Datei-Uploads mit eigener Dateiauswahl, Seitenzoom pro Website |
+| 0.11.1 | Review-Funde: sichere Uploads, Auswahllisten ohne künstlichen Klick, ZIP und Ordnergrößen, Index bei Weiterleitungen |
 | später | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
