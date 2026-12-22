@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.16.0, mit Bildschirmfotos, geteilter Ansicht, Code- und Markdown-Vorschau, Tracker-Blocker, Downloads, Datei-Uploads und Seitenzoom pro Website.** Vieles ist noch einfach gehalten.
+> Status: **0.16.1, mit Bildschirmfotos, geteilter Ansicht, Code- und Markdown-Vorschau, Tracker-Blocker, Downloads, Datei-Uploads und Seitenzoom pro Website.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -152,6 +152,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.14.0 | Code-Vorschau mit Syntaxfarben, Markdown-Vorschau |
 | 0.15.0 | Geteilte Ansicht: zwei Tabs nebeneinander |
 | 0.16.0 | Bildschirmfoto der Seite, Adresse kopieren |
+| 0.16.1 | Review-Funde: Markdown-Vorschau stabil, Eingaben nur an die aktive Hälfte, keine Klicks durch Popups |
 | später | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
