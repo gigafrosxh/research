@@ -19,6 +19,7 @@ pub enum Command {
     NewTab,
     CloseTab,
     ReopenTab,
+    TogglePin,
     Settings,
     History,
     Index,
@@ -82,6 +83,12 @@ fn commands() -> Vec<Item> {
             "Geschlossenen Tab wieder öffnen",
             "⌘⇧T",
             Command::ReopenTab,
+        ),
+        c(
+            icon::PUSH_PIN,
+            "Tab anheften oder lösen",
+            "",
+            Command::TogglePin,
         ),
         c(icon::GEAR_SIX, "Einstellungen", "⌘,", Command::Settings),
         c(

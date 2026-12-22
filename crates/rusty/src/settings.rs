@@ -69,6 +69,8 @@ pub struct Settings {
     pub session: Vec<String>,
     /// Index des aktiven Tabs in `session`.
     pub session_active: usize,
+    /// Anzahl angehefteter Tabs am Anfang von `session`.
+    pub session_pinned: usize,
     pub bookmarks: Vec<Bookmark>,
     /// `false`, solange Rusty läuft; `true` nach sauberem Beenden. Ist es
     /// beim Start `false`, ist Rusty abgestürzt, und Webseiten der letzten
@@ -91,6 +93,7 @@ impl Default for Settings {
             history: Vec::new(),
             session: Vec::new(),
             session_active: 0,
+            session_pinned: 0,
             bookmarks: default_bookmarks(),
             clean_exit: true,
             index_visits: false,
@@ -275,6 +278,7 @@ impl Settings {
         if self.session_active >= self.session.len() {
             self.session_active = 0;
         }
+        self.session_pinned = self.session_pinned.min(self.session.len());
     }
 
     /// Merkt sich eine Suchanfrage (neueste zuerst, ohne Doppelte).
