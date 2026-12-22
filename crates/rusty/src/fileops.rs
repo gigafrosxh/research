@@ -104,6 +104,7 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
         return Err(format!("„{new_name}“ gibt es hier schon"));
     }
     fs::rename(path, &target).map_err(|e| e.to_string())?;
+    crate::tags::moved(path, &target);
     Ok(target)
 }
 
@@ -130,7 +131,7 @@ pub fn paste(sources: &[PathBuf], dest_dir: &Path, cut: bool) -> Result<Vec<Path
         }
         let target = unique_path(dest_dir, &name);
         let result = if cut {
-            move_path(src, &target)
+            move_path(src, &target).inspect(|_| crate::tags::moved(src, &target))
         } else {
             copy_recursive(src, &target)
         };

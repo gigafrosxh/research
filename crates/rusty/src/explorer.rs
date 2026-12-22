@@ -14,7 +14,7 @@ use egui_extras::{Column, TableBuilder};
 use egui_phosphor::regular as icon;
 
 use crate::fileops::{self, Clip};
-use crate::{git, theme};
+use crate::{git, tags, theme};
 
 /// Ein Eintrag in einem Ordner.
 #[derive(Clone, Debug)]
@@ -729,6 +729,14 @@ impl ExplorerTab {
                                 RichText::new(&entry.name).size(14.0)
                             };
                             ui.add(egui::Label::new(name).truncate().selectable(false));
+                            for tag in tags::of(&entry.path) {
+                                let (dot, _) = ui.allocate_exact_size(
+                                    egui::vec2(10.0, 10.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter()
+                                    .circle_filled(dot.center(), 4.5, tags::color(&tag));
+                            }
                         }
                     });
                     row.col(|ui| {
@@ -764,7 +772,7 @@ impl ExplorerTab {
                         *open = Some(index);
                     }
                     response.context_menu(|ui| {
-                        if let Some(item) = context_menu(ui) {
+                        if let Some(item) = context_menu(ui, &self.entries[index].path) {
                             *menu = Some(item);
                             ui.close();
                         }
@@ -812,6 +820,13 @@ impl ExplorerTab {
                 }
             }
             MenuItem::NewFolder => self.new_folder(ctx),
+            MenuItem::Tag(tag) => {
+                if let Some(path) = self.selected.clone()
+                    && let Err(e) = tags::toggle(&path, tag)
+                {
+                    self.flash(&format!("Tag nicht gespeichert: {e}"), true);
+                }
+            }
             MenuItem::Trash => self.trash_selected(ctx),
         }
     }
@@ -962,9 +977,10 @@ enum MenuItem {
     CopyPath,
     NewFolder,
     Trash,
+    Tag(&'static str),
 }
 
-fn context_menu(ui: &mut egui::Ui) -> Option<MenuItem> {
+fn context_menu(ui: &mut egui::Ui, path: &Path) -> Option<MenuItem> {
     let clip = fileops::clip();
     let mut chosen = None;
     let mut item = |ui: &mut egui::Ui, glyph: &str, text: &str, keys: &str, value: MenuItem| {
@@ -1005,6 +1021,29 @@ fn context_menu(ui: &mut egui::Ui) -> Option<MenuItem> {
         MenuItem::CopyPath,
     );
     ui.separator();
+    // Tags als farbige Punkte; ein Klick setzt oder entfernt den Tag.
+    let current = tags::of(path);
+    let mut tag_choice = None;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Tags").color(theme::text_dim()));
+        for (name, color) in tags::all() {
+            let on = current.iter().any(|t| t == name);
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(22.0, 22.0), egui::Sense::click());
+            ui.painter().circle_filled(rect.center(), 7.0, color);
+            if on {
+                ui.painter().circle_stroke(
+                    rect.center(),
+                    10.0,
+                    egui::Stroke::new(1.5, theme::text()),
+                );
+            }
+            if response.on_hover_text(name).clicked() {
+                tag_choice = Some(MenuItem::Tag(name));
+            }
+        }
+    });
+    ui.separator();
     item(
         ui,
         icon::FOLDER_PLUS,
@@ -1013,7 +1052,7 @@ fn context_menu(ui: &mut egui::Ui) -> Option<MenuItem> {
         MenuItem::NewFolder,
     );
     item(ui, icon::TRASH, "In den Papierkorb", "⌘⌫", MenuItem::Trash);
-    chosen
+    chosen.or(tag_choice)
 }
 
 /// Anzahl Zeichen vor der Endung (`bericht.pdf` → 7). Versteckte Dateien

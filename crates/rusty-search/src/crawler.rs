@@ -295,6 +295,11 @@ fn host_port(url: &Url) -> Option<(String, u16)> {
     Some((url.host_str()?.to_owned(), url.port_or_known_default()?))
 }
 
+/// `true`, wenn die Adresse auf ein lokales oder privates Netz zeigt.
+pub fn is_private_url(url: &Url) -> bool {
+    resolves_private(url)
+}
+
 /// `true`, wenn der Host auf mindestens eine nicht öffentliche IP zeigt
 /// (oder sich nicht auflösen lässt; dann scheitert der Abruf ohnehin).
 fn resolves_private(url: &Url) -> bool {

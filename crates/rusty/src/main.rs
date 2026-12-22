@@ -11,6 +11,7 @@ mod local_files;
 mod search;
 mod settings;
 mod settings_page;
+mod tags;
 mod theme;
 mod web;
 

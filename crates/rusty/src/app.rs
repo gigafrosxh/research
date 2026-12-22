@@ -11,11 +11,11 @@ use egui_phosphor::regular as icon;
 
 use crate::explorer::{self, ExplorerTab};
 use crate::history::{self, History, Source, Suggestion};
-use crate::search::{IndexTab, SearchAction, SearchService, SearchTab};
+use crate::search::{IndexTab, SearchAction, SearchService, SearchTab, VisitIndexer};
 use crate::settings::{Settings, Startup};
 use crate::settings_page::{self, SettingsAction};
-use crate::theme;
 use crate::web::{self, Engine, WebTab};
+use crate::{tags, theme};
 
 /// Was ein Tab zeigt.
 enum TabKind {
@@ -33,6 +33,8 @@ enum TabKind {
     Settings,
     /// Browserverlauf.
     History(String),
+    /// Alle Dateien und Ordner mit einem Tag.
+    Tagged(String),
 }
 
 struct Tab {
@@ -49,6 +51,7 @@ impl Tab {
             TabKind::Index(_) => "Suchindex".to_owned(),
             TabKind::Settings => "Einstellungen".to_owned(),
             TabKind::History(_) => "Verlauf".to_owned(),
+            TabKind::Tagged(tag) => format!("Tag: {tag}"),
         }
     }
 
@@ -61,6 +64,7 @@ impl Tab {
             TabKind::Index(_) => (icon::DATABASE, theme::rust()),
             TabKind::Settings => (icon::SLIDERS_HORIZONTAL, theme::rust()),
             TabKind::History(_) => (icon::CLOCK_COUNTER_CLOCKWISE, theme::rust()),
+            TabKind::Tagged(tag) => (icon::TAG, tags::color(tag)),
         }
     }
 
@@ -86,6 +90,7 @@ impl Tab {
             TabKind::Index(_) => INDEX_ADDRESS.to_owned(),
             TabKind::Settings => SETTINGS_ADDRESS.to_owned(),
             TabKind::History(_) => HISTORY_ADDRESS.to_owned(),
+            TabKind::Tagged(tag) => format!("{TAG_PREFIX}{tag}"),
         }
     }
 }
@@ -96,6 +101,8 @@ const INDEX_ADDRESS: &str = "rusty:index";
 const SETTINGS_ADDRESS: &str = "rusty:settings";
 /// Interne Adresse einer Suche in der gespeicherten Sitzung.
 const SEARCH_PREFIX: &str = "rusty:search?q=";
+/// Interne Adresse einer Tag-Übersicht, gefolgt vom Namen des Tags.
+const TAG_PREFIX: &str = "rusty:tag/";
 /// Interne Adresse des Verlaufs.
 const HISTORY_ADDRESS: &str = "rusty:history";
 /// Höchstzahl Vorschläge unter der Adressleiste.
@@ -157,6 +164,8 @@ pub struct RustyApp {
     history: History,
     history_path: Option<PathBuf>,
     history_dirty: bool,
+    /// Nimmt besuchte Seiten in den Suchindex auf; startet beim ersten Besuch.
+    visit_indexer: Option<VisitIndexer>,
     /// Vorschläge für die aktuelle Eingabe (Eingabe, Liste).
     suggestions: (String, Vec<Suggestion>),
     /// Markierter Vorschlag (Pfeiltasten).
@@ -240,6 +249,7 @@ impl RustyApp {
                 .unwrap_or_default(),
             history_path: History::default_path(),
             history_dirty: false,
+            visit_indexer: None,
             suggestions: (String::new(), Vec::new()),
             suggestion_index: None,
             suggestions_hovered: false,
@@ -310,6 +320,7 @@ impl RustyApp {
     /// Schreibt neue Seitenbesuche der Web-Tabs in den Verlauf.
     fn record_visits(&mut self) {
         let now = history::now();
+        let mut new_visits = Vec::new();
         for tab in &mut self.tabs {
             let TabKind::Web(w) = &mut tab.kind else {
                 continue;
@@ -326,8 +337,22 @@ impl RustyApp {
                     w.recorded = Some((url, title));
                 }
                 _ => {
-                    self.history_dirty |= self.history.record(&url, &title, now);
+                    let recorded = self.history.record(&url, &title, now);
+                    self.history_dirty |= recorded;
+                    if recorded && self.settings.index_visits {
+                        new_visits.push(url.clone());
+                    }
                     w.recorded = Some((url, title));
+                }
+            }
+        }
+        if !new_visits.is_empty() {
+            if self.visit_indexer.is_none() {
+                self.visit_indexer = VisitIndexer::new(&self.search);
+            }
+            if let Some(indexer) = &self.visit_indexer {
+                for url in &new_visits {
+                    indexer.submit(url);
                 }
             }
         }
@@ -418,6 +443,16 @@ impl RustyApp {
         }
         if input == HISTORY_ADDRESS || input == "rusty://history" {
             self.open_history();
+            return;
+        }
+        if let Some(tag) = input.strip_prefix(TAG_PREFIX) {
+            if let Some((name, _)) = tags::all().into_iter().find(|(n, _)| *n == tag) {
+                if let TabKind::Web(w) = &self.tabs[self.active].kind {
+                    w.set_active(false);
+                }
+                self.tabs[self.active].kind = TabKind::Tagged(name.to_owned());
+                self.address = self.tabs[self.active].address();
+            }
             return;
         }
         // Lokale Pfade öffnen den Datei-Explorer.
@@ -811,13 +846,13 @@ impl RustyApp {
                 }
                 ui.add_space(12.0);
                 section(ui, "Tags");
-                for (color, name) in [
-                    (Color32::from_rgb(0xEF, 0x55, 0x50), "Wichtig"),
-                    (theme::amber(), "Arbeit"),
-                    (theme::green(), "Privat"),
-                    (theme::violet(), "Design"),
-                ] {
-                    tag_item(ui, color, name);
+                for (name, color) in tags::all() {
+                    let selected =
+                        matches!(&self.tabs[self.active].kind, TabKind::Tagged(t) if t == name);
+                    if tag_item(ui, color, name, selected) {
+                        self.actions
+                            .push(Action::Navigate(format!("{TAG_PREFIX}{name}")));
+                    }
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -1273,7 +1308,7 @@ impl RustyApp {
                         TabKind::History(_) => {
                             format!("{} Seiten im Verlauf", self.history.visits.len())
                         }
-                        TabKind::Start | TabKind::Settings => String::new(),
+                        TabKind::Start | TabKind::Settings | TabKind::Tagged(_) => String::new(),
                     };
                     ui.label(RichText::new(text).small().color(theme::text_dim()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1307,6 +1342,11 @@ impl RustyApp {
                     None => {}
                 },
                 TabKind::Index(i) => i.show(ui, search),
+                TabKind::Tagged(tag) => {
+                    if let Some(a) = tagged_page(ui, tag) {
+                        actions.push(a);
+                    }
+                }
                 TabKind::History(filter) => {
                     if let Some(a) = history_page(ui, &self.history, filter) {
                         actions.push(a);
@@ -1482,9 +1522,17 @@ fn sidebar_item(ui: &mut egui::Ui, glyph: &str, name: &str, selected: bool) -> b
     response.clicked()
 }
 
-fn tag_item(ui: &mut egui::Ui, color: Color32, name: &str) {
+fn tag_item(ui: &mut egui::Ui, color: Color32, name: &str, selected: bool) -> bool {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+    let fill = if selected {
+        theme::rust().gamma_multiply(0.22)
+    } else if response.hovered() {
+        theme::hover()
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
     ui.painter()
         .circle_filled(rect.left_center() + egui::vec2(15.0, 0.0), 5.0, color);
     ui.painter().text(
@@ -1494,6 +1542,115 @@ fn tag_item(ui: &mut egui::Ui, color: Color32, name: &str) {
         egui::FontId::proportional(14.0),
         theme::text(),
     );
+    response.clicked()
+}
+
+/// Die Seite `rusty:tag/<Name>`: alles mit diesem Tag.
+fn tagged_page(ui: &mut egui::Ui, tag: &str) -> Option<Action> {
+    let mut action = None;
+    let paths = tags::tagged(tag);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let width = ui.available_width().min(820.0);
+            let margin = ((ui.available_width() - width) / 2.0).max(16.0);
+            ui.add_space(28.0);
+            ui.horizontal(|ui| {
+                ui.add_space(margin);
+                ui.vertical(|ui| {
+                    ui.set_max_width(width);
+                    ui.horizontal(|ui| {
+                        let (dot, _) =
+                            ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot.center(), 9.0, tags::color(tag));
+                        ui.label(RichText::new(tag).size(26.0).strong());
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "{} Objekte. Tags setzt du im Datei-Explorer per Rechtsklick.",
+                            paths.len()
+                        ))
+                        .color(theme::text_dim()),
+                    );
+                    ui.add_space(16.0);
+                    for path in &paths {
+                        let exists = path.exists();
+                        let is_dir = path.is_dir();
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 40.0),
+                            egui::Sense::click(),
+                        );
+                        if response.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(7), theme::hover());
+                        }
+                        let glyph = if is_dir {
+                            icon::FOLDER_SIMPLE
+                        } else {
+                            icon::FILE
+                        };
+                        let painter = ui.painter();
+                        painter.text(
+                            rect.left_center() + egui::vec2(12.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            glyph,
+                            egui::FontId::proportional(17.0),
+                            if exists {
+                                theme::rust()
+                            } else {
+                                theme::text_dim()
+                            },
+                        );
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let name = if exists {
+                            name
+                        } else {
+                            format!("{name} (nicht gefunden)")
+                        };
+                        painter.text(
+                            rect.left_top() + egui::vec2(38.0, 4.0),
+                            egui::Align2::LEFT_TOP,
+                            name,
+                            egui::FontId::proportional(14.0),
+                            if exists {
+                                theme::text()
+                            } else {
+                                theme::text_dim()
+                            },
+                        );
+                        painter.text(
+                            rect.left_top() + egui::vec2(38.0, 22.0),
+                            egui::Align2::LEFT_TOP,
+                            path.parent()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                            egui::FontId::proportional(12.0),
+                            theme::text_dim(),
+                        );
+                        if response.clicked() && exists {
+                            action = Some(if is_dir {
+                                Action::OpenFolder(path.clone())
+                            } else {
+                                // Dateien im Ordner zeigen, wie „Im Finder zeigen“.
+                                Action::OpenFolder(
+                                    path.parent().map(PathBuf::from).unwrap_or_default(),
+                                )
+                            });
+                        }
+                    }
+                    if paths.is_empty() {
+                        ui.label(
+                            RichText::new("Noch nichts mit diesem Tag.").color(theme::text_dim()),
+                        );
+                    }
+                });
+            });
+        });
+    action
 }
 
 fn start_page(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -1604,14 +1761,10 @@ fn history_page(ui: &mut egui::Ui, history: &History, filter: &mut String) -> Op
         .show(ui, |ui| {
             let width = ui.available_width().min(820.0);
             let margin = ((ui.available_width() - width) / 2.0).max(16.0);
-            egui::Frame::new()
-                .inner_margin(egui::Margin {
-                    left: margin as i8,
-                    right: 16,
-                    top: 28,
-                    bottom: 28,
-                })
-                .show(ui, |ui| {
+            ui.add_space(28.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space(margin);
+                ui.vertical(|ui| {
                     ui.set_max_width(width);
                     ui.horizontal(|ui| {
                         ui.label(
@@ -1732,6 +1885,7 @@ fn history_page(ui: &mut egui::Ui, history: &History, filter: &mut String) -> Op
                         ui.label(RichText::new("Nichts gefunden.").color(theme::text_dim()));
                     }
                 });
+            });
         });
     action
 }

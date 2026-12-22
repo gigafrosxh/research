@@ -45,6 +45,59 @@ impl SearchService {
     }
 }
 
+/// Nimmt besuchte Seiten im Hintergrund in den eigenen Index auf (#20).
+///
+/// Die Seite wird dafür ein zweites Mal abgerufen, ohne Cookies und mit
+/// denselben Regeln wie beim Crawlen: robots.txt, noindex, keine lokalen
+/// oder privaten Adressen. So landen keine Inhalte hinter einem Login im
+/// Index. Abrufe laufen nacheinander in einem Thread; dieselbe Adresse
+/// wird höchstens einmal pro Stunde geholt.
+pub struct VisitIndexer {
+    tx: mpsc::Sender<Url>,
+}
+
+impl VisitIndexer {
+    pub fn new(service: &SearchService) -> Option<Self> {
+        let index = service.index.clone()?;
+        let (tx, rx) = mpsc::channel::<Url>();
+        std::thread::spawn(move || {
+            let mut recent: std::collections::HashMap<String, std::time::Instant> =
+                std::collections::HashMap::new();
+            for url in rx {
+                let key = url.to_string();
+                if recent
+                    .get(&key)
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3600))
+                {
+                    continue;
+                }
+                recent.insert(key, std::time::Instant::now());
+                if rusty_search::crawler::is_private_url(&url) {
+                    continue;
+                }
+                let config = CrawlConfig {
+                    seeds: vec![url],
+                    max_pages: 1,
+                    max_depth: 0,
+                    same_host: true,
+                    delay: std::time::Duration::ZERO,
+                    timeout: std::time::Duration::from_secs(10),
+                };
+                let _ = rusty_search::crawl(&config, &index, &StopHandle::default(), |_| {});
+            }
+        });
+        Some(Self { tx })
+    }
+
+    pub fn submit(&self, url: &str) {
+        if let Ok(url) = Url::parse(url)
+            && matches!(url.scheme(), "http" | "https")
+        {
+            let _ = self.tx.send(url);
+        }
+    }
+}
+
 /// Was die Ergebnisseite dem Fenster mitteilt.
 pub enum SearchAction {
     Open(String),
