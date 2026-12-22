@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.5.0, mit Befehlspalette, besseren Tabs und Bildvorschau.** Vieles ist noch einfach gehalten.
+> Status: **0.5.1, mit Befehlspalette, besseren Tabs und Bildvorschau.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -33,7 +33,8 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
   Seitenwechsel und einem Reiter **Dateien** für die Suche im Benutzerordner.
   Den Crawler steuerst du auf der Seite **Suchindex** (`rusty:index`).
   Es werden keine Suchanfragen an fremde Dienste geschickt. Öffentliche Seiten, die du
-  besuchst, nimmt Rusty (abschaltbar) ebenfalls in den Index auf.
+  besuchst, kann Rusty auf Wunsch ebenfalls aufnehmen (Einstellungen, ab Werk aus;
+  Adressen mit Parametern oder Zugangsdaten nie).
 - **Einstellungen** (ab 0.3.0, `rusty:settings` oder ⌘,): Dunkel, Hell oder wie das
   System, Akzentfarben Rost, Kupfer, Ferris und Patina, Zoom der Oberfläche,
   Startverhalten, versteckte Dateien, Suchverlauf
@@ -114,6 +115,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.3.0 | Einstellungen, helles Design, Akzentfarben, Lesezeichen, Sitzung, Tempo-Messung |
 | 0.4.0 | Dateioperationen, Verlauf mit Vorschlägen, Tags, besuchte Seiten im Index |
 | 0.5.0 | Befehlspalette, Tabs, Mehrfachauswahl, Bildvorschau |
+| 0.5.1 | Speichern im Hintergrund, ruhigerer Verlauf, Index aufräumen |
 | 0.6.0 | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
