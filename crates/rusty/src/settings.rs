@@ -48,6 +48,9 @@ pub struct Bookmark {
     pub address: String,
 }
 
+/// So viele zuletzt geöffnete Ordner merkt sich die Startseite.
+pub const RECENT_FOLDERS: usize = 8;
+
 /// Alles, was Rusty zwischen zwei Starts behält.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -72,6 +75,10 @@ pub struct Settings {
     /// Anzahl angehefteter Tabs am Anfang von `session`.
     pub session_pinned: usize,
     pub bookmarks: Vec<Bookmark>,
+    /// Zuletzt geöffnete Ordner für die Startseite, neueste zuerst.
+    pub recent_folders: Vec<String>,
+    /// Hosts, die auf der Startseite nicht als Kachel erscheinen sollen.
+    pub hidden_sites: Vec<String>,
     /// `false`, solange Rusty läuft; `true` nach sauberem Beenden. Ist es
     /// beim Start `false`, ist Rusty abgestürzt, und Webseiten der letzten
     /// Sitzung werden nicht automatisch neu geladen.
@@ -95,6 +102,8 @@ impl Default for Settings {
             session_active: 0,
             session_pinned: 0,
             bookmarks: default_bookmarks(),
+            recent_folders: Vec::new(),
+            hidden_sites: Vec::new(),
             clean_exit: true,
             index_visits: false,
         }
@@ -285,6 +294,19 @@ impl Settings {
             self.session_active = 0;
         }
         self.session_pinned = self.session_pinned.min(self.session.len());
+        self.recent_folders.truncate(RECENT_FOLDERS);
+        self.hidden_sites.truncate(500);
+    }
+
+    /// Merkt sich einen geöffneten Ordner für die Startseite.
+    pub fn remember_folder(&mut self, path: &str) -> bool {
+        if self.recent_folders.first().is_some_and(|p| p == path) {
+            return false;
+        }
+        self.recent_folders.retain(|p| p != path);
+        self.recent_folders.insert(0, path.to_owned());
+        self.recent_folders.truncate(RECENT_FOLDERS);
+        true
     }
 
     /// Merkt sich eine Suchanfrage (neueste zuerst, ohne Doppelte).

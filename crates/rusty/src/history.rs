@@ -15,6 +15,14 @@ use crate::settings::Bookmark;
 /// Höchstzahl gemerkter Seiten; die am längsten nicht besuchten fallen raus.
 pub const LIMIT: usize = 5000;
 
+/// Kachel der Startseite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TopSite {
+    pub host: String,
+    pub url: String,
+    pub title: String,
+}
+
 /// Eine besuchte Seite.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Visit {
@@ -119,6 +127,47 @@ impl History {
             }
             _ => false,
         }
+    }
+
+    /// Meistbesuchte Seiten für die Startseite: je Host die beste Seite,
+    /// gewichtet nach Besuchen und wie lange der letzte her ist (nach
+    /// etwa zwei Wochen zählt ein Besuch nur noch halb).
+    pub fn top_sites(&self, n: usize, hidden: &[String], now: u64) -> Vec<TopSite> {
+        let mut best: std::collections::HashMap<String, (f64, &Visit)> =
+            std::collections::HashMap::new();
+        for v in &self.visits {
+            let Some(host) = url::Url::parse(&v.url).ok().and_then(|u| {
+                u.host_str()
+                    .map(|h| h.trim_start_matches("www.").to_owned())
+            }) else {
+                continue;
+            };
+            if hidden.contains(&host) {
+                continue;
+            }
+            let age_days = now.saturating_sub(v.last) as f64 / 86_400.0;
+            let score = f64::from(v.count) / (1.0 + age_days / 14.0);
+            let entry = best.entry(host).or_insert((0.0, v));
+            // Besuche aller Seiten eines Hosts zählen zusammen; als Ziel
+            // dient die meistbesuchte Seite.
+            let top = if v.count > entry.1.count { v } else { entry.1 };
+            *entry = (entry.0 + score, top);
+        }
+        let mut sites: Vec<(f64, TopSite)> = best
+            .into_iter()
+            .map(|(host, (score, v))| {
+                (
+                    score,
+                    TopSite {
+                        host,
+                        url: v.url.clone(),
+                        title: v.title.clone(),
+                    },
+                )
+            })
+            .collect();
+        sites.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.host.cmp(&b.1.host)));
+        sites.into_iter().take(n).map(|(_, s)| s).collect()
     }
 
     pub fn remove(&mut self, url: &str) {
@@ -313,5 +362,25 @@ mod tests {
         assert_eq!(loaded.filtered("web engine").count(), 1);
         assert_eq!(loaded.filtered("gecko").count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn meistbesuchte_seiten() {
+        let mut h = History::default();
+        let now = 100 * 86_400;
+        for _ in 0..5 {
+            h.record("https://www.rust-lang.org/learn", "Lernen", now);
+        }
+        h.record("https://rust-lang.org/", "Rust", now);
+        h.record("https://alt.example/", "Alt", now - 90 * 86_400);
+        for _ in 0..3 {
+            h.record("https://docs.rs/serde", "serde", now);
+        }
+        let top = h.top_sites(8, &[], now);
+        assert_eq!(top[0].host, "rust-lang.org");
+        assert_eq!(top[0].url, "https://www.rust-lang.org/learn");
+        assert_eq!(top[1].host, "docs.rs");
+        let hidden = h.top_sites(8, &["docs.rs".to_owned()], now);
+        assert!(hidden.iter().all(|s| s.host != "docs.rs"));
     }
 }
