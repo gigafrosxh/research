@@ -7,6 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Instant, SystemTime};
 
@@ -112,6 +113,8 @@ enum PreviewData {
     Image(egui::ColorImage, [u32; 2]),
 }
 
+/// Zähler der Vorschau-Aufträge; nur der neueste wird fertig gelesen.
+static PREVIEW_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Längste Kante eines Vorschaubilds in Pixeln.
 const PREVIEW_PX: u32 = 1024;
 /// Bilder mit mehr Pixeln werden nicht dekodiert (etwa 50 Megapixel).
@@ -966,14 +969,7 @@ impl ExplorerTab {
                     return;
                 };
                 let on = tags::of(&main).iter().any(|t| t == tag);
-                for path in self.targets() {
-                    if tags::of(&path).iter().any(|t| t == tag) == on
-                        && let Err(e) = tags::toggle(&path, tag)
-                    {
-                        self.flash(&format!("Tag nicht gespeichert: {e}"), true);
-                        break;
-                    }
-                }
+                tags::set_many(&self.targets(), tag, !on);
             }
             MenuItem::Trash => self.trash_selected(ctx),
         }
@@ -1039,8 +1035,14 @@ impl ExplorerTab {
         // nicht einfrieren.
         let (tx, rx) = mpsc::channel();
         let path = entry.path.clone();
+        // Jede neue Vorschau macht ältere überflüssig: Ihre Threads brechen
+        // vor dem teuren Dekodieren ab, statt Speicher zu belegen.
+        let generation = PREVIEW_GENERATION.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         std::thread::spawn(move || {
-            let _ = tx.send(read_preview(&path));
+            let wanted = || PREVIEW_GENERATION.load(AtomicOrdering::Relaxed) == generation;
+            if wanted() {
+                let _ = tx.send(read_preview(&path, &wanted));
+            }
         });
         self.preview = Some(Preview {
             entry,
@@ -1284,7 +1286,7 @@ fn is_image(path: &Path) -> bool {
 }
 
 /// Bild lesen und auf höchstens [`PREVIEW_PX`] verkleinern.
-fn read_image(path: &Path, size: u64) -> Result<PreviewData, String> {
+fn read_image(path: &Path, size: u64, wanted: &dyn Fn() -> bool) -> Result<PreviewData, String> {
     if size > PREVIEW_IMAGE_LIMIT {
         return Err(format!(
             "Bild zu groß für die Vorschau ({}).",
@@ -1304,6 +1306,9 @@ fn read_image(path: &Path, size: u64) -> Result<PreviewData, String> {
     if u64::from(w) * u64::from(h) > PREVIEW_MAX_PIXELS {
         return Err(format!("Bild zu groß für die Vorschau ({w} × {h} Pixel)."));
     }
+    if !wanted() {
+        return Err("Abgebrochen".into());
+    }
     let image = reader
         .decode()
         .map_err(|e| format!("Bild kann nicht gelesen werden: {e}"))?;
@@ -1321,7 +1326,7 @@ fn read_image(path: &Path, size: u64) -> Result<PreviewData, String> {
     ))
 }
 
-fn read_preview(path: &Path) -> Result<PreviewData, String> {
+fn read_preview(path: &Path, wanted: &dyn Fn() -> bool) -> Result<PreviewData, String> {
     use std::io::Read;
     const LIMIT: usize = 64 * 1024;
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
@@ -1329,7 +1334,7 @@ fn read_preview(path: &Path) -> Result<PreviewData, String> {
         return Err("Keine Vorschau: keine normale Datei.".to_owned());
     }
     if is_image(path) {
-        return read_image(path, meta.len());
+        return read_image(path, meta.len(), wanted);
     }
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; LIMIT];
@@ -1510,7 +1515,7 @@ mod tests {
             .unwrap();
         assert!(is_image(&path));
         assert!(!is_image(Path::new("notiz.txt")));
-        match read_preview(&path) {
+        match read_preview(&path, &|| true) {
             Ok(PreviewData::Image(img, original)) => {
                 assert_eq!(original, [2048, 512]);
                 assert_eq!(img.resolution(), [1024, 256]);
@@ -1520,7 +1525,7 @@ mod tests {
         // Kaputte Bilddatei: Fehlermeldung statt Absturz.
         let broken = dir.join("kaputt.jpg");
         std::fs::write(&broken, b"kein bild").unwrap();
-        assert!(read_preview(&broken).is_err());
+        assert!(read_preview(&broken, &|| true).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

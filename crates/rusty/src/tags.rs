@@ -4,10 +4,10 @@
 //! Namen seiner Tags. Alle Explorer-Tabs teilen sich denselben Stand.
 
 use std::collections::BTreeMap;
-use std::fs;
+#[cfg(test)]
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Mutex, RwLock};
 
 use eframe::egui::Color32;
 
@@ -50,16 +50,23 @@ pub fn load(path: &Path) -> TagMap {
     crate::settings::load_json(path)
 }
 
+#[cfg(test)]
 pub fn save_to(map: &TagMap, path: &Path) -> io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
+    crate::store::write_atomic(
+        path,
+        &serde_json::to_vec_pretty(map).map_err(io::Error::other)?,
+    )
+}
+
+/// Gibt den Stand zum Speichern im Hintergrund ab. Muss unter der Sperre
+/// aufgerufen werden, damit Stände in der richtigen Reihenfolge ankommen.
+fn save_map(map: &TagMap) {
+    if let Some(file) = path_file() {
+        match serde_json::to_vec_pretty(map) {
+            Ok(bytes) => crate::store::save_later(file, bytes),
+            Err(e) => eprintln!("Rusty: Tags nicht gespeichert: {e}"),
+        }
     }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    fs::write(
-        &tmp,
-        serde_json::to_vec_pretty(map).map_err(io::Error::other)?,
-    )?;
-    fs::rename(&tmp, path)
 }
 
 /// Tags eines Pfads (leer, wenn keine).
@@ -67,16 +74,54 @@ pub fn of(path: &Path) -> Vec<String> {
     with(|m| m.get(&key(path)).cloned().unwrap_or_default())
 }
 
-/// Setzt oder entfernt `tag` an `path` und speichert.
-pub fn toggle(path: &Path, tag: &str) -> io::Result<()> {
-    let snapshot = with(|m| {
-        toggle_in(m, path, tag);
-        m.clone()
+/// Setzt (`on`) oder entfernt `tag` an allen `paths` und speichert einmal.
+pub fn set_many(paths: &[PathBuf], tag: &str, on: bool) {
+    with(|m| {
+        let mut changed = false;
+        for path in paths {
+            let has = m
+                .get(&key(path))
+                .is_some_and(|t| t.iter().any(|x| x == tag));
+            if has != on {
+                toggle_in(m, path, tag);
+                changed = true;
+            }
+        }
+        if changed {
+            save_map(m);
+        }
     });
-    match path_file() {
-        Some(file) => save_to(&snapshot, &file),
-        None => Ok(()),
+}
+
+/// Ob es den Pfad gibt und ob er ein Ordner ist, für die Tag-Seite.
+/// Die Prüfung läuft im Hintergrund und wird einige Sekunden gemerkt;
+/// bis sie da ist, gilt der Pfad als vorhandene Datei.
+pub fn status(path: &Path, ctx: &eframe::egui::Context) -> (bool, bool) {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+    type Cache = HashMap<PathBuf, (bool, bool, Instant, bool)>;
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+    const FRESH: Duration = Duration::from_secs(5);
+    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let cache = guard.get_or_insert_with(HashMap::new);
+    let entry = cache.get(path).copied();
+    let stale = entry.is_none_or(|(_, _, at, checking)| !checking && at.elapsed() > FRESH);
+    if stale {
+        let (exists, is_dir) = entry.map_or((true, false), |(e, d, _, _)| (e, d));
+        cache.insert(path.to_path_buf(), (exists, is_dir, Instant::now(), true));
+        let path = path.to_path_buf();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let meta = std::fs::metadata(&path);
+            let result = (meta.is_ok(), meta.is_ok_and(|m| m.is_dir()));
+            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cache) = guard.as_mut() {
+                cache.insert(path, (result.0, result.1, Instant::now(), false));
+            }
+            ctx.request_repaint();
+        });
     }
+    entry.map_or((true, false), |(e, d, _, _)| (e, d))
 }
 
 /// Alle Pfade mit `tag`, sortiert.
@@ -86,13 +131,11 @@ pub fn tagged(tag: &str) -> Vec<PathBuf> {
 
 /// Pfad wurde umbenannt oder verschoben: Tags mitnehmen.
 pub fn moved(from: &Path, to: &Path) {
-    let snapshot = with(|m| {
-        let changed = move_in(m, from, to);
-        changed.then(|| m.clone())
+    with(|m| {
+        if move_in(m, from, to) {
+            save_map(m);
+        }
     });
-    if let (Some(snapshot), Some(file)) = (snapshot, path_file()) {
-        let _ = save_to(&snapshot, &file);
-    }
 }
 
 fn key(path: &Path) -> String {
@@ -185,6 +228,6 @@ mod tests {
         toggle_in(&mut m, Path::new("/x"), "Privat");
         save_to(&m, &file).unwrap();
         assert_eq!(load(&file), m);
-        fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
