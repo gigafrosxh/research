@@ -26,7 +26,8 @@ pub enum BookmarkAction {
     /// Position, bisherige Adresse (zur Kontrolle) und neuer Inhalt.
     Update(usize, String, Bookmark),
     Move(usize, usize),
-    Import(PathBuf),
+    /// Ergebnis eines Imports, gelesen in einem Hintergrund-Thread.
+    Imported(Result<Parsed, String>),
     Export,
 }
 
@@ -41,11 +42,20 @@ pub struct BookmarksPage {
     picker: Option<FilePickerState>,
     /// Ergebnis des letzten Imports oder Exports.
     pub note: Option<String>,
+    /// Laufender Import: Lesen und Zerlegen einer großen Datei geschieht
+    /// abseits der Oberfläche.
+    importing: Option<std::sync::mpsc::Receiver<Result<Parsed, String>>>,
 }
 
 impl BookmarksPage {
-    pub fn show(&mut self, ui: &mut egui::Ui, bookmarks: &[Bookmark]) -> Option<BookmarkAction> {
-        let mut action = None;
+    /// `active`: Diese Hälfte der geteilten Ansicht hat die Tastatur.
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        bookmarks: &[Bookmark],
+        active: bool,
+    ) -> Option<BookmarkAction> {
+        let mut action = self.poll_import();
         let page = ui.max_rect();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -66,18 +76,48 @@ impl BookmarksPage {
             });
         if let Some(picker) = &mut self.picker {
             let id = ui.scope_id().with("bookmark-import");
-            match picker.ui(ui.ctx(), id, page, "Lesezeichen-Import") {
+            match picker.ui(ui.ctx(), id, page, "Lesezeichen-Import", active) {
                 PickerOutcome::Open => {}
                 PickerOutcome::Cancel => self.picker = None,
                 PickerOutcome::Chosen(paths) => {
                     self.picker = None;
                     if let Some(path) = paths.into_iter().next() {
-                        action = Some(BookmarkAction::Import(path));
+                        self.start_import(ui.ctx(), path);
                     }
                 }
             }
         }
         action
+    }
+
+    fn start_import(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("rusty-bookmark-import".into())
+            .spawn(move || {
+                let _ = tx.send(import_file(&path));
+                ctx.request_repaint();
+            });
+        match spawned {
+            Ok(_) => {
+                self.importing = Some(rx);
+                self.note = Some("Importiere …".into());
+            }
+            Err(e) => self.note = Some(format!("Import fehlgeschlagen: {e}")),
+        }
+    }
+
+    /// Fertigen Import abholen.
+    fn poll_import(&mut self) -> Option<BookmarkAction> {
+        let rx = self.importing.as_ref()?;
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("Import abgebrochen".into()),
+        };
+        self.importing = None;
+        Some(BookmarkAction::Imported(result))
     }
 
     fn header(
@@ -105,7 +145,10 @@ impl BookmarksPage {
                     *action = Some(BookmarkAction::Export);
                 }
                 if ui
-                    .button(format!("{}  Importieren", icon::DOWNLOAD_SIMPLE))
+                    .add_enabled(
+                        self.importing.is_none(),
+                        egui::Button::new(format!("{}  Importieren", icon::DOWNLOAD_SIMPLE)),
+                    )
                     .on_hover_text("HTML-Export aus Safari, Chrome, Firefox oder Edge")
                     .clicked()
                 {
@@ -140,7 +183,9 @@ impl BookmarksPage {
             .color(theme::text_dim()),
         );
         if let Some(note) = &self.note {
-            ui.label(RichText::new(note).color(theme::green()));
+            // Umbrechen: Die Seite liegt in einer waagrechten Zeile, dort
+            // würde ein langer Hinweis sonst abgeschnitten.
+            ui.add(egui::Label::new(RichText::new(note).color(theme::green())).wrap());
         }
     }
 

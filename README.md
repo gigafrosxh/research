@@ -159,6 +159,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.16.1 | Review-Funde: Markdown-Vorschau stabil, Eingaben nur an die aktive Hälfte, keine Klicks durch Popups |
 | 0.16.2 | Parallele Downloads planen den Platz gemeinsam, längerer Lese-Timeout |
 | 0.17.0 | Lesezeichen verwalten, importieren (Safari/Chrome/Firefox/Edge) und exportieren |
+| 0.17.1 | Review-Funde: Dateiauswahl nur in der aktiven Hälfte, genauere Platzplanung, Import im Hintergrund |
 | später | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
