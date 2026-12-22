@@ -109,15 +109,28 @@ impl Blocker {
     /// Eingebaute Liste plus `blocklist.txt`, falls vorhanden.
     pub fn new(enabled: bool, allow: &[String]) -> Self {
         let mut domains: HashSet<String> = BUILTIN.iter().map(|d| (*d).to_owned()).collect();
+        // Zeilenweise lesen: Die Grenze gilt, bevor die Datei ganz im
+        // Speicher liegt.
         if let Some(path) = user_list_path()
-            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(file) = std::fs::File::open(&path)
         {
-            domains.extend(parse_list(&text).into_iter().take(USER_LIMIT));
+            use std::io::BufRead;
+            let mut added = 0;
+            for line in std::io::BufReader::new(file).lines() {
+                let Ok(line) = line else { break };
+                for domain in parse_list(&line) {
+                    domains.insert(domain);
+                    added += 1;
+                }
+                if added >= USER_LIMIT {
+                    break;
+                }
+            }
         }
         Self {
             enabled,
             domains,
-            allow: allow.iter().map(|h| normalize(h)).collect(),
+            allow: allow.iter().map(|h| site_key(h)).collect(),
         }
     }
 
@@ -132,39 +145,47 @@ impl Blocker {
 
     pub fn set(&mut self, enabled: bool, allow: &[String]) {
         self.enabled = enabled;
-        self.allow = allow.iter().map(|h| normalize(h)).collect();
+        self.allow = allow.iter().map(|h| site_key(h)).collect();
     }
 
     /// Ist die Website ausgenommen?
     #[cfg(test)]
     fn allowed_on(&self, site: &str) -> bool {
-        self.allow.contains(&normalize(site))
+        self.allow.contains(&site_key(site))
     }
 
-    /// Soll eine Anfrage an `host` blockiert werden, während `site` offen
-    /// ist?
-    pub fn should_block(&self, host: &str, site: Option<&str>) -> bool {
+    /// Welche Regel blockiert eine Anfrage an `host`, während `site` offen
+    /// ist? `None`: nicht blockieren. Gezählt wird nach Regel, damit
+    /// zufällige Subdomains den Zähler nicht aufblähen.
+    pub fn should_block(&self, host: &str, site: Option<&str>) -> Option<String> {
         if !self.enabled {
-            return false;
+            return None;
         }
-        let host = normalize(host);
-        if let Some(site) = site {
-            let site = normalize(site);
-            if self.allow.contains(&site) || same_site(&host, &site) {
-                return false;
-            }
+        // Für den Listenabgleich zählt der volle Host, auch mit `www.`.
+        let host = host_key(host);
+        if let Some(site) = site
+            && (self.allow.contains(&site_key(site)) || same_site(&host, &host_key(site)))
+        {
+            return None;
         }
-        suffixes(&host).any(|s| self.domains.contains(s))
+        suffixes(&host)
+            .find(|s| self.domains.contains(*s))
+            .map(str::to_owned)
     }
 }
 
-/// Kleinbuchstaben, ohne abschließenden Punkt und ohne `www.`.
-fn normalize(host: &str) -> String {
-    let h = host
-        .trim()
+/// Kleinbuchstaben, ohne abschließenden Punkt und Klammern.
+fn host_key(host: &str) -> String {
+    host.trim()
         .trim_end_matches('.')
         .trim_matches(['[', ']'])
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+/// Schlüssel einer Website für Ausnahmen: wie [`host_key`], ohne `www.`.
+/// Einstellungen, Schild und Blocker benutzen alle diese Funktion.
+pub fn site_key(host: &str) -> String {
+    let h = host_key(host);
     h.strip_prefix("www.").map(str::to_owned).unwrap_or(h)
 }
 
@@ -173,39 +194,54 @@ fn suffixes(host: &str) -> impl Iterator<Item = &str> {
     std::iter::successors(Some(host), |h| h.split_once('.').map(|(_, rest)| rest))
 }
 
-/// Zweite Ebenen, unter denen Websites eine Ebene tiefer beginnen.
-const SECOND_LEVEL: &[&str] = &[
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.nz", "co.jp", "ne.jp",
-    "or.jp", "com.br", "com.cn", "com.mx", "co.in", "co.za", "com.tr", "co.kr",
+/// Domains, die zu derselben Website gehören, obwohl sie anders heißen:
+/// Dort gilt die "fremde" Domain als eigene, sonst gehen die Seiten kaputt.
+const RELATED: &[&[&str]] = &[
+    &[
+        "facebook.com",
+        "facebook.net",
+        "fbcdn.net",
+        "instagram.com",
+        "messenger.com",
+    ],
+    &["snapchat.com", "snap.com", "sc-static.net", "snapkit.com"],
+    &["twitter.com", "x.com", "twimg.com", "ads-twitter.com"],
+    &["linkedin.com", "licdn.com"],
+    &["pinterest.com", "pinimg.com"],
+    &["tiktok.com", "tiktokcdn.com"],
+    &[
+        "microsoft.com",
+        "bing.com",
+        "clarity.ms",
+        "live.com",
+        "office.com",
+    ],
+    &[
+        "amazon.com",
+        "amazon.de",
+        "amazon.co.uk",
+        "amazon-adsystem.com",
+        "media-amazon.com",
+    ],
 ];
 
-/// Grob die "registrierbare Domain": die letzten zwei Ebenen, bei
-/// bekannten zweiten Ebenen (co.uk …) drei. IP-Adressen bleiben ganz.
+/// Die registrierbare Domain nach der Public Suffix List
+/// (`news.bbc.co.uk` → `bbc.co.uk`, `nutzer.github.io` bleibt ganz).
+/// IP-Adressen und unbekannte Namen bleiben, wie sie sind.
 fn site_of(host: &str) -> &str {
     if host.parse::<std::net::IpAddr>().is_ok() {
         return host;
     }
-    let labels: Vec<&str> = host.split('.').collect();
-    let keep = if labels.len() >= 3
-        && SECOND_LEVEL.contains(&labels[labels.len() - 2..].join(".").as_str())
-    {
-        3
-    } else {
-        2
-    };
-    if labels.len() <= keep {
-        return host;
-    }
-    let skip: usize = labels[..labels.len() - keep]
-        .iter()
-        .map(|l| l.len() + 1)
-        .sum();
-    &host[skip..]
+    psl::domain_str(host).unwrap_or(host)
 }
 
 /// Gehört `host` zur selben Website wie `site`?
 fn same_site(host: &str, site: &str) -> bool {
-    site_of(host) == site_of(site)
+    let (a, b) = (site_of(host), site_of(site));
+    a == b
+        || RELATED
+            .iter()
+            .any(|group| group.contains(&a) && group.contains(&b))
 }
 
 /// Liest eine Liste: eine Domain pro Zeile oder Hosts-Format
@@ -393,29 +429,45 @@ mod tests {
     #[test]
     fn tracker_werden_ueber_suffix_erkannt() {
         let b = Blocker::with_domains(&["doubleclick.net", "connect.facebook.net"]);
-        assert!(b.should_block("doubleclick.net", Some("example.org")));
-        assert!(b.should_block("stats.g.doubleclick.net", Some("example.org")));
-        assert!(b.should_block("connect.facebook.net", Some("example.org")));
-        // facebook.com selbst steht nicht auf der Liste.
-        assert!(!b.should_block("facebook.net", Some("example.org")));
-        assert!(!b.should_block("notdoubleclick.net", Some("example.org")));
-        assert!(!b.should_block("DOUBLECLICK.NET.evil.org", Some("example.org")));
-        assert!(b.should_block("DoubleClick.NET.", Some("example.org")));
+        let hit = |h: &str| b.should_block(h, Some("example.org"));
+        assert_eq!(hit("doubleclick.net").as_deref(), Some("doubleclick.net"));
+        // Zufällige Subdomains zählen unter derselben Regel.
+        assert_eq!(
+            hit("x9z.g.doubleclick.net").as_deref(),
+            Some("doubleclick.net")
+        );
+        assert!(hit("connect.facebook.net").is_some());
+        // facebook.net selbst steht nicht auf der Liste.
+        assert!(hit("facebook.net").is_none());
+        assert!(hit("notdoubleclick.net").is_none());
+        assert!(hit("DOUBLECLICK.NET.evil.org").is_none());
+        assert!(hit("DoubleClick.NET.").is_some());
+        // Regeln mit www. treffen.
+        let w = Blocker::with_domains(&["www.tracker.example"]);
+        assert!(
+            w.should_block("www.tracker.example", Some("example.org"))
+                .is_some()
+        );
     }
 
     #[test]
     fn eigene_website_und_ausnahmen() {
-        let mut b = Blocker::with_domains(&["facebook.net", "tracker.co.uk"]);
+        let mut b = Blocker::with_domains(&["facebook.net", "tracker.co.uk", "sc-static.net"]);
+        let blocks = |b: &Blocker, h: &str, s: &str| b.should_block(h, Some(s)).is_some();
         // Auf der Website selbst bleibt alles erlaubt.
-        assert!(!b.should_block("connect.facebook.net", Some("www.facebook.net")));
-        assert!(!b.should_block("a.tracker.co.uk", Some("tracker.co.uk")));
-        assert!(b.should_block("a.tracker.co.uk", Some("other.co.uk")));
-        b.set(true, &["www.Example.org".to_owned()]);
+        assert!(!blocks(&b, "connect.facebook.net", "www.facebook.net"));
+        assert!(!blocks(&b, "a.tracker.co.uk", "tracker.co.uk"));
+        assert!(blocks(&b, "a.tracker.co.uk", "other.co.uk"));
+        // Zusammengehörige Domains großer Seiten.
+        assert!(!blocks(&b, "connect.facebook.net", "www.facebook.com"));
+        assert!(!blocks(&b, "sc-static.net", "www.snapchat.com"));
+        assert!(blocks(&b, "sc-static.net", "example.com"));
+        b.set(true, &["www.Example.org.".to_owned()]);
         assert!(b.allowed_on("example.org"));
-        assert!(!b.should_block("facebook.net", Some("example.org")));
-        assert!(b.should_block("facebook.net", Some("example.com")));
+        assert!(!blocks(&b, "facebook.net", "example.org"));
+        assert!(blocks(&b, "facebook.net", "example.com"));
         b.set(false, &[]);
-        assert!(!b.should_block("facebook.net", Some("example.com")));
+        assert!(!blocks(&b, "facebook.net", "example.com"));
     }
 
     #[test]
@@ -425,6 +477,11 @@ mod tests {
         assert_eq!(site_of("example.com"), "example.com");
         assert_eq!(site_of("127.0.0.1"), "127.0.0.1");
         assert_eq!(site_of("localhost"), "localhost");
+        // Öffentliche Suffixe, die keine eigene Website sind.
+        assert_eq!(site_of("alice.github.io"), "alice.github.io");
+        assert_eq!(site_of("shop.example.com.sg"), "example.com.sg");
+        assert!(!same_site("alice.github.io", "bob.github.io"));
+        assert_eq!(site_key("WWW.Example.org."), "example.org");
     }
 
     #[test]

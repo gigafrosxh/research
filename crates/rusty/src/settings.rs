@@ -340,7 +340,12 @@ impl Settings {
         while self.page_zoom.len() > 1000 {
             self.page_zoom.pop_first();
         }
-        self.tracker_allow.retain(|h| !h.trim().is_empty());
+        self.tracker_allow = self
+            .tracker_allow
+            .iter()
+            .map(|h| crate::blocker::site_key(h))
+            .filter(|h| !h.is_empty())
+            .collect();
         self.tracker_allow.sort();
         self.tracker_allow.dedup();
         self.tracker_allow.truncate(1000);
@@ -348,7 +353,7 @@ impl Settings {
 
     /// Schaltet die Blocker-Ausnahme für `host` um.
     pub fn toggle_tracker_allow(&mut self, host: &str) {
-        let host = host.trim_start_matches("www.").to_ascii_lowercase();
+        let host = crate::blocker::site_key(host);
         if let Some(i) = self.tracker_allow.iter().position(|h| *h == host) {
             self.tracker_allow.remove(i);
         } else if !host.is_empty() && self.tracker_allow.len() < 1000 {
