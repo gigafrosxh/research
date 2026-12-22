@@ -10,12 +10,13 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::io::Read;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use texting_robots::Robot;
-use ureq::ResponseExt;
 use url::Url;
 
 use crate::extract::{self, Page};
@@ -93,6 +94,14 @@ impl StopHandle {
     }
 }
 
+/// Höchstzahl Weiterleitungen pro Abruf.
+const MAX_REDIRECTS: usize = 5;
+/// Größte `robots.txt`, die gelesen wird (wie bei Google: 500 KiB, der Rest
+/// wird ignoriert).
+const MAX_ROBOTS: u64 = 500 * 1024;
+/// Höchstzahl wartender Adressen. Schützt den Speicher bei riesigen Websites.
+pub const MAX_FRONTIER: usize = 50_000;
+
 /// Lässt einen Crawl laufen. Blockiert, bis er fertig ist; meldet jeden
 /// Schritt über `on_event`.
 pub fn crawl(
@@ -101,100 +110,62 @@ pub fn crawl(
     stop: &StopHandle,
     mut on_event: impl FnMut(CrawlEvent),
 ) -> tantivy::Result<usize> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .user_agent(USER_AGENT)
-        .timeout_global(Some(config.timeout))
-        .http_status_as_error(false)
-        .build()
-        .into();
-
-    let allowed_hosts: HashSet<String> = config
-        .seeds
-        .iter()
-        .filter_map(|u| u.host_str().map(str::to_owned))
-        .collect();
+    let mut fetcher = Fetcher::new(config, stop);
 
     let mut frontier: VecDeque<(Url, usize)> =
         config.seeds.iter().cloned().map(|u| (u, 0)).collect();
     let mut seen: HashSet<String> = config.seeds.iter().map(|u| u.to_string()).collect();
-    let mut robots: HashMap<String, Option<Robot>> = HashMap::new();
-    let mut last_fetch: HashMap<String, Instant> = HashMap::new();
 
     // Gleicher Inhalt unter mehreren Adressen (z. B. "/" und "/index.html")
     // kommt nur einmal in den Index.
     let mut seen_content: HashSet<u64> = HashSet::new();
     let mut writer = index.writer()?;
     let mut indexed = 0usize;
-    let mut fetched = 0usize;
 
     while let Some((url, depth)) = frontier.pop_front() {
-        if stop.is_stopped() || fetched >= config.max_pages {
+        if stop.is_stopped() || fetcher.fetched >= config.max_pages {
             break;
         }
-        let Some(host) = url.host_str().map(str::to_owned) else {
-            continue;
-        };
-        let origin = url.origin().ascii_serialization();
-
-        // robots.txt einmal pro Host laden.
-        let robot = robots
-            .entry(origin.clone())
-            .or_insert_with(|| fetch_robots(&agent, &origin));
-        if let Some(robot) = robot {
-            if !robot.allowed(url.as_str()) {
+        let page = match fetcher.fetch_page(&url) {
+            Outcome::Page(page) => page,
+            Outcome::Skipped(reason) => {
                 on_event(CrawlEvent::Skipped {
                     url: url.to_string(),
-                    reason: "robots.txt verbietet den Abruf".into(),
+                    reason,
                 });
                 continue;
             }
-        }
-        let delay = robot
-            .as_ref()
-            .and_then(|r| r.delay)
-            .map(|d| Duration::from_secs_f32(d.clamp(0.0, 30.0)))
-            .unwrap_or(config.delay)
-            .max(config.delay);
-
-        // Höflich warten, wenn wir den Host gerade erst besucht haben.
-        if let Some(last) = last_fetch.get(&host) {
-            let wait = delay.saturating_sub(last.elapsed());
-            if !wait.is_zero() {
-                sleep_unless_stopped(wait, stop);
-                if stop.is_stopped() {
-                    break;
-                }
-            }
-        }
-        last_fetch.insert(host.clone(), Instant::now());
-        fetched += 1;
-
-        let page = match fetch_page(&agent, &url) {
-            Ok(Some(page)) => page,
-            Ok(None) => {
-                on_event(CrawlEvent::Skipped {
-                    url: url.to_string(),
-                    reason: "kein HTML".into(),
-                });
-                continue;
-            }
-            Err(error) => {
+            Outcome::Failed(error) => {
                 on_event(CrawlEvent::Failed {
                     url: url.to_string(),
                     error,
                 });
                 continue;
             }
+            Outcome::Stopped => break,
         };
 
         if page.followable && depth < config.max_depth {
             for link in &page.links {
-                let allowed =
-                    !config.same_host || link.host_str().is_some_and(|h| allowed_hosts.contains(h));
-                if allowed && seen.insert(link.to_string()) {
+                if frontier.len() >= MAX_FRONTIER {
+                    break;
+                }
+                if fetcher.guard.host_allowed(link) && seen.insert(link.to_string()) {
                     frontier.push_back((link.clone(), depth + 1));
                 }
             }
+        }
+
+        if !page.indexable {
+            // Seiten, die jetzt noindex verlangen, auch aus älteren Läufen
+            // entfernen.
+            writer.remove(&page.url);
+            writer.remove(url.as_str());
+            on_event(CrawlEvent::Skipped {
+                url: url.to_string(),
+                reason: "Seite will nicht in den Index (noindex)".into(),
+            });
+            continue;
         }
 
         let mut hasher = DefaultHasher::new();
@@ -207,22 +178,15 @@ pub fn crawl(
             continue;
         }
 
-        if page.indexable {
-            writer.add(&page)?;
-            indexed += 1;
-            on_event(CrawlEvent::Indexed {
-                url: page.url.clone(),
-                title: page.title.clone(),
-                count: indexed,
-            });
-            if indexed % 20 == 0 {
-                writer.commit()?;
-            }
-        } else {
-            on_event(CrawlEvent::Skipped {
-                url: url.to_string(),
-                reason: "Seite will nicht in den Index (noindex)".into(),
-            });
+        writer.add(&page)?;
+        indexed += 1;
+        on_event(CrawlEvent::Indexed {
+            url: page.url.clone(),
+            title: page.title.clone(),
+            count: indexed,
+        });
+        if indexed.is_multiple_of(20) {
+            writer.commit()?;
         }
     }
 
@@ -235,57 +199,366 @@ pub fn crawl(
     Ok(indexed)
 }
 
+/// Ergebnis eines Seitenabrufs.
+enum Outcome {
+    Page(Page),
+    Skipped(String),
+    Failed(String),
+    Stopped,
+}
+
+/// Was `robots.txt` für einen Host erlaubt.
+enum Rules {
+    /// Keine robots.txt (4xx): alles erlaubt.
+    AllowAll,
+    /// Server nicht erreichbar oder 5xx: vorerst nichts abrufen.
+    DisallowAll,
+    Robot(Box<Robot>),
+}
+
+impl Rules {
+    fn allowed(&self, url: &Url) -> bool {
+        match self {
+            Rules::AllowAll => true,
+            Rules::DisallowAll => false,
+            Rules::Robot(r) => r.allowed(url.as_str()),
+        }
+    }
+
+    fn delay(&self) -> Option<f32> {
+        match self {
+            Rules::Robot(r) => r.delay.filter(|d| d.is_finite()),
+            _ => None,
+        }
+    }
+}
+
+/// Entscheidet, welche Adressen der Crawler überhaupt ansprechen darf.
+struct Guard {
+    same_host: bool,
+    /// Hosts der Start-Adressen.
+    seed_hosts: HashSet<String>,
+    /// Start-Hosts, die auf private oder lokale Adressen zeigen. Nur diese
+    /// dürfen privat sein: Wer `http://localhost:8080` selbst als Start
+    /// angibt, will das. Links und Weiterleitungen dürfen den Crawler aber
+    /// nicht ins lokale Netz schicken (SSRF).
+    private_seed_hosts: HashSet<String>,
+}
+
+impl Guard {
+    fn new(config: &CrawlConfig) -> Self {
+        let seed_hosts: HashSet<String> = config
+            .seeds
+            .iter()
+            .filter_map(|u| u.host_str().map(str::to_owned))
+            .collect();
+        let private_seed_hosts = config
+            .seeds
+            .iter()
+            .filter(|u| resolves_private(u))
+            .filter_map(|u| u.host_str().map(str::to_owned))
+            .collect();
+        Self {
+            same_host: config.same_host,
+            seed_hosts,
+            private_seed_hosts,
+        }
+    }
+
+    /// Darf einem Link auf diese Adresse gefolgt werden (ohne DNS)?
+    fn host_allowed(&self, url: &Url) -> bool {
+        !self.same_host || url.host_str().is_some_and(|h| self.seed_hosts.contains(h))
+    }
+
+    /// Vollständige Prüfung direkt vor dem Verbinden, auch für jedes Ziel
+    /// einer Weiterleitung.
+    fn check(&self, url: &Url) -> Result<(), String> {
+        if !matches!(url.scheme(), "http" | "https") {
+            return Err(format!("Schema {} wird nicht abgerufen", url.scheme()));
+        }
+        let Some(host) = url.host_str() else {
+            return Err("Adresse ohne Host".into());
+        };
+        if !self.host_allowed(url) {
+            return Err(format!("{host} gehört nicht zu den Start-Websites"));
+        }
+        if !self.private_seed_hosts.contains(host) && resolves_private(url) {
+            return Err(format!("{host} zeigt auf eine lokale oder private Adresse"));
+        }
+        Ok(())
+    }
+}
+
+/// `true`, wenn der Host auf mindestens eine nicht öffentliche IP zeigt
+/// (oder sich nicht auflösen lässt; dann scheitert der Abruf ohnehin).
+fn resolves_private(url: &Url) -> bool {
+    use std::net::ToSocketAddrs;
+    let Some(host) = url.host() else { return true };
+    let port = url.port_or_known_default().unwrap_or(80);
+    let ips: Vec<IpAddr> = match host {
+        url::Host::Ipv4(ip) => vec![IpAddr::V4(ip)],
+        url::Host::Ipv6(ip) => vec![IpAddr::V6(ip)],
+        url::Host::Domain(name) => match (name, port).to_socket_addrs() {
+            Ok(addrs) => addrs.map(|a| a.ip()).collect(),
+            Err(_) => return false,
+        },
+    };
+    ips.iter().any(|ip| !is_public(*ip))
+}
+
+/// Öffentlich erreichbare Adresse? Schließt Loopback, private Netze,
+/// Link-Local (inkl. Cloud-Metadaten 169.254.169.254), CGNAT,
+/// Dokumentations- und Sondernetze aus.
+pub fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || (o[0] == 198 && (o[1] & 0xFE) == 18)
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xFE00) == 0xFC00
+                || (seg[0] & 0xFFC0) == 0xFE80
+                || (seg[0] == 0x2001 && seg[1] == 0x0DB8))
+        }
+    }
+}
+
+/// Ruft Seiten ab und hält dabei robots.txt, Wartezeiten und die
+/// Adressprüfung für jeden einzelnen Schritt ein, auch für Weiterleitungen.
+struct Fetcher<'a> {
+    agent: ureq::Agent,
+    guard: Guard,
+    robots: HashMap<String, Rules>,
+    last_fetch: HashMap<String, Instant>,
+    delay: Duration,
+    stop: &'a StopHandle,
+    /// Anzahl tatsächlicher Seitenabrufe (für `max_pages`).
+    fetched: usize,
+}
+
+impl<'a> Fetcher<'a> {
+    fn new(config: &CrawlConfig, stop: &'a StopHandle) -> Self {
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .user_agent(USER_AGENT)
+            .timeout_global(Some(config.timeout))
+            .http_status_as_error(false)
+            // Weiterleitungen verfolgen wir selbst, um jedes Ziel zu prüfen.
+            .max_redirects(0)
+            .build()
+            .into();
+        Self {
+            agent,
+            guard: Guard::new(config),
+            robots: HashMap::new(),
+            last_fetch: HashMap::new(),
+            delay: config.delay,
+            stop,
+            fetched: 0,
+        }
+    }
+
+    fn fetch_page(&mut self, url: &Url) -> Outcome {
+        let mut current = url.clone();
+        for _ in 0..=MAX_REDIRECTS {
+            if let Err(reason) = self.guard.check(&current) {
+                return Outcome::Skipped(reason);
+            }
+            let origin = current.origin().ascii_serialization();
+            if !self.robots.contains_key(&origin) {
+                let rules = self.fetch_robots(&current);
+                self.robots.insert(origin.clone(), rules);
+            }
+            let rules = &self.robots[&origin];
+            if !rules.allowed(&current) {
+                return Outcome::Skipped(match rules {
+                    Rules::DisallowAll => "robots.txt nicht erreichbar, Abruf vertagt".into(),
+                    _ => "robots.txt verbietet den Abruf".into(),
+                });
+            }
+            let delay = rules
+                .delay()
+                .map(|d| Duration::from_secs_f32(d.clamp(0.0, 30.0)))
+                .unwrap_or(self.delay)
+                .max(self.delay);
+            if !self.wait_for_host(&current, delay) {
+                return Outcome::Stopped;
+            }
+            self.fetched += 1;
+
+            let mut response = match self.agent.get(current.as_str()).call() {
+                Ok(r) => r,
+                Err(e) => return Outcome::Failed(e.to_string()),
+            };
+            let status = response.status().as_u16();
+            if (300..400).contains(&status) {
+                let next = response
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|loc| current.join(loc).ok());
+                match next {
+                    Some(next) => {
+                        current = next;
+                        continue;
+                    }
+                    None => return Outcome::Failed(format!("HTTP {status} ohne Ziel")),
+                }
+            }
+            if !(200..300).contains(&status) {
+                return Outcome::Failed(format!("HTTP {status}"));
+            }
+            let content_type = header(&response, "content-type").unwrap_or_default();
+            let ct = content_type.to_ascii_lowercase();
+            if !(ct.contains("text/html") || ct.contains("application/xhtml")) {
+                return Outcome::Skipped("kein HTML".into());
+            }
+            let header_robots: Vec<String> = response
+                .headers()
+                .get_all("x-robots-tag")
+                .iter()
+                .filter_map(|v| v.to_str().ok().map(str::to_owned))
+                .collect();
+            let bytes = match response
+                .body_mut()
+                .with_config()
+                .limit(MAX_BODY)
+                .read_to_vec()
+            {
+                Ok(b) => b,
+                Err(e) => return Outcome::Failed(e.to_string()),
+            };
+            let html = decode(&bytes, &content_type);
+            let mut page = extract::extract(&current, &html);
+            let (index, follow) = extract::robots_directives(&header_robots);
+            page.indexable &= index;
+            page.followable &= follow;
+            return Outcome::Page(page);
+        }
+        Outcome::Failed(format!("mehr als {MAX_REDIRECTS} Weiterleitungen"))
+    }
+
+    /// Wartet den Mindestabstand zum letzten Abruf beim selben Host ab.
+    /// `false`, wenn währenddessen gestoppt wurde.
+    fn wait_for_host(&mut self, url: &Url, delay: Duration) -> bool {
+        let host = url.host_str().unwrap_or_default().to_owned();
+        if let Some(last) = self.last_fetch.get(&host) {
+            let wait = delay.saturating_sub(last.elapsed());
+            if !wait.is_zero() {
+                sleep_unless_stopped(wait, self.stop);
+            }
+        }
+        if self.stop.is_stopped() {
+            return false;
+        }
+        self.last_fetch.insert(host, Instant::now());
+        true
+    }
+
+    /// Lädt `robots.txt` für den Host von `url`, folgt dabei bis zu fünf
+    /// geprüften Weiterleitungen. Regeln wie bei Google: 4xx heißt alles
+    /// erlaubt, 5xx oder keine Verbindung heißt vorerst nichts erlaubt.
+    fn fetch_robots(&mut self, url: &Url) -> Rules {
+        let Ok(mut current) = url.join("/robots.txt") else {
+            return Rules::AllowAll;
+        };
+        for _ in 0..=MAX_REDIRECTS {
+            if self.guard.check(&current).is_err() {
+                return Rules::AllowAll;
+            }
+            let mut response = match self.agent.get(current.as_str()).call() {
+                Ok(r) => r,
+                Err(_) => return Rules::DisallowAll,
+            };
+            let status = response.status().as_u16();
+            match status {
+                200..=299 => {
+                    let mut body = Vec::new();
+                    let read = response
+                        .body_mut()
+                        .with_config()
+                        .limit(MAX_BODY)
+                        .reader()
+                        .take(MAX_ROBOTS)
+                        .read_to_end(&mut body);
+                    if read.is_err() {
+                        return Rules::DisallowAll;
+                    }
+                    return match Robot::new(ROBOT_NAME, &body) {
+                        Ok(robot) => Rules::Robot(Box::new(robot)),
+                        Err(_) => Rules::AllowAll,
+                    };
+                }
+                300..=399 => {
+                    match header(&response, "location").and_then(|l| current.join(&l).ok()) {
+                        Some(next) => current = next,
+                        None => return Rules::AllowAll,
+                    }
+                }
+                400..=499 => return Rules::AllowAll,
+                _ => return Rules::DisallowAll,
+            }
+        }
+        Rules::AllowAll
+    }
+}
+
+fn header(response: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
+    response
+        .headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// Wandelt den Seiteninhalt in Text um. Zeichensatz aus dem Header, sonst
+/// aus `<meta charset>` in den ersten 1024 Bytes, sonst UTF-8. Ein BOM geht
+/// immer vor.
+pub fn decode(bytes: &[u8], content_type: &str) -> String {
+    let from_header = content_type
+        .split(';')
+        .filter_map(|p| p.trim().strip_prefix("charset="))
+        .next()
+        .map(|c| c.trim_matches(['"', '\'']).to_owned());
+    let from_meta = || {
+        let head = String::from_utf8_lossy(&bytes[..bytes.len().min(1024)]).to_ascii_lowercase();
+        let i = head.find("charset=")?;
+        let rest = head[i + 8..].trim_start_matches(['"', '\'']);
+        let end = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+            .unwrap_or(rest.len());
+        Some(rest[..end].to_owned())
+    };
+    let label = from_header.or_else(from_meta);
+    let encoding = label
+        .and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    let (text, _, _) = encoding.decode(bytes);
+    text.into_owned()
+}
+
 fn sleep_unless_stopped(total: Duration, stop: &StopHandle) {
     let step = Duration::from_millis(50);
     let start = Instant::now();
     while start.elapsed() < total && !stop.is_stopped() {
         std::thread::sleep(step.min(total.saturating_sub(start.elapsed())));
     }
-}
-
-fn fetch_robots(agent: &ureq::Agent, origin: &str) -> Option<Robot> {
-    let mut response = agent.get(&format!("{origin}/robots.txt")).call().ok()?;
-    if response.status().as_u16() != 200 {
-        // Keine robots.txt heißt: alles erlaubt.
-        return None;
-    }
-    let body = response
-        .body_mut()
-        .with_config()
-        .limit(512 * 1024)
-        .read_to_vec()
-        .ok()?;
-    Robot::new(ROBOT_NAME, &body).ok()
-}
-
-/// Ruft eine Seite ab. `Ok(None)` heißt: erreichbar, aber kein HTML.
-fn fetch_page(agent: &ureq::Agent, url: &Url) -> Result<Option<Page>, String> {
-    let mut response = agent.get(url.as_str()).call().map_err(|e| e.to_string())?;
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}"));
-    }
-    let is_html = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|ct| ct.contains("text/html") || ct.contains("application/xhtml"));
-    if !is_html {
-        return Ok(None);
-    }
-    // Nach Weiterleitungen gilt die endgültige Adresse.
-    let final_url = response
-        .get_uri()
-        .to_string()
-        .parse::<Url>()
-        .unwrap_or_else(|_| url.clone());
-    let html = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_BODY)
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
-    Ok(Some(extract::extract(&final_url, &html)))
 }
 
 #[cfg(test)]
@@ -315,6 +588,10 @@ mod tests {
                 let path = line.split_whitespace().nth(1).unwrap_or("/").to_owned();
                 let mut stream = stream;
                 match pages.iter().find(|(p, _, _)| *p == path) {
+                    // "RAW": body ist die komplette Antwort samt Statuszeile.
+                    Some((_, "RAW", raw)) => {
+                        let _ = write!(stream, "{raw}");
+                    }
                     Some((_, ct, body)) => {
                         let _ = write!(
                             stream,
@@ -398,5 +675,119 @@ mod tests {
         };
         let n = crawl(&config, &index, &stop, |_| {}).unwrap();
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn weiterleitung_ins_private_netz_wird_blockiert() {
+        let base = serve(vec![
+            (
+                "/",
+                "text/html",
+                r#"<title>Start</title><a href="/weg">weg</a><a href="/zu-metadaten">m</a>"#,
+            ),
+            (
+                "/weg",
+                "RAW",
+                "HTTP/1.1 302 Found\r\nLocation: http://10.0.0.1/admin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            (
+                "/zu-metadaten",
+                "RAW",
+                "HTTP/1.1 301 Moved\r\nLocation: http://169.254.169.254/latest/meta-data\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+        ]);
+        let index = SearchIndex::in_memory().unwrap();
+        let config = CrawlConfig {
+            seeds: vec![base],
+            same_host: false,
+            delay: Duration::from_millis(1),
+            timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        crawl(&config, &index, &StopHandle::default(), |e| events.push(e)).unwrap();
+        let blocked = events
+            .iter()
+            .filter(
+                |e| matches!(e, CrawlEvent::Skipped { reason, .. } if reason.contains("private")),
+            )
+            .count();
+        assert_eq!(blocked, 2, "{events:?}");
+    }
+
+    #[test]
+    fn robots_mit_serverfehler_sperrt() {
+        let base = serve(vec![
+            (
+                "/robots.txt",
+                "RAW",
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ),
+            ("/", "text/html", "<title>Start</title>"),
+        ]);
+        let index = SearchIndex::in_memory().unwrap();
+        let config = CrawlConfig {
+            seeds: vec![base],
+            delay: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let n = crawl(&config, &index, &StopHandle::default(), |_| {}).unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn x_robots_tag_wird_beachtet() {
+        // Ohne Content-Length: Der Körper endet mit dem Schließen der Verbindung.
+        let base = serve(vec![
+            (
+                "/",
+                "RAW",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<title>M\u{fc}nchen</title><a href=\"/nein\">n</a>",
+            ),
+            (
+                "/nein",
+                "RAW",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nX-Robots-Tag: none\r\nConnection: close\r\n\r\n<title>Nein</title>",
+            ),
+        ]);
+        let index = SearchIndex::in_memory().unwrap();
+        let config = CrawlConfig {
+            seeds: vec![base],
+            delay: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let mut events = Vec::new();
+        let n = crawl(&config, &index, &StopHandle::default(), |e| events.push(e)).unwrap();
+        assert_eq!(n, 1, "{events:?}");
+        let r = index.search("münchen", 0, 10).unwrap();
+        assert_eq!(r.hits.len(), 1);
+        assert_eq!(r.hits[0].title, "München");
+    }
+
+    #[test]
+    fn oeffentliche_und_private_adressen() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "192.168.0.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "140.82.112.3", "2606:4700::1111"] {
+            assert!(is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn zeichensatz_aus_meta() {
+        let bytes = b"<meta charset=\"windows-1252\"><p>Gr\xfc\xdfe</p>";
+        assert!(decode(bytes, "text/html").contains("Grüße"));
+        assert!(decode("Grüße".as_bytes(), "text/html").contains("Grüße"));
     }
 }

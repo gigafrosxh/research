@@ -6279,7 +6279,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "rusty"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dirs",
  "dpi",
@@ -6290,15 +6290,19 @@ dependencies = [
  "open",
  "rustls",
  "rusty-search",
+ "serde",
+ "serde_json",
  "servo",
  "url",
 ]
 
 [[package]]
 name = "rusty-search"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dirs",
+ "ego-tree",
+ "encoding_rs",
  "scraper",
  "tantivy",
  "texting_robots",

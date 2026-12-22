@@ -11,6 +11,8 @@ use egui_phosphor::regular as icon;
 
 use crate::explorer::{self, ExplorerTab};
 use crate::search::{IndexTab, SearchAction, SearchService, SearchTab};
+use crate::settings::{Settings, Startup};
+use crate::settings_page::{self, SettingsAction};
 use crate::theme;
 use crate::web::{self, Engine, WebTab};
 
@@ -26,6 +28,8 @@ enum TabKind {
     Search(Box<SearchTab>),
     /// Verwaltung des Suchindex und des Crawlers.
     Index(Box<IndexTab>),
+    /// Einstellungen.
+    Settings,
 }
 
 struct Tab {
@@ -40,16 +44,18 @@ impl Tab {
             TabKind::Files(f) => f.title(),
             TabKind::Search(s) => format!("{} – Suche", s.query),
             TabKind::Index(_) => "Suchindex".to_owned(),
+            TabKind::Settings => "Einstellungen".to_owned(),
         }
     }
 
     fn icon(&self) -> (&'static str, Color32) {
         match &self.kind {
-            TabKind::Start => (icon::GEAR_SIX, theme::RUST),
-            TabKind::Web(_) => (icon::GLOBE, theme::TEXT_DIM),
-            TabKind::Files(_) => (icon::FOLDER_SIMPLE, theme::RUST),
-            TabKind::Search(_) => (icon::MAGNIFYING_GLASS, theme::RUST),
-            TabKind::Index(_) => (icon::DATABASE, theme::RUST),
+            TabKind::Start => (icon::GEAR_SIX, theme::rust()),
+            TabKind::Web(_) => (icon::GLOBE, theme::text_dim()),
+            TabKind::Files(_) => (icon::FOLDER_SIMPLE, theme::rust()),
+            TabKind::Search(_) => (icon::MAGNIFYING_GLASS, theme::rust()),
+            TabKind::Index(_) => (icon::DATABASE, theme::rust()),
+            TabKind::Settings => (icon::SLIDERS_HORIZONTAL, theme::rust()),
         }
     }
 
@@ -60,21 +66,30 @@ impl Tab {
             TabKind::Files(f) => f.path.display().to_string(),
             TabKind::Search(s) => s.query.clone(),
             TabKind::Index(_) => INDEX_ADDRESS.to_owned(),
+            TabKind::Settings => SETTINGS_ADDRESS.to_owned(),
         }
     }
 }
 
 /// Interne Adresse der Seite „Suchindex“.
 const INDEX_ADDRESS: &str = "rusty:index";
+/// Interne Adresse der Einstellungen.
+const SETTINGS_ADDRESS: &str = "rusty:settings";
 
 /// Aktionen, die nach dem Zeichnen ausgeführt werden.
 enum Action {
     OpenIndex,
+    OpenSettings,
+    ToggleBookmark,
+    Settings(SettingsAction),
     Remember(String),
     NewTab,
     CloseTab(usize),
     Select(usize),
     Navigate(String),
+    /// Immer als Suche behandeln, auch wenn es wie eine Adresse aussieht
+    /// (z. B. „main.rs“ aus „Letzte Suchen“).
+    Search(String),
     OpenFolder(PathBuf),
     OpenFolderNewTab(PathBuf),
     Back,
@@ -84,45 +99,119 @@ enum Action {
 }
 
 pub struct RustyApp {
+    ctx: egui::Context,
+    /// Servo startet erst, wenn die erste Webseite geöffnet wird. Das spart
+    /// beim Start Zeit und Speicher, wenn nur Dateien oder Suche gebraucht
+    /// werden.
     engine: Option<Engine>,
     search: SearchService,
-    /// Letzte Suchanfragen, neueste zuerst.
-    history: Vec<String>,
+    settings: Settings,
+    settings_path: Option<PathBuf>,
     tabs: Vec<Tab>,
     active: usize,
     address: String,
     address_focus: bool,
     address_editing: bool,
-    sidebar: bool,
     actions: Vec<Action>,
+    /// Zeitpunkt der letzten Prüfung, ob sich die offenen Tabs geändert
+    /// haben (für das Sichern der Sitzung nach einem Absturz).
+    session_checked: std::time::Instant,
+    /// Startzeitpunkt des Programms; wird nach dem ersten Bild geleert.
+    started: Option<std::time::Instant>,
 }
+
+/// Wie oft die Sitzung höchstens gesichert wird.
+const SESSION_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl RustyApp {
     /// Erstellt das Fenster. `open` sind Adressen oder Pfade aus der
     /// Kommandozeile, die jeweils in einem eigenen Tab geöffnet werden.
-    pub fn new(cc: &eframe::CreationContext<'_>, open: Vec<String>) -> Self {
-        theme::apply(&cc.egui_ctx);
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        open: Vec<String>,
+        started: std::time::Instant,
+    ) -> Self {
+        let settings_path = Settings::default_path();
+        let settings = settings_path
+            .as_deref()
+            .map(Settings::load)
+            .unwrap_or_default();
+        theme::install_fonts(&cc.egui_ctx);
+        theme::apply(&cc.egui_ctx, settings.mode, settings.accent, settings.zoom);
+
+        // Kommandozeile geht vor, sonst je nach Einstellung die letzte Sitzung.
+        let (targets, active) = if !open.is_empty() {
+            (open, 0)
+        } else {
+            match settings.startup {
+                Startup::LetzteSitzung => (settings.session.clone(), settings.session_active),
+                Startup::Startseite => (Vec::new(), 0),
+                Startup::Dateien => (vec!["~".to_owned()], 0),
+            }
+        };
         let mut app = Self {
-            engine: Some(Engine::new(&cc.egui_ctx)),
+            ctx: cc.egui_ctx.clone(),
+            engine: None,
             search: SearchService::open(),
-            history: Vec::new(),
+            settings,
+            settings_path,
             tabs: vec![Tab {
                 kind: TabKind::Start,
             }],
             active: 0,
             address: String::new(),
-            address_focus: open.is_empty(),
+            address_focus: targets.iter().all(|t| t.is_empty()),
             address_editing: false,
-            sidebar: true,
             actions: Vec::new(),
+            session_checked: std::time::Instant::now(),
+            started: Some(started),
         };
-        for (i, target) in open.into_iter().enumerate() {
+        for (i, target) in targets.into_iter().enumerate() {
             if i > 0 {
                 app.actions.push(Action::NewTab);
             }
-            app.actions.push(Action::Navigate(target));
+            if !target.is_empty() {
+                app.actions.push(Action::Navigate(target));
+            }
+        }
+        if active > 0 {
+            app.actions.push(Action::Select(active));
         }
         app
+    }
+
+    /// Servo bei Bedarf starten.
+    fn engine(&mut self) -> &Engine {
+        self.engine.get_or_insert_with(|| Engine::new(&self.ctx))
+    }
+
+    /// Schreibt die Einstellungen auf die Platte.
+    fn save_settings(&mut self) {
+        self.settings.session = self.tabs.iter().map(Tab::address).collect();
+        self.settings.session_active = self.active;
+        if let Some(path) = &self.settings_path
+            && let Err(err) = self.settings.save(path)
+        {
+            eprintln!("Rusty: Einstellungen nicht gespeichert: {err}");
+        }
+    }
+
+    /// Sichert die Sitzung, wenn sich Tabs geändert haben, höchstens alle
+    /// [`SESSION_SAVE_INTERVAL`].
+    fn autosave_session(&mut self) {
+        if self.session_checked.elapsed() < SESSION_SAVE_INTERVAL {
+            return;
+        }
+        self.session_checked = std::time::Instant::now();
+        let session: Vec<String> = self.tabs.iter().map(Tab::address).collect();
+        if session != self.settings.session || self.active != self.settings.session_active {
+            self.save_settings();
+        }
+    }
+
+    fn apply_theme(&self) {
+        let s = &self.settings;
+        theme::apply(&self.ctx, s.mode, s.accent, s.zoom);
     }
 
     fn select(&mut self, index: usize) {
@@ -150,6 +239,10 @@ impl RustyApp {
             self.open_index();
             return;
         }
+        if input == SETTINGS_ADDRESS || input == "rusty://settings" {
+            self.open_settings();
+            return;
+        }
         // Lokale Pfade öffnen den Datei-Explorer.
         if web::is_local_path(&input) {
             let expanded = expand_home(&input);
@@ -170,40 +263,44 @@ impl RustyApp {
         }
         if let Some(url) = web::parse_address(&input) {
             self.open_url(url);
+            self.address = self.tabs[self.active].address();
         } else {
-            if let TabKind::Web(w) = &self.tabs[self.active].kind {
-                w.set_active(false);
-            }
-            self.remember(&input);
-            self.tabs[self.active].kind =
-                TabKind::Search(Box::new(SearchTab::new(&self.search, input)));
+            self.search(input);
         }
+    }
+
+    /// Zeigt Suchergebnisse für `query` im aktuellen Tab.
+    fn search(&mut self, query: String) {
+        if let TabKind::Web(w) = &self.tabs[self.active].kind {
+            w.set_active(false);
+        }
+        self.remember(&query);
+        self.tabs[self.active].kind =
+            TabKind::Search(Box::new(SearchTab::new(&self.search, query)));
         self.address = self.tabs[self.active].address();
     }
 
     /// Lädt `url` im aktuellen Tab, als Web-Ansicht.
     fn open_url(&mut self, url: url::Url) {
-        let tab = &mut self.tabs[self.active];
-        match &mut tab.kind {
-            TabKind::Web(w) => w.load(url),
-            _ => {
-                if let Some(w) = self.engine.as_ref().and_then(|e| e.open(url)) {
-                    tab.kind = TabKind::Web(Box::new(w));
-                }
-            }
+        if let TabKind::Web(w) = &mut self.tabs[self.active].kind {
+            w.load(url);
+            return;
+        }
+        if let Some(w) = self.engine().open(url) {
+            self.tabs[self.active].kind = TabKind::Web(Box::new(w));
         }
     }
 
     fn open_folder(&mut self, ctx: &egui::Context, path: PathBuf, new_tab: bool) {
-        if !new_tab {
-            if let TabKind::Files(f) = &mut self.tabs[self.active].kind {
-                f.navigate(ctx, path);
-                self.address = self.tabs[self.active].address();
-                return;
-            }
+        if !new_tab && let TabKind::Files(f) = &mut self.tabs[self.active].kind {
+            f.navigate(ctx, path);
+            self.address = self.tabs[self.active].address();
+            return;
         }
+        let mut explorer = ExplorerTab::new(ctx, path);
+        explorer.show_hidden = self.settings.show_hidden;
         let tab = Tab {
-            kind: TabKind::Files(Box::new(ExplorerTab::new(ctx, path))),
+            kind: TabKind::Files(Box::new(explorer)),
         };
         if new_tab {
             self.tabs.push(tab);
@@ -220,9 +317,71 @@ impl RustyApp {
 
     /// Merkt sich eine Suchanfrage für „Letzte Suchen“.
     fn remember(&mut self, query: &str) {
-        self.history.retain(|q| q != query);
-        self.history.insert(0, query.to_owned());
-        self.history.truncate(8);
+        self.settings.remember(query);
+    }
+
+    /// Wechselt zu den Einstellungen oder öffnet sie in einem neuen Tab.
+    fn open_settings(&mut self) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t.kind, TabKind::Settings))
+        {
+            self.select(i);
+            return;
+        }
+        if matches!(self.tabs[self.active].kind, TabKind::Start) {
+            self.tabs[self.active].kind = TabKind::Settings;
+            self.address = SETTINGS_ADDRESS.to_owned();
+            return;
+        }
+        self.tabs.push(Tab {
+            kind: TabKind::Settings,
+        });
+        let last = self.tabs.len() - 1;
+        self.select(last);
+    }
+
+    /// Lesezeichen für den aktiven Tab setzen oder entfernen.
+    fn toggle_bookmark(&mut self) {
+        let tab = &self.tabs[self.active];
+        let address = tab.address();
+        if address.is_empty() {
+            return;
+        }
+        self.settings.toggle_bookmark(&tab.title(), &address);
+        self.save_settings();
+    }
+
+    fn settings_action(&mut self, action: SettingsAction) {
+        match action {
+            SettingsAction::Theme => self.apply_theme(),
+            SettingsAction::ShowHidden => {
+                for tab in &mut self.tabs {
+                    if let TabKind::Files(f) = &mut tab.kind {
+                        f.show_hidden = self.settings.show_hidden;
+                    }
+                }
+            }
+            SettingsAction::Changed => {}
+            SettingsAction::ClearHistory => self.settings.history.clear(),
+            SettingsAction::ResetBookmarks => {
+                self.settings.bookmarks = crate::settings::default_bookmarks();
+            }
+            SettingsAction::RemoveBookmark(i) => {
+                if i < self.settings.bookmarks.len() {
+                    self.settings.bookmarks.remove(i);
+                }
+            }
+            SettingsAction::OpenDataFolder => {
+                if let Some(dir) = self.settings_path.as_ref().and_then(|p| p.parent()) {
+                    let _ = std::fs::create_dir_all(dir);
+                    self.actions
+                        .push(Action::OpenFolderNewTab(dir.to_path_buf()));
+                }
+            }
+        }
+        self.save_settings();
     }
 
     /// Wechselt zur Seite „Suchindex“ oder öffnet sie in einem neuen Tab.
@@ -246,6 +405,9 @@ impl RustyApp {
         for action in std::mem::take(&mut self.actions) {
             match action {
                 Action::OpenIndex => self.open_index(),
+                Action::OpenSettings => self.open_settings(),
+                Action::ToggleBookmark => self.toggle_bookmark(),
+                Action::Settings(a) => self.settings_action(a),
                 Action::Remember(q) => self.remember(&q),
                 Action::NewTab => {
                     self.tabs.push(Tab {
@@ -279,6 +441,7 @@ impl RustyApp {
                 }
                 Action::Select(i) => self.select(i),
                 Action::Navigate(input) => self.navigate(ctx, input),
+                Action::Search(query) => self.search(query),
                 Action::OpenFolder(p) => self.open_folder(ctx, p, false),
                 Action::OpenFolderNewTab(p) => self.open_folder(ctx, p, true),
                 Action::Back => match &mut self.tabs[self.active].kind {
@@ -324,10 +487,10 @@ impl RustyApp {
             if i.consume_key(cmd, egui::Key::R) {
                 self.actions.push(Action::Reload);
             }
-            if i.consume_key(cmd, egui::Key::E) {
-                if let Some(home) = dirs::home_dir() {
-                    self.actions.push(Action::OpenFolderNewTab(home));
-                }
+            if i.consume_key(cmd, egui::Key::E)
+                && let Some(home) = dirs::home_dir()
+            {
+                self.actions.push(Action::OpenFolderNewTab(home));
             }
             if i.consume_key(cmd, egui::Key::OpenBracket) {
                 self.actions.push(Action::Back);
@@ -339,7 +502,25 @@ impl RustyApp {
                 self.actions.push(Action::Up);
             }
             if i.consume_key(cmd | egui::Modifiers::SHIFT, egui::Key::S) {
-                self.sidebar = !self.sidebar;
+                self.settings.sidebar = !self.settings.sidebar;
+            }
+            if i.consume_key(cmd, egui::Key::Comma) {
+                self.actions.push(Action::OpenSettings);
+            }
+            if i.consume_key(cmd, egui::Key::D) {
+                self.actions.push(Action::ToggleBookmark);
+            }
+            if i.consume_key(cmd, egui::Key::Plus) || i.consume_key(cmd, egui::Key::Equals) {
+                self.settings.zoom = (self.settings.zoom + 0.1).min(2.0);
+                self.actions.push(Action::Settings(SettingsAction::Theme));
+            }
+            if i.consume_key(cmd, egui::Key::Minus) {
+                self.settings.zoom = (self.settings.zoom - 0.1).max(0.6);
+                self.actions.push(Action::Settings(SettingsAction::Theme));
+            }
+            if i.consume_key(cmd, egui::Key::Num0) {
+                self.settings.zoom = 1.0;
+                self.actions.push(Action::Settings(SettingsAction::Theme));
             }
         });
     }
@@ -351,7 +532,7 @@ impl RustyApp {
             .size_range(180.0..=320.0)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::SIDEBAR)
+                    .fill(theme::sidebar())
                     .inner_margin(egui::Margin::symmetric(12, 10)),
             )
             .show(ui, |ui| {
@@ -360,28 +541,39 @@ impl RustyApp {
                     ui.set_height(26.0);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if icon_button(ui, icon::SIDEBAR_SIMPLE, true, "Seitenleiste (⌘⇧S)") {
-                            self.sidebar = false;
+                            self.settings.sidebar = false;
                         }
                         drag_area(ui);
                     });
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(icon::GEAR_SIX).size(26.0).color(theme::RUST));
+                    ui.label(
+                        RichText::new(icon::GEAR_SIX)
+                            .size(26.0)
+                            .color(theme::rust()),
+                    );
                     ui.label(RichText::new("Rusty").size(22.0).strong());
                 });
                 ui.add_space(14.0);
 
                 section(ui, "Favoriten");
-                for (glyph, name, url) in [
-                    (icon::CUBE, "Rust", "https://www.rust-lang.org"),
-                    (icon::BOOK_OPEN, "docs.rs", "https://docs.rs"),
-                    (icon::GLOBE, "Servo", "https://servo.org"),
-                    (icon::GITHUB_LOGO, "GitHub", "https://github.com"),
-                ] {
-                    if sidebar_item(ui, glyph, name, false) {
-                        self.actions.push(Action::Navigate(url.to_owned()));
+                let here = self.tabs[self.active].address();
+                for b in &self.settings.bookmarks {
+                    let selected = !here.is_empty() && b.address == here;
+                    if sidebar_item(ui, bookmark_icon(&b.address), &b.title, selected) {
+                        self.actions.push(Action::Navigate(b.address.clone()));
                     }
+                }
+                if self.settings.bookmarks.is_empty() {
+                    ui.label(
+                        RichText::new(theme::keys(&format!(
+                            "{} oder ⌘D merkt eine Seite",
+                            icon::STAR
+                        )))
+                        .small()
+                        .color(theme::text_dim()),
+                    );
                 }
                 ui.add_space(12.0);
                 section(ui, "Suche");
@@ -389,12 +581,12 @@ impl RustyApp {
                 if sidebar_item(ui, icon::DATABASE, "Suchindex", on_index) {
                     self.actions.push(Action::OpenIndex);
                 }
-                if !self.history.is_empty() {
+                if !self.settings.history.is_empty() {
                     ui.add_space(12.0);
                     section(ui, "Letzte Suchen");
-                    for query in self.history.iter().take(5) {
+                    for query in self.settings.history.iter().take(5) {
                         if sidebar_item(ui, icon::CLOCK_COUNTER_CLOCKWISE, query, false) {
-                            self.actions.push(Action::Navigate(query.clone()));
+                            self.actions.push(Action::Search(query.clone()));
                         }
                     }
                 }
@@ -414,27 +606,26 @@ impl RustyApp {
                 section(ui, "Tags");
                 for (color, name) in [
                     (Color32::from_rgb(0xEF, 0x55, 0x50), "Wichtig"),
-                    (theme::AMBER, "Arbeit"),
-                    (theme::GREEN, "Privat"),
-                    (theme::VIOLET, "Design"),
+                    (theme::amber(), "Arbeit"),
+                    (theme::green(), "Privat"),
+                    (theme::violet(), "Design"),
                 ] {
                     tag_item(ui, color, name);
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                     ui.add_space(2.0);
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::GEAR_SIX).color(theme::TEXT_DIM));
-                        ui.label(RichText::new("Einstellungen").color(theme::TEXT_DIM))
-                            .on_hover_text("Kommt in Version 0.3.0");
-                    });
+                    let on_settings = matches!(self.tabs[self.active].kind, TabKind::Settings);
+                    if sidebar_item(ui, icon::SLIDERS_HORIZONTAL, "Einstellungen", on_settings) {
+                        self.actions.push(Action::OpenSettings);
+                    }
                     ui.separator();
                 });
             });
     }
 
     fn tab_bar(&mut self, ui: &mut egui::Ui) {
-        let left = if self.sidebar {
+        let left = if self.settings.sidebar {
             12
         } else {
             theme::TRAFFIC_LIGHT_INSET as i8
@@ -443,7 +634,7 @@ impl RustyApp {
             .exact_size(theme::TABBAR_HEIGHT)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::CHROME)
+                    .fill(theme::chrome())
                     .inner_margin(egui::Margin {
                         left,
                         right: 10,
@@ -453,10 +644,10 @@ impl RustyApp {
             )
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
-                    if !self.sidebar
+                    if !self.settings.sidebar
                         && icon_button(ui, icon::SIDEBAR_SIMPLE, true, "Seitenleiste (⌘⇧S)")
                     {
-                        self.sidebar = true;
+                        self.settings.sidebar = true;
                     }
                     let count = self.tabs.len();
                     let width = ((ui.available_width() - 70.0) / count as f32).clamp(110.0, 260.0);
@@ -479,9 +670,9 @@ impl RustyApp {
             ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
         let painter = ui.painter();
         let fill = if active {
-            Color32::from_rgb(0x3A, 0x36, 0x32)
+            theme::active_tab()
         } else if response.hovered() {
-            Color32::from_rgb(0x2E, 0x2B, 0x28)
+            theme::hover()
         } else {
             Color32::TRANSPARENT
         };
@@ -490,7 +681,7 @@ impl RustyApp {
             painter.rect_stroke(
                 rect,
                 CornerRadius::same(8),
-                Stroke::new(1.0, theme::HAIRLINE),
+                Stroke::new(1.0, theme::hairline()),
                 egui::StrokeKind::Inside,
             );
         }
@@ -501,7 +692,11 @@ impl RustyApp {
             egui::FontId::proportional(15.0),
             glyph_color,
         );
-        let text_color = if active { theme::TEXT } else { theme::TEXT_DIM };
+        let text_color = if active {
+            theme::text()
+        } else {
+            theme::text_dim()
+        };
         let mut job = egui::text::LayoutJob::simple_singleline(
             title,
             egui::FontId::proportional(13.0),
@@ -525,9 +720,9 @@ impl RustyApp {
         );
         if response.hovered() || close_resp.hovered() || active {
             let color = if close_resp.hovered() {
-                theme::RUST
+                theme::rust()
             } else {
-                theme::TEXT_DIM
+                theme::text_dim()
             };
             ui.painter().text(
                 close.center(),
@@ -549,7 +744,7 @@ impl RustyApp {
             .exact_size(theme::TOOLBAR_HEIGHT)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::CHROME)
+                    .fill(theme::chrome())
                     .inner_margin(egui::Margin::symmetric(14, 6)),
             )
             .show(ui, |ui| {
@@ -584,10 +779,35 @@ impl RustyApp {
                     let width = (ui.available_width() - right_icons).max(160.0);
                     self.address_field(ui, width, loading);
 
+                    let address = self.tabs[self.active].address();
+                    let marked = self.settings.is_bookmarked(&address);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        icon_button(ui, icon::DOTS_THREE, true, "Mehr");
-                        icon_button(ui, icon::EXPORT, true, "Teilen (kommt später)");
-                        icon_button(ui, icon::STAR, true, "Lesezeichen (kommt später)");
+                        if icon_button(ui, icon::SLIDERS_HORIZONTAL, true, "Einstellungen (⌘,)") {
+                            self.actions.push(Action::OpenSettings);
+                        }
+                        if icon_button(ui, icon::COPY, !address.is_empty(), "Adresse kopieren") {
+                            ui.ctx().copy_text(address.clone());
+                        }
+                        let (star, hint) = if marked {
+                            (icon::STAR, "Lesezeichen entfernen (⌘D)")
+                        } else {
+                            (icon::STAR, "Lesezeichen setzen (⌘D)")
+                        };
+                        let star = if marked {
+                            RichText::new(star).size(17.0).color(theme::rust())
+                        } else {
+                            RichText::new(star).size(17.0)
+                        };
+                        let button = egui::Button::new(star)
+                            .min_size(egui::vec2(30.0, 28.0))
+                            .frame(false);
+                        if ui
+                            .add_enabled(!address.is_empty(), button)
+                            .on_hover_text(theme::keys(hint))
+                            .clicked()
+                        {
+                            self.actions.push(Action::ToggleBookmark);
+                        }
                     });
                 });
             });
@@ -598,8 +818,8 @@ impl RustyApp {
         ui.painter().rect(
             rect,
             CornerRadius::same(9),
-            theme::FIELD,
-            Stroke::new(1.0, theme::HAIRLINE),
+            theme::field(),
+            Stroke::new(1.0, theme::hairline()),
             egui::StrokeKind::Inside,
         );
         let mut child = ui.new_child(
@@ -609,8 +829,10 @@ impl RustyApp {
         );
         let ui = &mut child;
         let (glyph, color) = match &self.tabs[self.active].kind {
-            TabKind::Web(w) if w.url().scheme() == "https" => (icon::LOCK_SIMPLE, theme::TEXT_DIM),
-            TabKind::Start => (icon::MAGNIFYING_GLASS, theme::TEXT_DIM),
+            TabKind::Web(w) if w.url().scheme() == "https" => {
+                (icon::LOCK_SIMPLE, theme::text_dim())
+            }
+            TabKind::Start => (icon::MAGNIFYING_GLASS, theme::text_dim()),
             _ => self.tabs[self.active].icon(),
         };
         ui.label(RichText::new(glyph).color(color));
@@ -645,7 +867,7 @@ impl RustyApp {
             .exact_size(26.0)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::CHROME)
+                    .fill(theme::chrome())
                     .inner_margin(egui::Margin::symmetric(16, 3)),
             )
             .show(ui, |ui| {
@@ -656,17 +878,17 @@ impl RustyApp {
                         TabKind::Web(_) => "Fertig".to_owned(),
                         TabKind::Search(s) => s.status_text(),
                         TabKind::Index(i) => i.status_text(&self.search),
-                        TabKind::Start => String::new(),
+                        TabKind::Start | TabKind::Settings => String::new(),
                     };
-                    ui.label(RichText::new(text).small().color(theme::TEXT_DIM));
+                    ui.label(RichText::new(text).small().color(theme::text_dim()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(concat!("Rusty ", env!("CARGO_PKG_VERSION"), " · Servo"))
                                 .small()
-                                .color(theme::TEXT_DIM),
+                                .color(theme::text_dim()),
                         );
                         if matches!(self.tabs[self.active].kind, TabKind::Files(_)) {
-                            ui.label(RichText::new("Vorschau").small().color(theme::TEXT_DIM));
+                            ui.label(RichText::new("Vorschau").small().color(theme::text_dim()));
                             key_cap(ui, "Leertaste");
                         }
                     });
@@ -678,7 +900,7 @@ impl RustyApp {
         let actions = &mut self.actions;
         let search = &self.search;
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG))
+            .frame(egui::Frame::new().fill(theme::bg()))
             .show(ui, |ui| match &mut self.tabs[self.active].kind {
                 TabKind::Start => start_page(ui, actions),
                 TabKind::Web(w) => w.show(ui),
@@ -690,6 +912,12 @@ impl RustyApp {
                     None => {}
                 },
                 TabKind::Index(i) => i.show(ui, search),
+                TabKind::Settings => {
+                    let path = self.settings_path.as_deref();
+                    if let Some(a) = settings_page::show(ui, &mut self.settings, path) {
+                        actions.push(Action::Settings(a));
+                    }
+                }
             });
     }
 }
@@ -701,7 +929,13 @@ impl eframe::App for RustyApp {
             engine.spin();
         }
         self.shortcuts(&ctx);
-        if self.sidebar {
+        // Crawler-Meldungen auch für unsichtbare Tabs abholen.
+        for tab in &mut self.tabs {
+            if let TabKind::Index(i) = &mut tab.kind {
+                i.poll();
+            }
+        }
+        if self.settings.sidebar {
             self.sidebar(ui);
         }
         self.tab_bar(ui);
@@ -709,6 +943,22 @@ impl eframe::App for RustyApp {
         self.status_bar(ui);
         self.content(ui);
         self.run_actions(&ctx);
+        self.autosave_session();
+
+        // Mit RUSTY_TIMING=1 meldet Rusty, wie lange der Start gedauert hat.
+        if let Some(started) = self.started.take()
+            && std::env::var_os("RUSTY_TIMING").is_some()
+        {
+            eprintln!(
+                "Rusty: erstes Bild nach {} ms (Servo {})",
+                started.elapsed().as_millis(),
+                if self.engine.is_some() {
+                    "gestartet"
+                } else {
+                    "noch nicht gestartet"
+                }
+            );
+        }
 
         // Titel des Fensters folgt dem aktiven Tab.
         let title = format!("{} – Rusty", self.tabs[self.active].title());
@@ -716,6 +966,7 @@ impl eframe::App for RustyApp {
     }
 
     fn on_exit(&mut self) {
+        self.save_settings();
         // Web-Ansichten vor der Engine freigeben.
         self.tabs.clear();
         self.engine.take();
@@ -744,17 +995,17 @@ pub(crate) fn icon_button(ui: &mut egui::Ui, glyph: &str, enabled: bool, hint: &
         .min_size(egui::vec2(30.0, 28.0))
         .frame(false);
     ui.add_enabled(enabled, button)
-        .on_hover_text(hint)
+        .on_hover_text(theme::keys(hint))
         .clicked()
 }
 
 fn key_cap(ui: &mut egui::Ui, text: &str) {
     egui::Frame::new()
-        .stroke(Stroke::new(1.0, theme::HAIRLINE))
+        .stroke(Stroke::new(1.0, theme::hairline()))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(egui::Margin::symmetric(5, 0))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).small().color(theme::TEXT_DIM));
+            ui.label(RichText::new(text).small().color(theme::text_dim()));
         });
 }
 
@@ -764,18 +1015,37 @@ fn section(ui: &mut egui::Ui, title: &str) {
         RichText::new(title)
             .size(12.0)
             .strong()
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
     );
     ui.add_space(2.0);
+}
+
+/// Passendes Symbol für ein Lesezeichen.
+fn bookmark_icon(address: &str) -> &'static str {
+    if address.contains("github.com") {
+        icon::GITHUB_LOGO
+    } else if address.contains("rust-lang.org") {
+        icon::CUBE
+    } else if address.contains("docs.rs") {
+        icon::BOOK_OPEN
+    } else if web::is_local_path(address) {
+        icon::FOLDER_SIMPLE
+    } else if address.starts_with("rusty:") {
+        icon::GEAR_SIX
+    } else if web::parse_address(address).is_some() {
+        icon::GLOBE
+    } else {
+        icon::MAGNIFYING_GLASS
+    }
 }
 
 fn sidebar_item(ui: &mut egui::Ui, glyph: &str, name: &str, selected: bool) -> bool {
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
     let fill = if selected {
-        theme::RUST.gamma_multiply(0.22)
+        theme::rust().gamma_multiply(0.22)
     } else if response.hovered() {
-        Color32::from_rgb(0x2E, 0x2B, 0x28)
+        theme::hover()
     } else {
         Color32::TRANSPARENT
     };
@@ -785,14 +1055,18 @@ fn sidebar_item(ui: &mut egui::Ui, glyph: &str, name: &str, selected: bool) -> b
         egui::Align2::LEFT_CENTER,
         glyph,
         egui::FontId::proportional(16.0),
-        theme::RUST,
+        theme::rust(),
     );
     ui.painter().text(
         rect.left_center() + egui::vec2(36.0, 0.0),
         egui::Align2::LEFT_CENTER,
         name,
         egui::FontId::proportional(14.0),
-        if selected { theme::RUST } else { theme::TEXT },
+        if selected {
+            theme::rust()
+        } else {
+            theme::text()
+        },
     );
     response.clicked()
 }
@@ -807,18 +1081,22 @@ fn tag_item(ui: &mut egui::Ui, color: Color32, name: &str) {
         egui::Align2::LEFT_CENTER,
         name,
         egui::FontId::proportional(14.0),
-        theme::TEXT,
+        theme::text(),
     );
 }
 
 fn start_page(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
     ui.vertical_centered(|ui| {
         ui.add_space((ui.available_height() * 0.2).max(24.0));
-        ui.label(RichText::new(icon::GEAR_SIX).size(64.0).color(theme::RUST));
+        ui.label(
+            RichText::new(icon::GEAR_SIX)
+                .size(64.0)
+                .color(theme::rust()),
+        );
         ui.label(RichText::new("Rusty").size(36.0).strong());
         ui.label(
             RichText::new("Browser, Dateien und eigene Suche in einem Fenster")
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
         );
         ui.add_space(24.0);
 
@@ -856,14 +1134,14 @@ fn start_page(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                 let (rect, response) =
                     ui.allocate_exact_size(egui::vec2(tile_w, 84.0), egui::Sense::click());
                 let fill = if response.hovered() {
-                    Color32::from_rgb(0x30, 0x2C, 0x29)
+                    theme::hover()
                 } else {
-                    theme::CHROME
+                    theme::chrome()
                 };
                 let stroke = if response.hovered() {
-                    theme::RUST_DEEP
+                    theme::rust_deep()
                 } else {
-                    theme::HAIRLINE
+                    theme::hairline()
                 };
                 ui.painter().rect(
                     rect,
@@ -877,14 +1155,14 @@ fn start_page(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
                     egui::Align2::CENTER_CENTER,
                     glyph,
                     egui::FontId::proportional(24.0),
-                    theme::RUST,
+                    theme::rust(),
                 );
                 ui.painter().text(
                     rect.center() + egui::vec2(0.0, 18.0),
                     egui::Align2::CENTER_CENTER,
                     label,
                     egui::FontId::proportional(13.0),
-                    theme::TEXT,
+                    theme::text(),
                 );
                 if response.clicked() {
                     actions.push(Action::Navigate(target.to_owned()));
@@ -899,10 +1177,10 @@ fn expand_home(input: &str) -> PathBuf {
     if input == "~" {
         return dirs::home_dir().unwrap_or_default();
     }
-    if let Some(rest) = input.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
+    if let Some(rest) = input.strip_prefix("~/")
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
     }
     PathBuf::from(input)
 }

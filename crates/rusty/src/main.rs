@@ -7,12 +7,15 @@ mod explorer;
 mod git;
 mod local_files;
 mod search;
+mod settings;
+mod settings_page;
 mod theme;
 mod web;
 
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    let started = std::time::Instant::now();
     rustls::crypto::aws_lc_rs::default_provider()
         .install_default()
         .expect("Krypto-Provider konnte nicht installiert werden");
@@ -39,6 +42,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Rusty",
         options,
-        Box::new(|cc| Ok(Box::new(app::RustyApp::new(cc, open)))),
+        Box::new(|cc| Ok(Box::new(app::RustyApp::new(cc, open, started)))),
     )
 }

@@ -386,10 +386,10 @@ pub fn parse_address(input: &str) -> Option<Url> {
     if is_local_path(input) {
         return None;
     }
-    if let Ok(url) = Url::parse(input) {
-        if matches!(url.scheme(), "http" | "https" | "file" | "data" | "about") {
-            return Some(url);
-        }
+    if let Ok(url) = Url::parse(input)
+        && matches!(url.scheme(), "http" | "https" | "file" | "data" | "about")
+    {
+        return Some(url);
     }
     // Host ist alles bis zum ersten "/", ohne Port.
     let host = input.split(['/', '?', '#']).next().unwrap_or_default();

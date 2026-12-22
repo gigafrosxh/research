@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.2.0, mit eigener Suchmaschine.** Vieles ist noch einfach gehalten.
+> Status: **0.3.0, mit Einstellungen, hellem Design und Lesezeichen.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -23,6 +23,15 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
   Seitenwechsel und einem Reiter **Dateien** für die Suche im Benutzerordner.
   Den Crawler steuerst du auf der Seite **Suchindex** (`rusty:index`).
   Es werden keine Suchanfragen an fremde Dienste geschickt.
+- **Einstellungen** (ab 0.3.0, `rusty:settings` oder ⌘,): Dunkel, Hell oder wie das
+  System, Akzentfarben Rost, Kupfer, Ferris und Patina, Zoom der Oberfläche,
+  Startverhalten, versteckte Dateien, Suchverlauf
+- **Lesezeichen** mit dem Stern oder ⌘D; sie erscheinen als Favoriten in der Seitenleiste
+- **Sitzung**: Rusty merkt sich die offenen Tabs und öffnet sie beim nächsten Start wieder.
+  Einstellungen, Verlauf und Lesezeichen liegen in
+  `~/Library/Application Support/Rusty/settings.json` (Windows: `%APPDATA%\Rusty`)
+- Servo startet erst, wenn die erste Webseite geöffnet wird. So ist Rusty schnell
+  da, wenn du nur Dateien oder die Suche brauchst
 
 ## Tastenkürzel
 
@@ -35,6 +44,9 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 | ⌘E | Neuer Datei-Tab im Benutzerordner |
 | ⌘[ / ⌘] | Zurück / Vor |
 | ⌘⇧S | Seitenleiste ein/aus |
+| ⌘, | Einstellungen |
+| ⌘D | Lesezeichen setzen/entfernen |
+| ⌘+ / ⌘− / ⌘0 | Zoom größer / kleiner / 100 % |
 | Leertaste | Vorschau im Datei-Explorer |
 
 ## Starten
@@ -65,13 +77,20 @@ cargo run -p rusty-search --bin rusty-crawl -- search ownership borrowing
 cargo run -p rusty-search --bin rusty-crawl -- stats
 ```
 
+### Tempo messen
+
+```sh
+RUSTY_TIMING=1 cargo run --release -p rusty          # Zeit bis zum ersten Bild
+cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
+```
+
 ## Fahrplan
 
 | Version | Inhalt |
 | --- | --- |
 | 0.1.0 | Prototyp: Fenster, Tabs, Servo, Datei-Explorer, Release-Builds |
 | 0.2.0 | Eigene Suchmaschine: Crawler, lokaler Index, Suche in der Adressleiste |
-| 0.3.0 | Tempo messen und verbessern, Themes und Einstellungen |
+| 0.3.0 | Einstellungen, helles Design, Akzentfarben, Lesezeichen, Sitzung, Tempo-Messung |
 | 0.4.0 | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
