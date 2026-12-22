@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.16.1, mit Bildschirmfotos, geteilter Ansicht, Code- und Markdown-Vorschau, Tracker-Blocker, Downloads, Datei-Uploads und Seitenzoom pro Website.** Vieles ist noch einfach gehalten.
+> Status: **0.16.2, mit Bildschirmfotos, geteilter Ansicht, Code- und Markdown-Vorschau, Tracker-Blocker, Downloads, Datei-Uploads und Seitenzoom pro Website.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -25,7 +25,7 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 - **Tabs** lassen sich per Ziehen umsortieren; ⌘⇧T holt geschlossene Tabs zurück
 - **Dateien hochladen** (ab 0.11.0) über eine eigene Dateiauswahl im Stil des Explorers, mit `accept`-Filter und Mehrfachauswahl
 - **Seitenzoom pro Website** (ab 0.11.0, ⌘+/⌘−/⌘0 im Web-Tab), wird pro Host gemerkt
-- **Downloads** (ab 0.12.0): Ein Klick auf einen Link mit `download`-Attribut oder auf eine Datei wie `.zip` oder `.dmg` lädt sie in den Download-Ordner, ebenso „Link herunterladen“/„Bild speichern“ im Kontextmenü. Fortschritt und Liste in der Symbolleiste, „Im Explorer zeigen“. Downloads, die eine Seite ohne echten Klick anstößt (Skript, Frame, Weiterleitung), mehr als drei Klick-Downloads in zehn Sekunden und Ziele im lokalen Netz warten auf „Speichern“. Kommt unter einer Datei-Adresse eine Webseite, erscheint sie im Tab, der sie wollte. Ob ein echter Klick vorlag, prüft Rusty selbst, nicht ein Skript in der Seite; je Seite warten höchstens fünf Rückfragen. Unter macOS bekommen geladene Dateien das Quarantäne-Merkmal. Noch ohne Cookies der Seite, Downloads hinter einer Anmeldung gehen daher noch nicht
+- **Downloads** (ab 0.12.0): Ein Klick auf einen Link mit `download`-Attribut oder auf eine Datei wie `.zip` oder `.dmg` lädt sie in den Download-Ordner, ebenso „Link herunterladen“/„Bild speichern“ im Kontextmenü. Fortschritt und Liste in der Symbolleiste, „Im Explorer zeigen“. Downloads, die eine Seite ohne echten Klick anstößt (Skript, Frame, Weiterleitung), mehr als drei Klick-Downloads in zehn Sekunden und Ziele im lokalen Netz warten auf „Speichern“. Kommt unter einer Datei-Adresse eine Webseite, erscheint sie im Tab, der sie wollte. Ob ein echter Klick vorlag, prüft Rusty selbst, nicht ein Skript in der Seite; je Seite warten höchstens fünf Rückfragen. Unter macOS bekommen geladene Dateien das Quarantäne-Merkmal. Noch ohne Cookies der Seite, Downloads hinter einer Anmeldung gehen daher noch nicht. Ebenso werden Formulare (POST), deren Ziel wie eine Datei aussieht, als normaler Abruf geladen, weil Servo die Methode einer Navigation nicht verrät
 - **Tracker-Blocker** (ab 0.13.0): blockiert Anfragen an bekannte Analyse- und Werbedienste, nie die besuchte Website selbst oder deren eigene Domains (Public-Suffix-Liste, dazu bekannte Paare wie facebook.com/fbcdn.net). Das Schild in der Symbolleiste zeigt, was blockiert wurde, und setzt Ausnahmen pro Website. Eigene Domains kommen in `blocklist.txt` im Konfigurationsordner (eine pro Zeile oder Hosts-Format); abschalten lässt er sich in den Einstellungen
 - **Web-Steuerelemente** (ab 0.10.0): `alert`/`confirm`/`prompt` als Dialog, Auswahllisten und Farbwähler, deutsches Kontextmenü, `target=_blank` und `window.open` öffnen neue Tabs, Mauszeiger und Link-Adresse in der Statusleiste
 - **Startseite** (ab 0.9.0) mit meistbesuchten Seiten aus dem Verlauf und zuletzt geöffneten Ordnern
@@ -153,6 +153,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.15.0 | Geteilte Ansicht: zwei Tabs nebeneinander |
 | 0.16.0 | Bildschirmfoto der Seite, Adresse kopieren |
 | 0.16.1 | Review-Funde: Markdown-Vorschau stabil, Eingaben nur an die aktive Hälfte, keine Klicks durch Popups |
+| 0.16.2 | Parallele Downloads planen den Platz gemeinsam, längerer Lese-Timeout |
 | später | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
