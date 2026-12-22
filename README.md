@@ -55,7 +55,10 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 - **Einstellungen** (ab 0.3.0, `rusty:settings` oder ⌘,): Dunkel, Hell oder wie das
   System, Akzentfarben Rost, Kupfer, Ferris und Patina, Zoom der Oberfläche,
   Startverhalten, versteckte Dateien, Suchverlauf
-- **Lesezeichen** mit dem Stern oder ⌘D; sie erscheinen als Favoriten in der Seitenleiste
+- **Lesezeichen** mit dem Stern oder ⌘D; die ersten zwölf erscheinen als Favoriten in der Seitenleiste
+- **Lesezeichen verwalten** (ab 0.17.0, `rusty:bookmarks` oder ⌥⌘B): suchen, umbenennen, Adresse ändern,
+  sortieren, löschen; **Import** der HTML-Datei aus Safari, Chrome, Firefox oder Edge (ohne Duplikate)
+  und **Export** als HTML in den Download-Ordner
 - **Sitzung**: Rusty merkt sich die offenen Tabs und öffnet sie beim nächsten Start wieder.
   Einstellungen, Verlauf und Lesezeichen liegen in
   `~/Library/Application Support/Rusty/settings.json` (Windows: `%APPDATA%\Rusty`)
@@ -75,6 +78,7 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 | ⌘⇧S | Seitenleiste ein/aus |
 | ⌘, | Einstellungen |
 | ⌘D | Lesezeichen setzen/entfernen |
+| ⌥⌘B | Lesezeichen verwalten |
 | ⌘Y | Verlauf |
 | ⌘K | Befehlspalette |
 | ⌘1 … ⌘8, ⌘9 | Zu Tab 1 bis 8, zum letzten Tab |
@@ -154,6 +158,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.16.0 | Bildschirmfoto der Seite, Adresse kopieren |
 | 0.16.1 | Review-Funde: Markdown-Vorschau stabil, Eingaben nur an die aktive Hälfte, keine Klicks durch Popups |
 | 0.16.2 | Parallele Downloads planen den Platz gemeinsam, längerer Lese-Timeout |
+| 0.17.0 | Lesezeichen verwalten, importieren (Safari/Chrome/Firefox/Edge) und exportieren |
 | später | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
