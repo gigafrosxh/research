@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.6.0, mit Rasteransicht, angehefteten Tabs und site:-Suche.** Vieles ist noch einfach gehalten.
+> Status: **0.6.1, mit Rasteransicht, angehefteten Tabs und site:-Suche.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -120,6 +120,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.5.0 | Befehlspalette, Tabs, Mehrfachauswahl, Bildvorschau |
 | 0.5.1 | Speichern im Hintergrund, ruhigerer Verlauf, Index aufräumen |
 | 0.6.0 | Rasteransicht, angeheftete Tabs, site:-Filter, Umbenennen ohne Ersetzen |
+| 0.6.1 | Review-Funde: Schutz vor DNS-Rebinding, Miniaturen, Vorschau, site:-Normalisierung |
 | 0.7.0 | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).

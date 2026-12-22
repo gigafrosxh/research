@@ -56,27 +56,29 @@ pub fn validate_name(name: &str) -> Result<&str, String> {
 
 /// Findet einen freien Namen in `dir`: `Name`, `Name 2`, `Name 3`, …
 /// Bei Dateien bleibt die Endung hinten: `Bericht 2.pdf`.
-pub fn unique_path(dir: &Path, name: &str) -> PathBuf {
+/// Nimmt den Namen als `OsStr`, damit Namen mit ungültigem UTF-8 beim
+/// Kopieren erhalten bleiben statt Ersatzzeichen zu bekommen.
+pub fn unique_path(dir: &Path, name: impl AsRef<std::ffi::OsStr>) -> PathBuf {
+    let name = Path::new(name.as_ref());
     let first = dir.join(name);
-    if !first.exists() && first.symlink_metadata().is_err() {
+    if first.symlink_metadata().is_err() {
         return first;
     }
-    let (stem, ext) = split_ext(name);
+    // Endung abtrennen, aber nicht bei versteckten Dateien wie `.zshrc`.
+    let stem = name.file_stem().unwrap_or(name.as_os_str());
+    let ext = name.extension();
     (2..)
-        .map(|n| match ext {
-            Some(ext) => dir.join(format!("{stem} {n}.{ext}")),
-            None => dir.join(format!("{stem} {n}")),
+        .map(|n| {
+            let mut candidate = stem.to_os_string();
+            candidate.push(format!(" {n}"));
+            if let Some(ext) = ext {
+                candidate.push(".");
+                candidate.push(ext);
+            }
+            dir.join(candidate)
         })
         .find(|p| p.symlink_metadata().is_err())
         .expect("unendlich viele Kandidaten")
-}
-
-/// Trennt die Endung ab, aber nicht bei versteckten Dateien wie `.zshrc`.
-fn split_ext(name: &str) -> (&str, Option<&str>) {
-    match name.rfind('.') {
-        Some(i) if i > 0 && i + 1 < name.len() => (&name[..i], Some(&name[i + 1..])),
-        _ => (name, None),
-    }
 }
 
 /// Legt in `dir` einen neuen Ordner „Neuer Ordner“ (mit freier Nummer) an.
@@ -168,11 +170,11 @@ fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
 pub fn paste(sources: &[PathBuf], dest_dir: &Path, cut: bool) -> Result<Vec<PathBuf>, String> {
     let mut done = Vec::new();
     for src in sources {
-        let name = src
+        let os_name = src
             .file_name()
-            .ok_or_else(|| format!("{}: kein Dateiname", src.display()))?
-            .to_string_lossy()
-            .into_owned();
+            .ok_or_else(|| format!("{}: kein Dateiname", src.display()))?;
+        // Nur für Meldungen; der echte Name bleibt Byte für Byte erhalten.
+        let name = os_name.to_string_lossy().into_owned();
         if src.is_dir() && inside(dest_dir, src) {
             return Err(format!(
                 "„{name}“ kann nicht in sich selbst eingefügt werden"
@@ -188,7 +190,7 @@ pub fn paste(sources: &[PathBuf], dest_dir: &Path, cut: bool) -> Result<Vec<Path
         // gelöscht wird dabei nie etwas Fremdes.
         let mut attempt = 0;
         let target = loop {
-            let target = unique_path(dest_dir, &name);
+            let target = unique_path(dest_dir, os_name);
             let result = if cut {
                 move_path(src, &target)
             } else {
@@ -518,6 +520,24 @@ mod tests {
         fs::hard_link(dir.join("a.txt"), dir.join("b.txt")).unwrap();
         assert!(rename(&dir.join("a.txt"), "b.txt").is_err());
         assert!(dir.join("a.txt").exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Linux erlaubt beliebige Bytes in Namen (macOS nicht).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn invalid_utf8_names_survive_paste() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = temp("utf8");
+        let name = std::ffi::OsStr::from_bytes(b"bild\xff.txt");
+        fs::create_dir_all(dir.join("a")).unwrap();
+        fs::create_dir_all(dir.join("b")).unwrap();
+        fs::write(dir.join("a").join(name), "x").unwrap();
+        fs::write(dir.join("b").join(name), "y").unwrap();
+        let done = paste(&[dir.join("a").join(name)], &dir.join("b"), false).unwrap();
+        use std::os::unix::ffi::OsStringExt;
+        let expected = std::ffi::OsString::from_vec(b"bild\xff 2.txt".to_vec());
+        assert_eq!(done, [dir.join("b").join(&expected)]);
         fs::remove_dir_all(&dir).unwrap();
     }
 
