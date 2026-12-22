@@ -79,6 +79,9 @@ pub struct ExplorerTab {
     history: Vec<PathBuf>,
     future: Vec<PathBuf>,
     preview: Option<Preview>,
+    /// Tastatur auswerten? In der geteilten Ansicht nur die aktive Hälfte,
+    /// sonst löschte Entf in beiden Explorern.
+    pub keyboard: bool,
     /// Zähler der Vorschau-Aufträge dieses Tabs; nur der neueste wird
     /// fertig gelesen. Pro Tab, damit eine Vorschau in einem anderen Tab
     /// diese nicht abbricht.
@@ -281,6 +284,7 @@ impl ExplorerTab {
             history: Vec::new(),
             future: Vec::new(),
             preview: None,
+            keyboard: true,
             preview_generation: std::sync::Arc::new(AtomicU64::new(0)),
             renaming: None,
             op: None,
@@ -954,7 +958,7 @@ impl ExplorerTab {
         // Tastatur: Pfeile wählen, Enter öffnet, Leertaste zeigt Vorschau.
         // Nicht in der Unterordner-Suche: Dort gilt eine eigene Auswahl, und
         // Löschen oder Umbenennen träfe sonst die alte Auswahl im Ordner.
-        if !ctx.egui_wants_keyboard_input() && !self.deep_active() {
+        if self.keyboard && !ctx.egui_wants_keyboard_input() && !self.deep_active() {
             ui.input(|i| {
                 let current = self.selected_index(&visible);
                 let mut next = None;

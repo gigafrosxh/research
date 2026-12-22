@@ -96,6 +96,50 @@ const BUILTIN: &[&str] = &[
 ];
 
 /// So viele Einträge liest Rusty höchstens aus `blocklist.txt`.
+/// Liest eine Blockliste zeilenweise: höchstens [`USER_LIMIT`] Domains,
+/// höchstens [`LINE_LIMIT`] Bytes je Zeile im Speicher. Zu lange Zeilen
+/// und Zeilen, die kein UTF-8 sind, werden übersprungen.
+fn read_list(mut reader: impl std::io::BufRead) -> Vec<String> {
+    use std::io::{BufRead, Read};
+    let mut out = Vec::new();
+    let mut buf = Vec::new();
+    while out.len() < USER_LIMIT {
+        buf.clear();
+        let Ok(n) = (&mut reader)
+            .take(LINE_LIMIT as u64)
+            .read_until(b'\n', &mut buf)
+        else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if n == LINE_LIMIT && !buf.ends_with(b"\n") {
+            // Rest der zu langen Zeile überspringen.
+            let mut rest = Vec::new();
+            loop {
+                rest.clear();
+                match (&mut reader)
+                    .take(LINE_LIMIT as u64)
+                    .read_until(b'\n', &mut rest)
+                {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if rest.ends_with(b"\n") => break,
+                    Ok(_) => {}
+                }
+            }
+            continue;
+        }
+        if let Ok(line) = std::str::from_utf8(&buf) {
+            out.extend(parse_list(line));
+        }
+    }
+    out.truncate(USER_LIMIT);
+    out
+}
+
+/// Längste Zeile der eigenen Liste, die gelesen wird.
+const LINE_LIMIT: usize = 4096;
 const USER_LIMIT: usize = 200_000;
 
 pub struct Blocker {
@@ -114,18 +158,7 @@ impl Blocker {
         if let Some(path) = user_list_path()
             && let Ok(file) = std::fs::File::open(&path)
         {
-            use std::io::BufRead;
-            let mut added = 0;
-            for line in std::io::BufReader::new(file).lines() {
-                let Ok(line) = line else { break };
-                for domain in parse_list(&line) {
-                    domains.insert(domain);
-                    added += 1;
-                }
-                if added >= USER_LIMIT {
-                    break;
-                }
-            }
+            domains.extend(read_list(std::io::BufReader::new(file)));
         }
         Self {
             enabled,
@@ -512,5 +545,14 @@ mod tests {
     fn eingebaute_liste_ist_gueltig() {
         let joined = BUILTIN.join("\n");
         assert_eq!(parse_list(&joined).len(), BUILTIN.len());
+    }
+
+    #[test]
+    fn eigene_liste_robust_lesen() {
+        let mut data = b"a.example\n".to_vec();
+        data.extend(std::iter::repeat_n(b'x', LINE_LIMIT * 3));
+        data.extend(b"\nb.example\n\xff\xfe kaputt\nc.example");
+        let list = read_list(std::io::Cursor::new(data));
+        assert_eq!(list, ["a.example", "b.example", "c.example"]);
     }
 }

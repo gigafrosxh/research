@@ -43,6 +43,8 @@ pub struct Lang {
     markup: bool,
     /// Schlüssel vor `:` oder `=` färben (TOML, YAML, INI).
     keys: bool,
+    /// `"""…"""` und `'''…'''` als mehrzeilige Zeichenketten (Python).
+    triple_quotes: bool,
 }
 
 const RUST: Lang = Lang {
@@ -65,6 +67,7 @@ const RUST: Lang = Lang {
     rust_like: true,
     markup: false,
     keys: false,
+    triple_quotes: false,
 };
 
 const C_LIKE_KEYWORDS: &[&str] = &[
@@ -150,6 +153,7 @@ const JAVA: Lang = Lang {
     rust_like: false,
     markup: false,
     keys: false,
+    triple_quotes: false,
 };
 
 const C: Lang = Lang {
@@ -359,9 +363,11 @@ const PYTHON: Lang = Lang {
     rust_like: false,
     markup: false,
     keys: false,
+    triple_quotes: true,
 };
 
 const SHELL: Lang = Lang {
+    triple_quotes: false,
     name: "Shell",
     keywords: &[
         "case", "do", "done", "echo", "elif", "else", "end", "esac", "exit", "export", "fi", "for",
@@ -385,6 +391,7 @@ const TOML: Lang = Lang {
     rust_like: false,
     markup: false,
     keys: true,
+    triple_quotes: false,
 };
 
 const YAML: Lang = Lang {
@@ -414,6 +421,7 @@ const CSS: Lang = Lang {
     rust_like: false,
     markup: false,
     keys: false,
+    triple_quotes: false,
 };
 
 const MARKUP: Lang = Lang {
@@ -428,6 +436,7 @@ const MARKUP: Lang = Lang {
     rust_like: false,
     markup: true,
     keys: false,
+    triple_quotes: false,
 };
 
 /// Sprache nach Dateiname oder Endung.
@@ -498,9 +507,13 @@ pub fn tokens(text: &str, lang: &Lang) -> Vec<(Range<usize>, Kind)> {
         if let Some((open, close)) = lang.block_comment
             && rest.starts_with(open)
         {
-            let end = rest[open.len()..]
-                .find(close)
-                .map_or(text.len(), |n| i + open.len() + n + close.len());
+            let end = if lang.rust_like {
+                nested_comment_end(rest).map_or(text.len(), |n| i + n)
+            } else {
+                rest[open.len()..]
+                    .find(close)
+                    .map_or(text.len(), |n| i + open.len() + n + close.len())
+            };
             push(i..end, Kind::Comment);
             i = end;
             continue;
@@ -533,6 +546,24 @@ pub fn tokens(text: &str, lang: &Lang) -> Vec<(Range<usize>, Kind)> {
             };
             push(i..end, kind);
             i = end;
+            continue;
+        }
+        // Rohe Zeichenketten in Rust: r"…", r#"…"#, br"…".
+        if lang.rust_like
+            && let Some(n) = raw_string_end(rest)
+        {
+            push(i..i + n, Kind::String);
+            i += n;
+            line_start = false;
+            continue;
+        }
+        if lang.triple_quotes
+            && let Some(q) = ["\"\"\"", "'''"].into_iter().find(|q| rest.starts_with(*q))
+        {
+            let end = rest[3..].find(q).map_or(text.len(), |n| i + 3 + n + 3);
+            push(i..end, Kind::String);
+            i = end;
+            line_start = false;
             continue;
         }
         if lang.quotes.contains(&c) {
@@ -573,7 +604,11 @@ pub fn tokens(text: &str, lang: &Lang) -> Vec<(Range<usize>, Kind)> {
             let kind =
                 if lang.keys && line_start && (after.starts_with('=') || after.starts_with(':')) {
                     Kind::Type
-                } else if lang.rust_like && after.starts_with('!') && !after.starts_with("!=") {
+                } else if lang.rust_like
+                    && rest[n..].starts_with('!')
+                    && !rest[n..].starts_with("!=")
+                    && !lang.keywords.contains(&word)
+                {
                     Kind::Meta
                 } else if lang.keywords.contains(&word) {
                     Kind::Keyword
@@ -599,6 +634,42 @@ pub fn tokens(text: &str, lang: &Lang) -> Vec<(Range<usize>, Kind)> {
         line_start = false;
     }
     out
+}
+
+/// Ende eines verschachtelten Rust-Kommentars `/* /* */ */`.
+fn nested_comment_end(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i + 1 < bytes.len() {
+        match (bytes[i], bytes[i + 1]) {
+            (b'/', b'*') => {
+                depth += 1;
+                i += 2;
+            }
+            (b'*', b'/') => {
+                depth -= 1;
+                i += 2;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Länge einer rohen Rust-Zeichenkette ab `r`/`br`, sonst `None`.
+fn raw_string_end(s: &str) -> Option<usize> {
+    let body = s.strip_prefix("br").or_else(|| s.strip_prefix('r'))?;
+    let hashes = body.bytes().take_while(|b| *b == b'#').count();
+    let rest = body[hashes..].strip_prefix('"')?;
+    let close = format!("\"{}", "#".repeat(hashes));
+    let prefix = s.len() - rest.len();
+    Some(
+        rest.find(&close)
+            .map_or(s.len(), |n| prefix + n + close.len()),
+    )
 }
 
 /// Länge eines Bezeichners in Bytes.
@@ -750,13 +821,26 @@ pub fn markdown_blocks(text: &str) -> Vec<Block> {
     };
     while let Some(line) = lines.next() {
         let trimmed = line.trim_start();
-        let indent = line.len() - trimmed.len();
-        if let Some(fence) = ["```", "~~~"].into_iter().find(|f| trimmed.starts_with(*f)) {
+        // Nur ASCII-Leerzeichen und Tabs zählen als Einrückung; andere
+        // Leerzeichen (geschützt, CJK) sind mehrere Bytes lang.
+        let indent = line
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .map(|b| if b == b'\t' { 4 } else { 1 })
+            .sum::<usize>();
+        if let Some((fence_char, fence_len)) = fence(trimmed) {
             flush(&mut para, &mut blocks);
-            let lang = trimmed[3..].trim().to_owned();
+            let lang = trimmed[fence_len..].trim().to_owned();
             let mut code = String::new();
             for l in lines.by_ref() {
-                if l.trim_start().starts_with(fence) {
+                // Schließt nur ein Zaun aus demselben Zeichen, mindestens
+                // so lang wie der öffnende, ohne Text dahinter.
+                if fence(l.trim_start()).is_some_and(|(c, n)| c == fence_char && n >= fence_len)
+                    && l.trim_start()
+                        .trim_start_matches(fence_char)
+                        .trim()
+                        .is_empty()
+                {
                     break;
                 }
                 code.push_str(l);
@@ -768,10 +852,7 @@ pub fn markdown_blocks(text: &str) -> Vec<Block> {
             flush(&mut para, &mut blocks);
         } else if let Some(level) = heading_level(trimmed) {
             flush(&mut para, &mut blocks);
-            let text = trimmed[level as usize..]
-                .trim()
-                .trim_end_matches('#')
-                .trim();
+            let text = closing_hashes(trimmed[level as usize..].trim());
             blocks.push(Block::Heading(level, text.to_owned()));
         } else if is_rule(trimmed) {
             flush(&mut para, &mut blocks);
@@ -792,10 +873,13 @@ pub fn markdown_blocks(text: &str) -> Vec<Block> {
             let level = lines.next().and_then(setext).unwrap_or(1);
             blocks.push(Block::Heading(level, trimmed.trim().to_owned()));
         } else if indent >= 4 && para.is_empty() {
-            let mut code = line[4.min(line.len())..].to_owned();
-            while let Some(next) = lines.peek().filter(|l| l.starts_with("    ")) {
+            let mut code = strip_code_indent(line).to_owned();
+            while let Some(next) = lines
+                .peek()
+                .filter(|l| l.starts_with("    ") || l.starts_with('\t'))
+            {
                 code.push('\n');
-                code.push_str(&next[4..]);
+                code.push_str(strip_code_indent(next));
                 lines.next();
             }
             blocks.push(Block::Code(String::new(), code));
@@ -808,6 +892,34 @@ pub fn markdown_blocks(text: &str) -> Vec<Block> {
     }
     flush(&mut para, &mut blocks);
     blocks
+}
+
+/// Zaun eines Codeblocks: Zeichen und Länge (mindestens drei).
+fn fence(line: &str) -> Option<(char, usize)> {
+    let c = line.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let n = line.bytes().take_while(|b| *b == c as u8).count();
+    (n >= 3).then_some((c, n))
+}
+
+/// Entfernt vier Leerzeichen oder einen Tab am Zeilenanfang (beides ASCII,
+/// also immer an einer Zeichengrenze).
+fn strip_code_indent(line: &str) -> &str {
+    line.strip_prefix("    ")
+        .or_else(|| line.strip_prefix('\t'))
+        .unwrap_or(line)
+}
+
+/// Schließende `#` einer Überschrift entfernen, aber nur, wenn davor ein
+/// Leerzeichen steht: „C#“ bleibt „C#“.
+fn closing_hashes(text: &str) -> &str {
+    let without = text.trim_end_matches('#');
+    if without.len() == text.len() {
+        text
+    } else if without.is_empty() || without.ends_with([' ', '\t']) {
+        without.trim_end()
+    } else {
+        text
+    }
 }
 
 fn heading_level(line: &str) -> Option<u8> {
@@ -905,7 +1017,7 @@ pub fn inline_job(text: &str, size: f32, base: Color32, strong: bool) -> LayoutJ
             buf.push(next);
             rest = &rest[1 + next.len_utf8()..];
         } else if c == '`' {
-            match rest[1..].find('`') {
+            match window(&rest[1..], CODE_SPAN_MAX).find('`') {
                 Some(n) => {
                     flush(&mut job, &mut buf, fmt(bold, italic, strike, false));
                     buf.push_str(&rest[1..1 + n]);
@@ -960,11 +1072,26 @@ fn emphasis_ok(text: &str, rest: &str, c: char) -> bool {
 }
 
 /// `[Text](Adresse)` oder `![Alt](Bild)`: gibt Text und verbrauchte Länge.
+/// Sucht nur in einem begrenzten Fenster: Sonst kosten viele `[` ohne
+/// Gegenstück quadratisch viel Zeit.
 fn link(s: &str) -> Option<(&str, usize)> {
     let start = if s.starts_with("![") { 2 } else { 1 };
-    let close = s[start..].find("](")? + start;
-    let end = s[close + 2..].find(')')? + close + 2;
+    let close = window(&s[start..], LINK_TEXT_MAX).find("](")? + start;
+    let end = window(&s[close + 2..], LINK_URL_MAX).find(')')? + close + 2;
     Some((&s[start..close], end + 1))
+}
+
+const LINK_TEXT_MAX: usize = 300;
+const LINK_URL_MAX: usize = 2000;
+const CODE_SPAN_MAX: usize = 1000;
+
+/// Die ersten höchstens `max` Bytes von `s`, an einer Zeichengrenze.
+fn window(s: &str, max: usize) -> &str {
+    let mut end = max.min(s.len());
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// Zeichnet Markdown-Blöcke.
@@ -1130,6 +1257,12 @@ mod tests {
             "x = 'y",
             "fn 'ä",
             "🦀'🦀'",
+            "r#\"",
+            "br##\"x\"#",
+            "/*/*",
+            "*/",
+            "\"\"\"",
+            "'''a",
             "````",
             "#[",
             "@",
@@ -1235,5 +1368,47 @@ mod tests {
             text(&inline_job("offen ` und \\*", 13.0, Color32::WHITE, false)),
             "offen ` und *"
         );
+    }
+
+    #[test]
+    fn review_funde_markdown() {
+        // Kein Absturz bei mehrbyteigen Leerzeichen am Zeilenanfang.
+        for text in [
+            " \u{a0}\u{a0}x",
+            "\u{3000}\u{3000}code",
+            "    \u{a0}y\n \u{a0}z",
+            "\tcode",
+        ] {
+            let _ = markdown_blocks(text);
+        }
+        // Überschrift „C#“ bleibt, schließende # fallen weg.
+        assert_eq!(markdown_blocks("# C#")[0], Block::Heading(1, "C#".into()));
+        assert_eq!(
+            markdown_blocks("## Titel ##")[0],
+            Block::Heading(2, "Titel".into())
+        );
+        // Vier Backticks enden nicht an drei.
+        let b = markdown_blocks("````md\n```rust\nx\n```\n````");
+        assert_eq!(b[0], Block::Code("md".into(), "```rust\nx\n```".into()));
+        // Viele [ ohne Link bleiben schnell.
+        let many = "[".repeat(64 * 1024);
+        let start = std::time::Instant::now();
+        let _ = inline_job(&many, 13.0, Color32::WHITE, false);
+        assert!(start.elapsed() < std::time::Duration::from_millis(500));
+    }
+
+    #[test]
+    fn review_funde_farben() {
+        let k = kinds(
+            "if !x { return !y; } let s = r#\"a\"b\"#; /* a /* b */ c */ z",
+            &RUST,
+        );
+        assert!(k.contains(&("if", Kind::Keyword)));
+        assert!(k.contains(&("return", Kind::Keyword)));
+        assert!(k.contains(&("r#\"a\"b\"#", Kind::String)));
+        assert!(k.contains(&("/* a /* b */ c */", Kind::Comment)));
+        assert!(!k.iter().any(|(s, _)| *s == "z"));
+        let p = kinds("x = \"\"\"zwei\nZeilen\"\"\" # k", &PYTHON);
+        assert!(p.contains(&("\"\"\"zwei\nZeilen\"\"\"", Kind::String)));
     }
 }
