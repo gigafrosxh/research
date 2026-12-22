@@ -503,9 +503,11 @@ impl ExplorerTab {
     }
 
     fn load(&mut self, ctx: &egui::Context, path: PathBuf) {
-        if path != self.path {
-            self.dir_sizes.cancel_all();
-        }
+        // Auch beim Neuladen: Inhalt und damit Größen und Suchtreffer
+        // können sich geändert haben.
+        self.dir_sizes.cancel_all();
+        self.deep_search = None;
+        self.deep_selected = None;
         self.path = path.clone();
         self.selected = None;
         self.extra.clear();
@@ -514,7 +516,7 @@ impl ExplorerTab {
         // Alte Einträge sofort verwerfen: Sie gehören nicht zum neuen Ordner.
         self.entries.clear();
         self.error = None;
-        self.preview = None;
+        self.close_preview();
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -930,7 +932,9 @@ impl ExplorerTab {
         let mut select_all = false;
 
         // Tastatur: Pfeile wählen, Enter öffnet, Leertaste zeigt Vorschau.
-        if !ctx.egui_wants_keyboard_input() {
+        // Nicht in der Unterordner-Suche: Dort gilt eine eigene Auswahl, und
+        // Löschen oder Umbenennen träfe sonst die alte Auswahl im Ordner.
+        if !ctx.egui_wants_keyboard_input() && !self.deep_active() {
             ui.input(|i| {
                 let current = self.selected_index(&visible);
                 let mut next = None;
@@ -1539,7 +1543,7 @@ impl ExplorerTab {
 
     fn toggle_preview(&mut self, visible: &[usize]) {
         if self.preview.is_some() {
-            self.preview = None;
+            self.close_preview();
             return;
         }
         let Some(entry) = self
@@ -1580,6 +1584,13 @@ impl ExplorerTab {
             pending: Some(rx),
             texture: None,
         });
+    }
+
+    /// Schließt die Vorschau; laufende Arbeit dafür bricht ab.
+    fn close_preview(&mut self) {
+        self.preview = None;
+        self.preview_generation
+            .fetch_add(1, AtomicOrdering::Relaxed);
     }
 
     fn poll_preview(&mut self, ctx: &egui::Context) {
@@ -1915,7 +1926,7 @@ fn read_preview(path: &Path, wanted: &dyn Fn() -> bool) -> Result<PreviewData, S
         return read_image(path, meta.len(), wanted);
     }
     if crate::archive::is_zip(path) {
-        return crate::archive::listing(path).map(PreviewData::Text);
+        return crate::archive::listing(path, wanted).map(PreviewData::Text);
     }
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; LIMIT];
