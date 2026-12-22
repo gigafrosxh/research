@@ -44,6 +44,8 @@ pub struct Engine {
     ctx: egui::Context,
     content: Rc<UserContentManager>,
     blocker: SharedBlocker,
+    /// Geheimnis des Download-Skripts.
+    token: Rc<str>,
 }
 
 /// Skript für jede Seite: Fokussiert eine Auswahlliste schon beim Drücken
@@ -55,20 +57,50 @@ const SELECT_FOCUS_SCRIPT: &str = r#"document.addEventListener("mousedown", func
   if (s && !s.disabled && document.activeElement !== s) s.focus({ preventScroll: true });
 }, true);"#;
 
-/// Servo 0.9 kann keine Downloads. Links mit `download`-Attribut würden die
-/// Datei als Seite öffnen; das Skript leitet sie auf eine Adresse um, die
-/// `request_navigation` abfängt und als Download startet. `.invalid` löst
-/// nie auf, falls das Abfangen einmal fehlt.
+/// Servo 0.9 kann keine Downloads. Das Skript fängt echte Klicks
+/// (`isTrusted`) auf Links mit `download`-Attribut oder auf Datei-Adressen
+/// ab und leitet auf eine Adresse um, die `request_navigation` abfängt.
+/// Das geheime Token je Start beweist, dass die Umleitung von diesem Skript
+/// kommt: Die Seite sieht weder den Skripttext noch die Variablen darin,
+/// und Hilfsfunktionen werden gesichert, bevor Seitenskripte laufen.
+/// `.invalid` löst nie auf, falls das Abfangen einmal fehlt.
 pub const DOWNLOAD_HOST: &str = "rusty-download.invalid";
-const DOWNLOAD_SCRIPT: &str = r#"document.addEventListener("click", function (e) {
-  if (e.defaultPrevented || e.button !== 0) return;
-  const a = e.target && e.target.closest ? e.target.closest("a[download][href]") : null;
-  if (!a || !/^(https?|data):/i.test(a.href)) return;
-  e.preventDefault();
-  const name = a.getAttribute("download") || "";
-  location.href = "http://rusty-download.invalid/?u=" + encodeURIComponent(a.href) +
-    "&n=" + encodeURIComponent(name);
-}, false);"#;
+const DOWNLOAD_SCRIPT: &str = r#"(function () {
+  const T = "@TOKEN@", enc = encodeURIComponent, Url = URL, loc = location;
+  const files = /\.(@EXT@)$/i, schemes = /^(https?|data):/i;
+  document.addEventListener("click", function (e) {
+    if (!e.isTrusted || e.defaultPrevented || e.button !== 0) return;
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    const a = e.target && e.target.closest ? e.target.closest("a[href]") : null;
+    if (!a) return;
+    const href = a.href;
+    if (!schemes.test(href)) return;
+    const named = a.hasAttribute("download");
+    let file = false;
+    try { file = /^https?:/i.test(href) && files.test(new Url(href).pathname); } catch (_) {}
+    if (!named && !file) return;
+    e.preventDefault();
+    loc.href = "http://rusty-download.invalid/?t=" + T + "&u=" + enc(href) +
+      "&n=" + enc(named ? (a.getAttribute("download") || "") : "") + "&d=" + (named ? 1 : 0);
+  }, false);
+})();"#;
+
+/// Zufälliges Token je Start (128 Bit aus den zufälligen Schlüsseln der
+/// Standardbibliothek).
+fn random_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let part = || {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+        );
+        h.finish()
+    };
+    format!("{:016x}{:016x}", part(), part())
+}
 
 impl Engine {
     pub fn new(ctx: &egui::Context) -> Self {
@@ -81,8 +113,13 @@ impl Engine {
             SELECT_FOCUS_SCRIPT.to_owned(),
             None,
         )));
-        content.add_script(Rc::new(UserScript::new(DOWNLOAD_SCRIPT.to_owned(), None)));
+        let token: Rc<str> = random_token().into();
+        let script = DOWNLOAD_SCRIPT
+            .replace("@TOKEN@", &token)
+            .replace("@EXT@", &crate::downloads::extension_pattern());
+        content.add_script(Rc::new(UserScript::new(script, None)));
         Self {
+            token,
             servo,
             ctx: ctx.clone(),
             content,
@@ -110,6 +147,7 @@ impl Engine {
             url.clone(),
             self.content.clone(),
             self.blocker.clone(),
+            self.token.clone(),
         ));
         let webview = WebViewBuilder::new(&self.servo, rendering_context.clone())
             .url(url)
@@ -192,6 +230,9 @@ pub struct PageState {
     /// Downloads, die die Seite oder das Kontextmenü angestoßen hat.
     downloads: RefCell<Vec<DownloadRequest>>,
     blocker: SharedBlocker,
+    token: Rc<str>,
+    /// Diese Datei-Adresse als Seite laden (es kam eine Webseite).
+    allow_once: RefCell<Option<Url>>,
     /// Blockierte Anfragen des aktuellen Dokuments, je Host.
     pub blocked: RefCell<BTreeMap<String, u32>>,
 }
@@ -204,25 +245,33 @@ pub struct DownloadRequest {
     /// Name aus dem `download`-Attribut.
     pub name: Option<String>,
     pub origin: crate::downloads::Origin,
+    /// Nur wegen der Endung in der Adresse ein Download.
+    pub by_extension: bool,
 }
 
-/// Erkennt die Umleitung des Download-Skripts.
-fn download_redirect(url: &Url) -> Option<(Url, Option<String>)> {
+/// Erkennt die Umleitung des Download-Skripts. Ohne passendes Token
+/// (die Seite hat die Adresse selbst gebaut) gibt es `None`.
+fn download_redirect(url: &Url, token: &str) -> Option<DownloadRequest> {
     if url.host_str() != Some(DOWNLOAD_HOST) {
         return None;
     }
-    let mut target = None;
-    let mut name = None;
+    let (mut target, mut name, mut named, mut ok) = (None, None, false, false);
     for (key, value) in url.query_pairs() {
         match key.as_ref() {
+            "t" => ok = !token.is_empty() && value == token,
             "u" => target = Url::parse(&value).ok(),
             "n" if !value.trim().is_empty() => name = Some(value.into_owned()),
+            "d" => named = value == "1",
             _ => {}
         }
     }
-    target
-        .filter(|t| matches!(t.scheme(), "http" | "https" | "data"))
-        .map(|t| (t, name))
+    let url = target.filter(|t| matches!(t.scheme(), "http" | "https" | "data"))?;
+    ok.then_some(DownloadRequest {
+        url,
+        name,
+        origin: crate::downloads::Origin::Click,
+        by_extension: !named,
+    })
 }
 
 impl PageState {
@@ -231,11 +280,14 @@ impl PageState {
         url: Url,
         content: Rc<UserContentManager>,
         blocker: SharedBlocker,
+        token: Rc<str>,
     ) -> Self {
         Self {
             ctx,
             content,
             blocker,
+            token,
+            allow_once: RefCell::new(None),
             blocked: RefCell::new(BTreeMap::new()),
             title: RefCell::new(None),
             url: RefCell::new(url),
@@ -305,22 +357,32 @@ impl WebViewDelegate for PageState {
     }
 
     fn request_navigation(&self, _webview: WebView, request: NavigationRequest) {
-        let download = download_redirect(&request.url).or_else(|| {
-            crate::downloads::looks_like_download(&request.url).then(|| (request.url.clone(), None))
-        });
-        match download {
-            Some((url, name)) => {
-                self.downloads.borrow_mut().push(DownloadRequest {
-                    url,
-                    name,
-                    origin: crate::downloads::Origin::Page,
-                });
-                request.deny();
-                self.ctx.request_repaint();
-            }
-            // Unser Kunsthost darf nie wirklich geladen werden.
-            None if request.url.host_str() == Some(DOWNLOAD_HOST) => request.deny(),
-            None => request.allow(),
+        // Unter dieser Datei-Adresse kam zuletzt eine Webseite: zeigen.
+        let once = self.allow_once.borrow_mut().take();
+        if once.as_ref() == Some(&request.url) {
+            request.allow();
+            return;
+        }
+        let download = if request.url.host_str() == Some(DOWNLOAD_HOST) {
+            // Unser Kunsthost wird nie geladen; ohne Token ignoriert.
+            download_redirect(&request.url, &self.token)
+        } else if crate::downloads::looks_like_download(&request.url) {
+            // Kein nachweisbarer Klick (Skript, Frame, Weiterleitung,
+            // Formular): Die Liste fragt nach.
+            Some(DownloadRequest {
+                url: request.url.clone(),
+                name: None,
+                origin: crate::downloads::Origin::Page,
+                by_extension: true,
+            })
+        } else {
+            request.allow();
+            return;
+        };
+        request.deny();
+        if let Some(download) = download {
+            self.downloads.borrow_mut().push(download);
+            self.ctx.request_repaint();
         }
     }
 
@@ -415,6 +477,7 @@ impl WebViewDelegate for PageState {
             blank,
             self.content.clone(),
             self.blocker.clone(),
+            self.token.clone(),
         ));
         let webview = request
             .builder(rendering_context.clone())
@@ -521,6 +584,13 @@ impl WebTab {
     /// Tabs, die die Seite seit dem letzten Aufruf geöffnet hat.
     pub fn take_new_tabs(&self) -> Vec<WebTab> {
         std::mem::take(&mut *self.state.new_tabs.borrow_mut())
+    }
+
+    /// Lädt eine Datei-Adresse als Seite, ohne dass sie wieder als
+    /// Download abgefangen wird.
+    pub fn load_as_page(&self, url: Url) {
+        *self.state.allow_once.borrow_mut() = Some(url.clone());
+        self.load(url);
     }
 
     /// Downloads, die die Seite angestoßen hat.
@@ -1238,6 +1308,7 @@ impl WebTab {
                     url,
                     name: None,
                     origin: crate::downloads::Origin::User,
+                    by_extension: false,
                 });
             }
             (Next::Reader, PageControl::Menu(menu)) => {
@@ -1829,7 +1900,10 @@ fn reader_block(ui: &mut egui::Ui, block: &crate::reader::Block, size: f32) -> O
 
 #[cfg(test)]
 mod tests {
-    use super::{ContextMenuAction, Next, Popup, convert_cursor, menu_label, parse_address};
+    use super::{
+        ContextMenuAction, DOWNLOAD_HOST, DOWNLOAD_SCRIPT, Next, Popup, Url, convert_cursor,
+        download_redirect, menu_label, parse_address, random_token,
+    };
 
     #[test]
     fn popups_schliessen_mit_escape() {
@@ -1837,6 +1911,33 @@ mod tests {
         assert!(matches!(Popup::Open.or_escape(true), Next::Close));
         assert!(matches!(Popup::Done.or_escape(true), Next::Confirm));
         assert!(matches!(Popup::Cancel.or_escape(false), Next::Close));
+    }
+
+    #[test]
+    fn download_umleitung_braucht_token() {
+        let target = "https://example.org/a.zip";
+        let url = |t: &str, d: &str| {
+            Url::parse(&format!(
+                "http://{DOWNLOAD_HOST}/?t={t}&u={}&n=x.zip&d={d}",
+                url::form_urlencoded::byte_serialize(target.as_bytes()).collect::<String>()
+            ))
+            .unwrap()
+        };
+        let ok = download_redirect(&url("geheim", "1"), "geheim").unwrap();
+        assert_eq!(ok.url.as_str(), target);
+        assert_eq!(ok.name.as_deref(), Some("x.zip"));
+        assert_eq!(ok.origin, crate::downloads::Origin::Click);
+        assert!(!ok.by_extension);
+        assert!(
+            download_redirect(&url("geheim", "0"), "geheim")
+                .unwrap()
+                .by_extension
+        );
+        assert!(download_redirect(&url("falsch", "1"), "geheim").is_none());
+        assert!(download_redirect(&url("", "1"), "").is_none());
+        // Das Skript enthält Token und Endungen.
+        assert_ne!(random_token(), random_token());
+        assert!(DOWNLOAD_SCRIPT.contains("@TOKEN@") && DOWNLOAD_SCRIPT.contains("@EXT@"));
     }
 
     #[test]

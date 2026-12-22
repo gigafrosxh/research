@@ -723,17 +723,36 @@ impl RustyApp {
             .unwrap_or_default();
     }
 
-    /// Entfernt Tabs, deren Seite sich mit `window.close()` geschlossen hat.
     /// Startet die Downloads, die Seiten angestoßen haben, und zeigt die
     /// Download-Liste.
     fn start_downloads(&mut self, ctx: &egui::Context) {
         for tab in &self.tabs {
             if let TabKind::Web(w) = &tab.kind {
                 for request in w.take_downloads() {
-                    self.downloads
-                        .start(ctx, request.url, request.name, request.origin);
+                    self.downloads.start(
+                        ctx,
+                        request.url,
+                        request.name,
+                        request.origin,
+                        request.by_extension,
+                    );
                 }
             }
+        }
+        // Unter einer Datei-Adresse kam eine Webseite: im aktuellen Tab
+        // zeigen, sonst in einem neuen.
+        for url in self.downloads.tick() {
+            if let TabKind::Web(w) = &self.tabs[self.active].kind {
+                w.load_as_page(url);
+            } else if let Some(w) = self.engine().open(url) {
+                self.tabs.push(Tab {
+                    kind: TabKind::Web(Box::new(w)),
+                    pinned: false,
+                });
+                let last = self.tabs.len() - 1;
+                self.select(last);
+            }
+            self.address = self.tabs[self.active].address();
         }
         if let Some(crate::downloads::Request::ShowInFolder(file)) = self.downloads.popover(ctx) {
             if let TabKind::Files(f) = &mut self.tabs[self.active].kind {
@@ -792,11 +811,13 @@ impl RustyApp {
             && ctx
                 .input(|i| i.pointer.interact_pos())
                 .is_none_or(|p| !anchor.contains(p));
-        if outside || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if outside || escape {
             self.blocker_open = false;
         }
     }
 
+    /// Entfernt Tabs, deren Seite sich mit `window.close()` geschlossen hat.
     fn close_closed_tabs(&mut self) {
         for i in (0..self.tabs.len()).rev() {
             if matches!(&self.tabs[i].kind, TabKind::Web(w) if w.state.closed.get()) {
@@ -917,7 +938,7 @@ impl RustyApp {
             // sie als Seite zu zeigen.
             if crate::downloads::looks_like_download(&url) {
                 self.downloads
-                    .start(ctx, url, None, crate::downloads::Origin::User);
+                    .start(ctx, url, None, crate::downloads::Origin::User, true);
                 return;
             }
             self.open_url(url);
@@ -2225,7 +2246,7 @@ impl eframe::App for RustyApp {
 
     fn on_exit(&mut self) {
         // Halbe Downloads räumen ihre `.part`-Datei selbst weg.
-        self.downloads.cancel_all();
+        self.downloads.shutdown(std::time::Duration::from_secs(2));
         self.settings.clean_exit = true;
         self.save_settings();
         self.history_dirty = true;
