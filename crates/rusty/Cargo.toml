@@ -19,6 +19,8 @@ url = "2"
 ureq = "3"
 data-url = "0.3"
 percent-encoding = "2"
+# Public Suffix List für die Erkennung der besuchten Website.
+psl = "2"
 euclid = "0.22"
 dpi = "0.1"
 dirs = "6"

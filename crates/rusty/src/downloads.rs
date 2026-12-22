@@ -35,12 +35,18 @@ const CLICK_LIMIT: usize = 3;
 const CLICK_WINDOW: Duration = Duration::from_secs(10);
 /// Höchstens so viele Einträge merkt sich die Liste (laufende zählen nie).
 const MAX_ITEMS: usize = 200;
-/// Höchstens so viele Downloads warten gleichzeitig auf Bestätigung.
+/// Höchstens so viele Downloads warten gleichzeitig auf Bestätigung,
+/// insgesamt und je Seite.
 const MAX_CONFIRM: usize = 20;
+const MAX_CONFIRM_PER_PAGE: usize = 5;
+/// So lange sind die Knöpfe nach einer Änderung der Liste gesperrt.
+const ARM_DELAY: Duration = Duration::from_millis(600);
 /// Ohne neue Daten so lange, dann gilt der Download als hängend.
 const IDLE_LIMIT: Duration = Duration::from_secs(90);
-/// So viel Platz bleibt mindestens frei.
+/// Unter so viel freiem Platz warnt die Liste.
 const RESERVE: u64 = 1 << 30;
+/// So viel Platz muss immer frei bleiben.
+const MIN_FREE: u64 = 64 << 20;
 /// Größte data:-Adresse, die gespeichert wird.
 const MAX_DATA_URL: usize = 64 << 20;
 
@@ -73,6 +79,8 @@ pub struct Progress {
     pub warning: Option<String>,
     /// Zeitpunkt der letzten Daten.
     last_data: Instant,
+    /// Die Datei wird gerade fertiggestellt; Abbrechen geht nicht mehr.
+    finishing: bool,
 }
 
 impl Progress {
@@ -86,6 +94,7 @@ impl Progress {
             part: None,
             warning: None,
             last_data: Instant::now(),
+            finishing: false,
         }
     }
 }
@@ -98,7 +107,15 @@ pub struct Download {
     by_extension: bool,
     progress: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    /// Auslösende Web-Ansicht und ihre Adresse damals.
+    source: Option<(u64, Url)>,
+}
+
+/// Ein laufender Thread. Getrennt von der Liste: Auch entfernte Einträge
+/// werden beim Beenden noch gefunden.
+struct Worker {
+    handle: std::thread::JoinHandle<()>,
+    progress: Arc<Mutex<Progress>>,
 }
 
 impl Download {
@@ -117,12 +134,18 @@ impl Download {
     }
 
     fn fail(&self, state: State) {
-        self.cancel.store(true, Ordering::Relaxed);
         set(&self.progress, |p| {
-            if p.state == State::Running {
+            // Wird die Datei schon fertiggestellt, gilt der Abbruch nicht mehr.
+            if p.state == State::Running && !p.finishing {
+                self.cancel.store(true, Ordering::Relaxed);
                 p.state = state;
             }
         });
+    }
+
+    /// Host der Seite, die den Download wollte.
+    fn page_host(&self) -> Option<&str> {
+        self.source.as_ref().and_then(|(_, u)| u.host_str())
     }
 }
 
@@ -158,7 +181,14 @@ pub fn is_local_host(url: &Url) -> bool {
 
 pub struct Downloads {
     items: Vec<Download>,
+    workers: Vec<Worker>,
     click_starts: VecDeque<Instant>,
+    /// Wann sich die Reihenfolge zuletzt geändert hat: Knöpfe bleiben kurz
+    /// gesperrt, damit ein Klick nicht einen eben eingeschobenen Eintrag
+    /// trifft.
+    changed_at: Instant,
+    /// Verworfene Rückfragen über der Grenze.
+    dropped: usize,
     pub open: bool,
     /// Gerade erst geöffnet: Der Klick, der den Download ausgelöst hat
     /// (etwa im Kontextmenü), schließt die Liste nicht gleich wieder.
@@ -177,7 +207,10 @@ impl Downloads {
     pub fn new() -> Self {
         Self {
             items: Vec::new(),
+            workers: Vec::new(),
             click_starts: VecDeque::new(),
+            changed_at: Instant::now(),
+            dropped: 0,
             open: false,
             just_opened: false,
             anchor: None,
@@ -198,6 +231,7 @@ impl Downloads {
         suggested: Option<String>,
         origin: Origin,
         by_extension: bool,
+        source: Option<(u64, Url)>,
     ) {
         let confirm = match origin {
             Origin::User => false,
@@ -205,12 +239,17 @@ impl Downloads {
             Origin::Click => is_local_host(&url) || !self.click_allowed(Instant::now()),
         };
         if confirm {
-            let waiting = self
+            // Grenze je Seite, damit eine Seite die Rückfragen anderer
+            // nicht verdrängt; dazu eine Gesamtgrenze.
+            let page = source.as_ref().and_then(|(_, u)| u.host_str());
+            let waiting: Vec<_> = self
                 .items
                 .iter()
                 .filter(|d| d.progress().state == State::Confirm)
-                .count();
-            if waiting >= MAX_CONFIRM {
+                .collect();
+            let same = waiting.iter().filter(|d| d.page_host() == page).count();
+            if same >= MAX_CONFIRM_PER_PAGE || waiting.len() >= MAX_CONFIRM {
+                self.dropped += 1;
                 return;
             }
         }
@@ -229,12 +268,13 @@ impl Downloads {
             by_extension,
             progress: Arc::new(Mutex::new(Progress::new(state, name))),
             cancel: Arc::new(AtomicBool::new(false)),
-            handle: None,
+            source,
         };
-        if !confirm {
-            spawn(ctx, &mut item);
+        if !confirm && let Some(worker) = spawn(ctx, &mut item) {
+            self.workers.push(worker);
         }
         self.items.insert(0, item);
+        self.changed_at = Instant::now();
         self.trim();
         // Neue Downloads zeigen sich sofort.
         self.open = true;
@@ -275,7 +315,8 @@ impl Downloads {
 
     /// Einmal pro Bild: hängende Downloads beenden und Adressen abholen,
     /// unter denen eine Webseite kam (die App zeigt sie an).
-    pub fn tick(&mut self) -> Vec<Url> {
+    pub fn tick(&mut self) -> Vec<(Url, Option<(u64, Url)>)> {
+        self.workers.retain(|w| !w.handle.is_finished());
         let mut pages = Vec::new();
         self.items.retain(|d| {
             let p = d.progress();
@@ -286,7 +327,7 @@ impl Downloads {
                 )));
             }
             if p.state == State::Page {
-                pages.push(d.url.clone());
+                pages.push((d.url.clone(), d.source.clone()));
                 return false;
             }
             true
@@ -403,8 +444,12 @@ impl Downloads {
                     egui::ScrollArea::vertical()
                         .max_height(360.0)
                         .show(ui, |ui| {
+                            let armed = self.changed_at.elapsed() >= ARM_DELAY;
+                            if !armed {
+                                ctx.request_repaint_after(ARM_DELAY);
+                            }
                             for (i, item) in self.items.iter().enumerate() {
-                                match row_ui(ui, item) {
+                                match row_ui(ui, item, armed) {
                                     Some(RowAction::Cancel) => item.cancel(),
                                     Some(RowAction::Remove) => remove = Some(i),
                                     Some(RowAction::Retry) => retry = Some(i),
@@ -418,6 +463,16 @@ impl Downloads {
                                 }
                             }
                         });
+                    if self.dropped > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} weitere Anfragen von Seiten verworfen",
+                                self.dropped
+                            ))
+                            .size(11.0)
+                            .color(theme::amber()),
+                        );
+                    }
                     ui.add_space(2.0);
                     ui.label(
                         RichText::new(format!("Gespeichert in {}", download_dir().display()))
@@ -431,8 +486,7 @@ impl Downloads {
                 .input(|i| i.pointer.interact_pos())
                 .is_none_or(|p| !anchor.contains(p));
         let just_opened = std::mem::take(&mut self.just_opened);
-        let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if (pressed_outside && !just_opened) || escape {
+        if pressed_outside && !just_opened {
             self.open = false;
         }
         if let Some(i) = remove {
@@ -446,10 +500,17 @@ impl Downloads {
                 item.suggested,
                 Origin::User,
                 item.by_extension,
+                item.source,
             );
         }
         if clear {
-            self.items.retain(|d| d.progress().state == State::Running);
+            // Laufende und wartende bleiben.
+            self.items
+                .retain(|d| matches!(d.progress().state, State::Running | State::Confirm));
+            self.dropped = 0;
+        }
+        if remove.is_some() || retry.is_some() || clear {
+            self.changed_at = Instant::now();
         }
         if request.is_some() {
             self.open = false;
@@ -464,19 +525,24 @@ impl Downloads {
             item.cancel();
         }
         let deadline = Instant::now() + wait;
-        for item in &mut self.items {
-            let Some(handle) = item.handle.take() else {
-                continue;
-            };
-            while !handle.is_finished() && Instant::now() < deadline {
+        for worker in self.workers.drain(..) {
+            while !worker.handle.is_finished() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            if handle.is_finished() {
-                let _ = handle.join();
-            } else if let Some(part) = item.progress().part {
-                let _ = fs::remove_file(part);
+            if worker.handle.is_finished() {
+                let _ = worker.handle.join();
+            } else {
+                let part = worker.progress.lock().ok().and_then(|p| p.part.clone());
+                if let Some(part) = part {
+                    let _ = fs::remove_file(part);
+                }
             }
         }
+    }
+
+    /// Schließt die Liste (etwa mit Escape, bevor die Seite es sieht).
+    pub fn close(&mut self) {
+        self.open = false;
     }
 }
 
@@ -488,7 +554,7 @@ enum RowAction {
     Show(PathBuf),
 }
 
-fn row_ui(ui: &mut egui::Ui, item: &Download) -> Option<RowAction> {
+fn row_ui(ui: &mut egui::Ui, item: &Download, armed: bool) -> Option<RowAction> {
     let p = item.progress();
     let mut action = None;
     ui.horizontal(|ui| {
@@ -515,13 +581,17 @@ fn row_ui(ui: &mut egui::Ui, item: &Download) -> Option<RowAction> {
                 },
                 State::Failed(e) => (format!("Fehlgeschlagen: {e}"), theme::amber()),
                 State::Cancelled => ("Abgebrochen".to_owned(), theme::text_dim()),
-                State::Confirm => (
-                    format!(
-                        "Von {} angestoßen. Speichern?",
-                        item.url.host_str().unwrap_or("der Seite")
-                    ),
-                    theme::amber(),
-                ),
+                State::Confirm => {
+                    let file = item.url.host_str().unwrap_or("data:");
+                    let text = match item.page_host() {
+                        Some(page) if page != file => {
+                            format!("{page} möchte das speichern (von {file})")
+                        }
+                        Some(page) => format!("{page} möchte das speichern"),
+                        None => format!("Von {file}. Speichern?"),
+                    };
+                    (text, theme::amber())
+                }
                 State::Page => ("Ist eine Webseite".to_owned(), theme::text_dim()),
             };
             if p.state == State::Running {
@@ -574,11 +644,15 @@ fn row_ui(ui: &mut egui::Ui, item: &Download) -> Option<RowAction> {
                     }
                 }
                 (State::Confirm, _) => {
-                    if ui.add(small(icon::X)).on_hover_text("Verwerfen").clicked() {
+                    if ui
+                        .add_enabled(armed, small(icon::X))
+                        .on_hover_text("Verwerfen")
+                        .clicked()
+                    {
                         action = Some(RowAction::Remove);
                     }
                     if ui
-                        .add(small(icon::DOWNLOAD_SIMPLE))
+                        .add_enabled(armed, small(icon::DOWNLOAD_SIMPLE))
                         .on_hover_text("Speichern")
                         .clicked()
                     {
@@ -839,7 +913,7 @@ pub fn unique_path(dir: &Path, name: &str) -> Option<PathBuf> {
     (2..1000).find_map(|i| free(&format!("{stem} ({i}){ext}")))
 }
 
-fn spawn(ctx: &egui::Context, item: &mut Download) {
+fn spawn(ctx: &egui::Context, item: &mut Download) -> Option<Worker> {
     let ctx = ctx.clone();
     let url = item.url.clone();
     let suggested = item.suggested.clone();
@@ -871,10 +945,13 @@ fn spawn(ctx: &egui::Context, item: &mut Download) {
             }
         });
     match result {
-        Ok(handle) => item.handle = Some(handle),
-        Err(e) => set(&progress, |p| {
-            p.state = State::Failed(format!("Kein Thread: {e}"))
-        }),
+        Ok(handle) => Some(Worker { handle, progress }),
+        Err(e) => {
+            set(&progress, |p| {
+                p.state = State::Failed(format!("Kein Thread: {e}"))
+            });
+            None
+        }
     }
 }
 
@@ -934,6 +1011,9 @@ fn run(
                 .user_agent(concat!("Rusty/", env!("CARGO_PKG_VERSION")))
                 .timeout_connect(Some(Duration::from_secs(20)))
                 .timeout_recv_response(Some(Duration::from_secs(60)))
+                // Ohne Daten bricht ein Lesevorgang ab: Ein stummer Server
+                // hält den Thread nicht ewig, und Abbrechen greift bald.
+                .timeout_per_read(Some(Duration::from_secs(30)))
                 .build()
                 .into();
             let response = agent.get(url.as_str()).call().map_err(|e| e.to_string())?;
@@ -1015,10 +1095,13 @@ fn save(
     progress: &Mutex<Progress>,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
-    if let (Some(total), Some(free)) = (total, free_space(dir))
-        && total.saturating_add(RESERVE) > free
-    {
-        return Err(format!("nicht genug Platz ({} frei)", size(free)));
+    if let (Some(total), Some(free)) = (total, free_space(dir)) {
+        if total.saturating_add(MIN_FREE) > free {
+            return Err(format!("nicht genug Platz ({} frei)", size(free)));
+        }
+        if total.saturating_add(RESERVE) > free {
+            set(progress, |p| p.warning = Some("wenig freier Platz".into()));
+        }
     }
     // Ein paralleler Download kann denselben Namen gewählt haben: dann den
     // nächsten nehmen.
@@ -1046,9 +1129,26 @@ fn save(
     }
     copy(reader, &mut file, dir, ctx, progress, cancel)?;
     drop(file);
-    let final_path = finish(dir, name, &part)?;
+    // Unter der Sperre: Wer bis hier nicht abgebrochen hat, bekommt die
+    // Datei; ein Abbruch danach gilt nicht mehr.
+    let mut proceed = false;
+    set(progress, |p| {
+        if p.state == State::Running && !cancel.load(Ordering::Relaxed) {
+            p.finishing = true;
+            proceed = true;
+        }
+    });
+    if !proceed {
+        return Err("abgebrochen".into());
+    }
+    let (final_path, leftover) = finish(dir, name, &part)?;
     guard.0 = None;
-    set(progress, |p| p.name = file_name(&final_path));
+    set(progress, |p| {
+        p.name = file_name(&final_path);
+        if leftover {
+            p.warning = Some(format!("{} blieb liegen", file_name(&part)));
+        }
+    });
     Ok(final_path)
 }
 
@@ -1056,24 +1156,68 @@ fn save(
 /// zu ersetzen: ein harter Link schlägt fehl, wenn das Ziel existiert.
 /// Dateisysteme ohne harte Links (etwa exFAT) bekommen Prüfen und
 /// Umbenennen.
-fn finish(dir: &Path, name: &str, part: &Path) -> Result<PathBuf, String> {
+/// Gibt zurück, ob die Teildatei nach einem harten Link liegen blieb.
+fn finish(dir: &Path, name: &str, part: &Path) -> Result<(PathBuf, bool), String> {
     for _ in 0..5 {
         let target = unique_path_ignoring(dir, name, part).ok_or("kein freier Dateiname")?;
         match fs::hard_link(part, &target) {
             Ok(()) => {
-                let _ = fs::remove_file(part);
-                return Ok(target);
+                let leftover = fs::remove_file(part).is_err() && fs::remove_file(part).is_err();
+                return Ok((target, leftover));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => {
-                if target.symlink_metadata().is_err() {
-                    fs::rename(part, &target).map_err(|e| e.to_string())?;
-                    return Ok(target);
-                }
-            }
+            Err(_) => match rename_noreplace(part, &target) {
+                Ok(()) => return Ok((target, false)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            },
         }
     }
     Err("kein freier Dateiname".into())
+}
+
+/// Umbenennen, das ein vorhandenes Ziel nie ersetzt (Linux: renameat2
+/// mit RENAME_NOREPLACE, macOS: renamex_np mit RENAME_EXCL). Kann das
+/// Dateisystem das nicht, bleibt Prüfen und Umbenennen.
+fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let (Ok(a), Ok(b)) = (
+            CString::new(from.as_os_str().as_bytes()),
+            CString::new(to.as_os_str().as_bytes()),
+        ) else {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        };
+        // SAFETY: beide Zeiger sind gültige, nullterminierte Pfade.
+        #[cfg(target_os = "linux")]
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                a.as_ptr(),
+                libc::AT_FDCWD,
+                b.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        // SAFETY: wie oben.
+        #[cfg(target_os = "macos")]
+        let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINVAL) | Some(libc::ENOSYS) | Some(libc::ENOTSUP) => {}
+            _ => return Err(err),
+        }
+    }
+    match to.symlink_metadata() {
+        Ok(_) => Err(std::io::ErrorKind::AlreadyExists.into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => fs::rename(from, to),
+        Err(e) => Err(e),
+    }
 }
 
 /// Wie [`unique_path`], aber die eigene Teildatei belegt keinen Namen.
@@ -1124,7 +1268,7 @@ fn copy(
         // Ein endloser Strom darf die Platte nicht füllen.
         if received - checked > 32 << 20 {
             checked = received;
-            if free_space(dir).is_some_and(|free| free < RESERVE / 2) {
+            if free_space(dir).is_some_and(|free| free < MIN_FREE) {
                 return Err("Platte fast voll".into());
             }
         }
@@ -1327,9 +1471,19 @@ mod tests {
         // Ohne Klick wartet alles auf Bestätigung (kein Thread startet).
         for i in 0..(MAX_CONFIRM + 5) {
             let url = Url::parse(&format!("https://example.org/{i}.zip")).unwrap();
-            d.start(&ctx, url, None, Origin::Page, true);
+            let page = Url::parse(&format!("https://seite{}.example/", i / 5)).unwrap();
+            d.start(&ctx, url, None, Origin::Page, true, Some((1, page)));
         }
         assert_eq!(d.items.len(), MAX_CONFIRM);
+        assert_eq!(d.dropped, 5);
+        // Eine einzelne Seite bekommt höchstens fünf Rückfragen.
+        let mut one = Downloads::new();
+        let page = Url::parse("https://spam.example/").unwrap();
+        for i in 0..8 {
+            let url = Url::parse(&format!("https://spam.example/{i}.zip")).unwrap();
+            one.start(&ctx, url, None, Origin::Page, true, Some((1, page.clone())));
+        }
+        assert_eq!(one.items.len(), MAX_CONFIRM_PER_PAGE);
         assert!(d.items.iter().all(|i| i.progress().state == State::Confirm));
         // Lokale Ziele fragen auch nach einem Klick nach.
         let mut d = Downloads::new();
@@ -1339,6 +1493,7 @@ mod tests {
             None,
             Origin::Click,
             true,
+            None,
         );
         assert_eq!(d.items[0].progress().state, State::Confirm);
     }
@@ -1352,7 +1507,7 @@ mod tests {
             by_extension: false,
             progress: Arc::new(Mutex::new(Progress::new(state, "a.zip".into()))),
             cancel: Arc::new(AtomicBool::new(false)),
-            handle: None,
+            source: None,
         };
         d.items.push(item(State::Running));
         for _ in 0..MAX_ITEMS + 10 {
@@ -1375,11 +1530,17 @@ mod tests {
         fs::write(&part, b"neu").unwrap();
         // Inzwischen hat jemand "a.txt" angelegt.
         fs::write(dir.join("a.txt"), b"alt").unwrap();
-        let done = finish(&dir, "a.txt", &part).unwrap();
+        let (done, leftover) = finish(&dir, "a.txt", &part).unwrap();
+        assert!(!leftover);
         assert_eq!(done, dir.join("a (2).txt"));
         assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"alt");
         assert_eq!(fs::read(&done).unwrap(), b"neu");
         assert!(!part.exists());
+        // Auch der Ausweichweg ersetzt nichts.
+        fs::write(&part, b"x").unwrap();
+        let err = rename_noreplace(&part, &dir.join("a.txt")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"alt");
         let _ = fs::remove_dir_all(&dir);
     }
 

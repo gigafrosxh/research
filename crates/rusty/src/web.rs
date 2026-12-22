@@ -231,13 +231,23 @@ pub struct PageState {
     downloads: RefCell<Vec<DownloadRequest>>,
     blocker: SharedBlocker,
     token: Rc<str>,
-    /// Diese Datei-Adresse als Seite laden (es kam eine Webseite).
-    allow_once: RefCell<Option<Url>>,
+    /// Eindeutige Nummer der Web-Ansicht (für Downloads, die in ihren Tab
+    /// zurück sollen).
+    pub id: u64,
+    /// Zeitpunkt der letzten echten Eingabe (Klick, Enter, Leertaste), die
+    /// Rusty an die Seite weitergereicht hat. Nur sie erlaubt einen
+    /// Download ohne Rückfrage, und nur einen.
+    activation: Cell<Option<std::time::Instant>>,
     /// Blockierte Anfragen des aktuellen Dokuments, je Host.
     pub blocked: RefCell<BTreeMap<String, u32>>,
 }
 
 pub type SharedBlocker = Rc<RefCell<crate::blocker::Blocker>>;
+
+static NEXT_PAGE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// So lange nach einer echten Eingabe gilt eine Navigation als ihre Folge.
+const ACTIVATION_WINDOW: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Ein Download, den die App starten soll.
 pub struct DownloadRequest {
@@ -247,6 +257,8 @@ pub struct DownloadRequest {
     pub origin: crate::downloads::Origin,
     /// Nur wegen der Endung in der Adresse ein Download.
     pub by_extension: bool,
+    /// Auslösende Web-Ansicht und ihre Adresse zu dem Zeitpunkt.
+    pub source: Option<(u64, Url)>,
 }
 
 /// Erkennt die Umleitung des Download-Skripts. Ohne passendes Token
@@ -271,6 +283,7 @@ fn download_redirect(url: &Url, token: &str) -> Option<DownloadRequest> {
         name,
         origin: crate::downloads::Origin::Click,
         by_extension: !named,
+        source: None,
     })
 }
 
@@ -287,7 +300,8 @@ impl PageState {
             content,
             blocker,
             token,
-            allow_once: RefCell::new(None),
+            id: NEXT_PAGE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            activation: Cell::new(None),
             blocked: RefCell::new(BTreeMap::new()),
             title: RefCell::new(None),
             url: RefCell::new(url),
@@ -304,6 +318,18 @@ impl PageState {
             new_tabs: RefCell::new(Vec::new()),
             downloads: RefCell::new(Vec::new()),
         }
+    }
+}
+
+impl PageState {
+    /// Verbraucht die letzte echte Eingabe, wenn sie frisch genug ist.
+    fn take_activation(&self) -> bool {
+        let fresh = self
+            .activation
+            .get()
+            .is_some_and(|t| t.elapsed() < ACTIVATION_WINDOW);
+        self.activation.set(None);
+        fresh
     }
 }
 
@@ -347,43 +373,53 @@ impl WebViewDelegate for PageState {
             return;
         };
         let site = self.url.borrow().host_str().map(str::to_owned);
-        if !self.blocker.borrow().should_block(&host, site.as_deref()) {
+        let Some(rule) = self.blocker.borrow().should_block(&host, site.as_deref()) else {
             return;
+        };
+        {
+            let mut blocked = self.blocked.borrow_mut();
+            // Je Regel gezählt und begrenzt: zufällige Subdomains blähen
+            // die Liste nicht auf.
+            if blocked.len() < 200 || blocked.contains_key(&rule) {
+                *blocked.entry(rule).or_insert(0) += 1;
+            }
         }
-        *self.blocked.borrow_mut().entry(host).or_insert(0) += 1;
         let url = load.request.url.as_url().clone();
         load.intercept(WebResourceResponse::new(url)).cancel();
         self.ctx.request_repaint();
     }
 
     fn request_navigation(&self, _webview: WebView, request: NavigationRequest) {
-        // Unter dieser Datei-Adresse kam zuletzt eine Webseite: zeigen.
-        let once = self.allow_once.borrow_mut().take();
-        if once.as_ref() == Some(&request.url) {
-            request.allow();
-            return;
-        }
         let download = if request.url.host_str() == Some(DOWNLOAD_HOST) {
             // Unser Kunsthost wird nie geladen; ohne Token ignoriert.
             download_redirect(&request.url, &self.token)
         } else if crate::downloads::looks_like_download(&request.url) {
-            // Kein nachweisbarer Klick (Skript, Frame, Weiterleitung,
-            // Formular): Die Liste fragt nach.
             Some(DownloadRequest {
                 url: request.url.clone(),
                 name: None,
                 origin: crate::downloads::Origin::Page,
                 by_extension: true,
+                source: None,
             })
         } else {
             request.allow();
             return;
         };
         request.deny();
-        if let Some(download) = download {
-            self.downloads.borrow_mut().push(download);
-            self.ctx.request_repaint();
-        }
+        let Some(mut download) = download else {
+            return;
+        };
+        // Das Token beweist nichts: Seiten können Nutzerskripte in Servo
+        // 0.9 belauschen. Ohne Rückfrage lädt nur, was direkt auf eine
+        // echte Eingabe folgt, und je Eingabe nur ein Download.
+        download.origin = if self.take_activation() {
+            crate::downloads::Origin::Click
+        } else {
+            crate::downloads::Origin::Page
+        };
+        download.source = Some((self.id, self.url.borrow().clone()));
+        self.downloads.borrow_mut().push(download);
+        self.ctx.request_repaint();
     }
 
     fn notify_closed(&self, _webview: WebView) {
@@ -586,11 +622,9 @@ impl WebTab {
         std::mem::take(&mut *self.state.new_tabs.borrow_mut())
     }
 
-    /// Lädt eine Datei-Adresse als Seite, ohne dass sie wieder als
-    /// Download abgefangen wird.
-    pub fn load_as_page(&self, url: Url) {
-        *self.state.allow_once.borrow_mut() = Some(url.clone());
-        self.load(url);
+    /// Eindeutige Nummer dieser Web-Ansicht.
+    pub fn id(&self) -> u64 {
+        self.state.id
     }
 
     /// Downloads, die die Seite angestoßen hat.
@@ -1166,6 +1200,12 @@ impl WebTab {
                         self.pressed.set(self.pressed.get() | bit);
                         MouseButtonAction::Down
                     } else {
+                        // Ein Klick, dessen Drücken die Seite auch bekam.
+                        if self.pressed.get() & bit != 0
+                            && matches!(button, MouseButton::Primary | MouseButton::Auxiliary)
+                        {
+                            self.state.activation.set(Some(std::time::Instant::now()));
+                        }
                         self.pressed.set(self.pressed.get() & !bit);
                         MouseButtonAction::Up
                     };
@@ -1204,6 +1244,9 @@ impl WebTab {
                         } else {
                             KeyState::Up
                         };
+                        if pressed && named == NamedKey::Enter {
+                            self.state.activation.set(Some(std::time::Instant::now()));
+                        }
                         self.send_key(state, Key::Named(named));
                     }
                 }
@@ -1309,6 +1352,7 @@ impl WebTab {
                     name: None,
                     origin: crate::downloads::Origin::User,
                     by_extension: false,
+                    source: None,
                 });
             }
             (Next::Reader, PageControl::Menu(menu)) => {
