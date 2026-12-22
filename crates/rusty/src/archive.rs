@@ -237,6 +237,147 @@ fn extract_into(
     Ok(())
 }
 
+/// Packt `paths` (Dateien und Ordner aus demselben Ordner) in ein neues
+/// ZIP daneben: „name.zip“ für einen Eintrag, sonst „Archiv.zip“.
+/// Symbolische Links werden übersprungen (wie beim Entpacken). Bricht das
+/// Packen ab, bleibt keine halbe Datei liegen. Gibt das Archiv und die
+/// Zahl übersprungener Links zurück.
+pub fn compress(paths: &[PathBuf]) -> Result<(PathBuf, usize), String> {
+    let first = paths.first().ok_or("Nichts ausgewählt")?;
+    let dir = first.parent().ok_or("Kein übergeordneter Ordner")?;
+    let name = match paths {
+        [one] => format!(
+            "{}.zip",
+            one.file_name()
+                .map_or("Archiv".into(), |n| n.to_string_lossy())
+        ),
+        _ => "Archiv.zip".to_owned(),
+    };
+    // Teildatei exklusiv anlegen, am Ende unter freiem Namen ablegen.
+    let mut opened = None;
+    for n in 0..20 {
+        let part = dir.join(format!(".{name}.{n}.part"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+        {
+            Ok(file) => {
+                opened = Some((part, file));
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let (part, file) = opened.ok_or("Kein freier Name für die Teildatei")?;
+    let result = (|| {
+        let mut zip = zip::ZipWriter::new(io::BufWriter::new(file));
+        let mut budget = Budget::default();
+        for path in paths {
+            let base = path
+                .file_name()
+                .ok_or("Eintrag ohne Namen")?
+                .to_string_lossy()
+                .into_owned();
+            add_to_zip(&mut zip, path, &base, &mut budget)?;
+        }
+        let mut out = zip.finish().map_err(|e| e.to_string())?;
+        io::Write::flush(&mut out).map_err(|e| e.to_string())?;
+        out.get_ref().sync_all().map_err(|e| e.to_string())?;
+        Ok::<_, String>(budget.skipped)
+    })();
+    let skipped = match result {
+        Ok(skipped) => skipped,
+        Err(e) => {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    for _ in 0..20 {
+        let target = fileops::unique_path(dir, &name);
+        // Harter Link schlägt fehl, wenn das Ziel inzwischen existiert;
+        // so wird nie etwas ersetzt.
+        match fs::hard_link(&part, &target) {
+            Ok(()) => {
+                let _ = fs::remove_file(&part);
+                return Ok((target, skipped));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // Ohne harte Links (exFAT …): prüfen und umbenennen.
+                if target.symlink_metadata().is_ok() {
+                    continue;
+                }
+                return match fs::rename(&part, &target) {
+                    Ok(()) => Ok((target, skipped)),
+                    Err(e) => {
+                        let _ = fs::remove_file(&part);
+                        Err(e.to_string())
+                    }
+                };
+            }
+        }
+    }
+    let _ = fs::remove_file(&part);
+    Err("Kein freier Name für das Archiv".into())
+}
+
+/// Zählt beim Packen mit, damit ein riesiger Ordner nicht endlos läuft.
+#[derive(Default)]
+struct Budget {
+    entries: usize,
+    bytes: u64,
+    skipped: usize,
+}
+
+fn add_to_zip<W: io::Write + io::Seek>(
+    zip: &mut zip::ZipWriter<W>,
+    path: &Path,
+    name: &str,
+    budget: &mut Budget,
+) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
+    if meta.file_type().is_symlink() {
+        budget.skipped += 1;
+        return Ok(());
+    }
+    budget.entries += 1;
+    if budget.entries > MAX_ENTRIES {
+        return Err(format!("Zu viele Einträge, höchstens {MAX_ENTRIES}"));
+    }
+    let mut options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        options = options.unix_permissions(meta.permissions().mode() & 0o7777);
+    }
+    if meta.is_dir() {
+        zip.add_directory(format!("{name}/"), options)
+            .map_err(|e| e.to_string())?;
+        let mut children: Vec<_> = fs::read_dir(path)
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        children.sort_by_key(|c| c.file_name());
+        for child in children {
+            let child_name = format!("{name}/{}", child.file_name().to_string_lossy());
+            add_to_zip(zip, &child.path(), &child_name, budget)?;
+        }
+        return Ok(());
+    }
+    budget.bytes = budget.bytes.saturating_add(meta.len());
+    if budget.bytes > MAX_TOTAL {
+        return Err(format!("Zu groß, höchstens {}", format_size(MAX_TOTAL)));
+    }
+    let options = options.large_file(meta.len() >= u64::from(u32::MAX));
+    zip.start_file(name, options).map_err(|e| e.to_string())?;
+    let mut file = fs::File::open(path).map_err(|e| format!("{name}: {e}"))?;
+    io::copy(&mut file, zip).map_err(|e| format!("{name}: {e}"))?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,6 +388,43 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn packen_und_entpacken() {
+        let dir = temp("pack");
+        fs::create_dir_all(dir.join("Projekt/src")).unwrap();
+        fs::write(dir.join("Projekt/src/main.rs"), b"fn main() {}").unwrap();
+        fs::write(dir.join("Projekt/Lies mich.md"), "Grüße".as_bytes()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/passwd", dir.join("Projekt/link")).unwrap();
+        let (zip, skipped) = compress(&[dir.join("Projekt")]).unwrap();
+        assert_eq!(zip, dir.join("Projekt.zip"));
+        assert_eq!(skipped, usize::from(cfg!(unix)));
+        // Kein Rest der Teildatei.
+        let names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.ends_with(".part")), "{names:?}");
+        // Ein zweites Mal ersetzt nichts.
+        let (again, _) = compress(&[dir.join("Projekt")]).unwrap();
+        assert_eq!(again, dir.join("Projekt 2.zip"));
+        // Entpacken ergibt denselben Inhalt.
+        fs::rename(dir.join("Projekt"), dir.join("Original")).unwrap();
+        let out = extract(&zip).unwrap();
+        assert_eq!(fs::read(out.join("src/main.rs")).unwrap(), b"fn main() {}");
+        assert_eq!(
+            fs::read_to_string(out.join("Lies mich.md")).unwrap(),
+            "Grüße"
+        );
+        assert!(out.join("link").symlink_metadata().is_err());
+        // Mehrere Einträge: Archiv.zip.
+        fs::write(dir.join("a.txt"), b"a").unwrap();
+        fs::write(dir.join("b.txt"), b"b").unwrap();
+        let (many, _) = compress(&[dir.join("a.txt"), dir.join("b.txt")]).unwrap();
+        assert_eq!(many, dir.join("Archiv.zip"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
