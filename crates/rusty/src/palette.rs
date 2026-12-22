@@ -33,6 +33,8 @@ pub enum Command {
     Find,
     Reader,
     Split,
+    Screenshot,
+    CopyAddress,
     Mode(Mode),
     ZoomIn,
     ZoomOut,
@@ -131,6 +133,13 @@ fn commands() -> Vec<Item> {
             "⌘\\",
             Command::Split,
         ),
+        c(
+            icon::CAMERA,
+            "Bildschirmfoto der Seite",
+            "⌘⇧B",
+            Command::Screenshot,
+        ),
+        c(icon::LINK, "Adresse kopieren", "⌘⇧C", Command::CopyAddress),
         c(
             icon::SQUARES_FOUR,
             "Explorer: Raster oder Liste",
