@@ -131,25 +131,41 @@ impl RustyApp {
             return;
         }
         // Lokale Pfade öffnen den Datei-Explorer.
-        let expanded = expand_home(&input);
-        if expanded.is_absolute() && expanded.is_dir() {
-            self.open_folder(ctx, expanded, false);
+        if web::is_local_path(&input) {
+            let expanded = expand_home(&input);
+            if expanded.is_dir() {
+                self.open_folder(ctx, expanded, false);
+                return;
+            }
+            // Eine einzelne Datei zeigt Servo als file://-Seite an.
+            match url::Url::from_file_path(&expanded) {
+                Ok(url) => self.open_url(url),
+                Err(()) => {
+                    self.tabs[self.active].kind = TabKind::Search(input);
+                }
+            }
+            self.address = self.tabs[self.active].address();
             return;
         }
         if let Some(url) = web::parse_address(&input) {
-            let tab = &mut self.tabs[self.active];
-            match &mut tab.kind {
-                TabKind::Web(w) => w.load(url),
-                _ => {
-                    if let Some(w) = self.engine.as_ref().and_then(|e| e.open(url)) {
-                        tab.kind = TabKind::Web(Box::new(w));
-                    }
-                }
-            }
+            self.open_url(url);
         } else {
             self.tabs[self.active].kind = TabKind::Search(input);
         }
         self.address = self.tabs[self.active].address();
+    }
+
+    /// Lädt `url` im aktuellen Tab, als Web-Ansicht.
+    fn open_url(&mut self, url: url::Url) {
+        let tab = &mut self.tabs[self.active];
+        match &mut tab.kind {
+            TabKind::Web(w) => w.load(url),
+            _ => {
+                if let Some(w) = self.engine.as_ref().and_then(|e| e.open(url)) {
+                    tab.kind = TabKind::Web(Box::new(w));
+                }
+            }
+        }
     }
 
     fn open_folder(&mut self, ctx: &egui::Context, path: PathBuf, new_tab: bool) {
@@ -187,6 +203,7 @@ impl RustyApp {
                     self.select(last);
                     self.address_focus = true;
                 }
+                Action::CloseTab(i) if i >= self.tabs.len() => {}
                 Action::CloseTab(i) => {
                     if self.tabs.len() == 1 {
                         self.tabs[0] = Tab {
@@ -525,9 +542,7 @@ impl RustyApp {
         );
         let ui = &mut child;
         let (glyph, color) = match &self.tabs[self.active].kind {
-            TabKind::Web(_) if self.address.starts_with("https://") => {
-                (icon::LOCK_SIMPLE, theme::TEXT_DIM)
-            }
+            TabKind::Web(w) if w.url().scheme() == "https" => (icon::LOCK_SIMPLE, theme::TEXT_DIM),
             TabKind::Start => (icon::MAGNIFYING_GLASS, theme::TEXT_DIM),
             _ => self.tabs[self.active].icon(),
         };

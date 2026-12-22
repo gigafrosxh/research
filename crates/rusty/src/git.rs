@@ -10,10 +10,21 @@ use std::process::Command;
 use crate::explorer::Entry;
 
 fn git(dir: &Path, args: &[&str]) -> Option<String> {
+    // Sicherheit: Ein fremdes Repository kann in seiner .git/config Programme
+    // eintragen, die Git bei `status` ausführt (core.fsmonitor). Das schalten
+    // wir hart ab. Ohne optionale Sperren verändern wir am Repository nichts.
     let output = Command::new("git")
         .arg("-C")
         .arg(dir)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "--no-optional-locks",
+        ])
         .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .ok()?;
     output
@@ -56,7 +67,7 @@ pub fn annotate(dir: &Path, entries: &mut [Entry]) -> Option<String> {
             let prefix = format!("{rel}/");
             changes
                 .iter()
-                .filter(|(path, _)| path.starts_with(&prefix))
+                .filter(|(path, _)| *path == &rel || path.starts_with(&prefix))
                 .map(|(_, code)| *code)
                 .max_by_key(|code| priority(*code))
         } else {
@@ -74,13 +85,16 @@ pub fn parse_porcelain(raw: &str) -> HashMap<String, char> {
         if item.len() < 4 {
             continue;
         }
-        let (code, path) = item.split_at(3);
+        // Die ersten drei Zeichen sind ASCII ("XY "), der Pfad kann Umlaute haben.
+        let Some((code, path)) = item.split_at_checked(3) else {
+            continue;
+        };
         let mut chars = code.chars();
         let (x, y) = (chars.next().unwrap_or(' '), chars.next().unwrap_or(' '));
         let status = match (x, y) {
             ('?', '?') => '?',
-            ('R', _) | (_, 'R') => {
-                // Bei Umbenennungen folgt der alte Pfad als eigenes Feld.
+            ('R' | 'C', _) | (_, 'R' | 'C') => {
+                // Bei Umbenennungen und Kopien folgt der alte Pfad als eigenes Feld.
                 parts.next();
                 'R'
             }
@@ -122,12 +136,15 @@ mod tests {
 
     #[test]
     fn porcelain_lesen() {
-        let raw = " M src/main.rs\0A  neu.txt\0?? notizen/\0R  neu.rs\0alt.rs\0";
+        let raw = " M src/main.rs\0A  neu.txt\0?? notizen/\0R  neu.rs\0alt.rs\0C  kopie.rs\0quelle.rs\0?? größe.txt\0";
         let map = parse_porcelain(raw);
         assert_eq!(map["src/main.rs"], 'M');
         assert_eq!(map["neu.txt"], 'A');
         assert_eq!(map["notizen"], '?');
         assert_eq!(map["neu.rs"], 'R');
         assert!(!map.contains_key("alt.rs"));
+        assert_eq!(map["kopie.rs"], 'R');
+        assert!(!map.contains_key("quelle.rs"));
+        assert_eq!(map["größe.txt"], '?');
     }
 }

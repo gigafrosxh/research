@@ -51,7 +51,9 @@ pub struct ExplorerTab {
     branch: Option<String>,
     loading: Option<Receiver<Listing>>,
     took_ms: u128,
-    selected: Option<usize>,
+    /// Ausgewählter Eintrag, als Pfad gemerkt, damit Sortieren und Filtern
+    /// die Auswahl nicht auf eine andere Datei verschieben.
+    selected: Option<PathBuf>,
     filter: String,
     show_hidden: bool,
     sort_by: SortBy,
@@ -64,7 +66,9 @@ pub struct ExplorerTab {
 /// Inhalt des Vorschau-Panels (Leertaste, wie Quick Look).
 struct Preview {
     entry: Entry,
-    text: Result<String, String>,
+    /// `None`, solange die Datei noch im Hintergrund gelesen wird.
+    text: Option<Result<String, String>>,
+    pending: Option<Receiver<Result<String, String>>>,
 }
 
 impl ExplorerTab {
@@ -140,6 +144,9 @@ impl ExplorerTab {
     fn load(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.path = path.clone();
         self.selected = None;
+        // Alte Einträge sofort verwerfen: Sie gehören nicht zum neuen Ordner.
+        self.entries.clear();
+        self.error = None;
         self.preview = None;
         let (tx, rx) = mpsc::channel();
         let ctx = ctx.clone();
@@ -281,14 +288,19 @@ impl ExplorerTab {
         // Tastatur: Pfeile wählen, Enter öffnet, Leertaste zeigt Vorschau.
         if !ctx.egui_wants_keyboard_input() {
             ui.input(|i| {
+                let current = self.selected_index(&visible);
+                let mut next = None;
                 if i.key_pressed(egui::Key::ArrowDown) {
-                    self.selected = next_in(&visible, self.selected, 1);
+                    next = next_in(&visible, current, 1);
                 }
                 if i.key_pressed(egui::Key::ArrowUp) {
-                    self.selected = next_in(&visible, self.selected, -1);
+                    next = next_in(&visible, current, -1);
+                }
+                if let Some(n) = next {
+                    self.selected = Some(self.entries[n].path.clone());
                 }
                 if i.key_pressed(egui::Key::Enter) {
-                    open = self.selected;
+                    open = current;
                 }
                 if i.key_pressed(egui::Key::Space) {
                     toggle_preview = true;
@@ -322,8 +334,7 @@ impl ExplorerTab {
                 self.table(ui, &visible, &mut open);
             });
 
-        if let Some(index) = open {
-            let entry = self.entries[index].clone();
+        if let Some(entry) = open.and_then(|i| self.entries.get(i)).cloned() {
             if entry.is_dir {
                 self.navigate(&ctx, entry.path);
             } else if let Err(err) = open::that_detached(&entry.path) {
@@ -331,8 +342,9 @@ impl ExplorerTab {
             }
         }
         if toggle_preview {
-            self.toggle_preview();
+            self.toggle_preview(&visible);
         }
+        self.poll_preview();
     }
 
     pub fn status_text(&self) -> String {
@@ -413,7 +425,7 @@ impl ExplorerTab {
                 body.rows(row_height, visible.len(), |mut row| {
                     let index = visible[row.index()];
                     let entry = &self.entries[index];
-                    row.set_selected(self.selected == Some(index));
+                    row.set_selected(self.selected.as_ref() == Some(&entry.path));
                     row.col(|ui| {
                         let (glyph, color) = file_icon(entry);
                         let name = if entry.hidden {
@@ -450,7 +462,7 @@ impl ExplorerTab {
                     });
                     let response = row.response();
                     if response.clicked() {
-                        self.selected = Some(index);
+                        self.selected = Some(self.entries[index].path.clone());
                     }
                     if response.double_clicked() {
                         *open = Some(index);
@@ -468,22 +480,56 @@ impl ExplorerTab {
         }
     }
 
-    fn toggle_preview(&mut self) {
+    fn selected_index(&self, visible: &[usize]) -> Option<usize> {
+        let selected = self.selected.as_ref()?;
+        visible
+            .iter()
+            .copied()
+            .find(|&i| &self.entries[i].path == selected)
+    }
+
+    fn toggle_preview(&mut self, visible: &[usize]) {
         if self.preview.is_some() {
             self.preview = None;
             return;
         }
-        let Some(index) = self.selected else { return };
-        let entry = &self.entries[index];
-        let text = if entry.is_dir {
-            Ok(format!("Ordner: {}", entry.path.display()))
-        } else {
-            read_preview(&entry.path)
+        let Some(entry) = self
+            .selected_index(visible)
+            .map(|i| self.entries[i].clone())
+        else {
+            return;
         };
-        self.preview = Some(Preview {
-            entry: entry.clone(),
-            text,
+        if entry.is_dir {
+            self.preview = Some(Preview {
+                text: Some(Ok(format!("Ordner: {}", entry.path.display()))),
+                pending: None,
+                entry,
+            });
+            return;
+        }
+        // Lesen im Hintergrund: Netzlaufwerke oder Pipes dürfen das Fenster
+        // nicht einfrieren.
+        let (tx, rx) = mpsc::channel();
+        let path = entry.path.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_preview(&path));
         });
+        self.preview = Some(Preview {
+            entry,
+            text: None,
+            pending: Some(rx),
+        });
+    }
+
+    fn poll_preview(&mut self) {
+        if let Some(preview) = &mut self.preview {
+            if let Some(rx) = &preview.pending {
+                if let Ok(text) = rx.try_recv() {
+                    preview.text = Some(text);
+                    preview.pending = None;
+                }
+            }
+        }
     }
 
     fn preview_ui(&mut self, ui: &mut egui::Ui) {
@@ -530,10 +576,15 @@ impl ExplorerTab {
             });
         ui.separator();
         egui::ScrollArea::both().show(ui, |ui| match &preview.text {
-            Ok(text) => {
+            None => {
+                ui.spinner();
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Some(Ok(text)) => {
                 ui.add(egui::Label::new(RichText::new(text).monospace()).selectable(true));
             }
-            Err(err) => {
+            Some(Err(err)) => {
                 ui.label(RichText::new(err).color(theme::TEXT_DIM));
             }
         });
@@ -576,6 +627,10 @@ pub fn read_dir(path: &Path) -> Result<Vec<Entry>, String> {
 fn read_preview(path: &Path) -> Result<String, String> {
     use std::io::Read;
     const LIMIT: usize = 64 * 1024;
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("Keine Vorschau: keine normale Datei.".to_owned());
+    }
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; LIMIT];
     let n = file.read(&mut buf).map_err(|e| e.to_string())?;

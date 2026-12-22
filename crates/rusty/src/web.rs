@@ -278,7 +278,9 @@ impl WebTab {
                     button,
                     pressed,
                     ..
-                } if rect.contains(pos) => {
+                } if rect.contains(pos) || !pressed => {
+                    // Loslassen immer weitergeben, auch außerhalb der Seite,
+                    // sonst bleibt z. B. eine Textauswahl "hängen".
                     let button = match button {
                         egui::PointerButton::Primary => MouseButton::Primary,
                         egui::PointerButton::Secondary => MouseButton::Secondary,
@@ -379,16 +381,57 @@ pub fn parse_address(input: &str) -> Option<Url> {
     if input.is_empty() || input.contains(' ') {
         return None;
     }
+    // Lokale Pfade sind nie Web-Adressen; sonst ginge z. B. "/Users/a/b.txt"
+    // als https-Anfrage an einen fremden Server.
+    if is_local_path(input) {
+        return None;
+    }
     if let Ok(url) = Url::parse(input) {
         if matches!(url.scheme(), "http" | "https" | "file" | "data" | "about") {
             return Some(url);
         }
     }
-    let looks_like_host = input.contains('.') || input.starts_with("localhost");
+    // Host ist alles bis zum ersten "/", ohne Port.
+    let host = input.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = host.rsplit_once(':').map_or(host, |(h, port)| {
+        if port.chars().all(|c| c.is_ascii_digit()) {
+            h
+        } else {
+            host
+        }
+    });
+    let valid_chars = host
+        .chars()
+        .all(|c| c.is_alphanumeric() || c == '-' || c == '.');
+    let looks_like_host = host == "localhost"
+        || (valid_chars
+            && host.contains('.')
+            && !host.starts_with('.')
+            && !host.ends_with('.')
+            && host.rsplit('.').next().is_some_and(|tld| {
+                tld.chars().any(char::is_alphabetic) || host.split('.').count() == 4
+            }));
     if looks_like_host {
-        return Url::parse(&format!("https://{input}")).ok();
+        let scheme = if host == "localhost" || host.starts_with("127.") {
+            "http"
+        } else {
+            "https"
+        };
+        return Url::parse(&format!("{scheme}://{input}")).ok();
     }
     None
+}
+
+/// `true` für Eingaben wie `/Users/…`, `~/…`, `C:\…` oder `\\server\…`.
+pub fn is_local_path(input: &str) -> bool {
+    let bytes = input.as_bytes();
+    input.starts_with('/')
+        || input.starts_with('~')
+        || input.starts_with('\\')
+        || (bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/'))
 }
 
 #[cfg(test)]
@@ -407,6 +450,19 @@ mod tests {
         );
         assert!(parse_address("wie schnell ist rust").is_none());
         assert!(parse_address("rust").is_none());
+        assert!(parse_address("/Users/daniel/notizen.txt").is_none());
+        assert!(parse_address("~/a.b").is_none());
+        assert!(parse_address("C:\\Users\\a.txt").is_none());
+        assert!(parse_address("localhosting").is_none());
+        assert!(parse_address("datei.").is_none());
+        assert_eq!(
+            parse_address("localhost:8080/test").unwrap().as_str(),
+            "http://localhost:8080/test"
+        );
+        assert_eq!(
+            parse_address("docs.rs/serde").unwrap().as_str(),
+            "https://docs.rs/serde"
+        );
         assert!(parse_address("").is_none());
     }
 }
