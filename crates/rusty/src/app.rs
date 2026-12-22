@@ -249,7 +249,8 @@ impl RustyApp {
         // nicht bei jedem Start wieder zuschlagen.
         let crashed = !settings.clean_exit;
         // Kommandozeile geht vor, sonst je nach Einstellung die letzte Sitzung.
-        let (targets, active, pinned) = if !open.is_empty() {
+        let from_command_line = !open.is_empty();
+        let (targets, active, pinned) = if from_command_line {
             (open, 0, 0)
         } else {
             match settings.startup {
@@ -269,7 +270,9 @@ impl RustyApp {
             .map(|(i, t)| (t, i < pinned, i == active))
             .collect();
         let mut dropped = Vec::new();
-        if crashed {
+        // Nur Seiten der alten Sitzung zurückhalten; was in der Kommandozeile
+        // steht, will man jetzt sehen.
+        if crashed && !from_command_line {
             restore.retain(|(t, ..)| {
                 let web = t.starts_with("http://") || t.starts_with("https://");
                 if web {
@@ -690,6 +693,37 @@ impl RustyApp {
             .get(self.active)
             .map(Tab::address)
             .unwrap_or_default();
+    }
+
+    /// Übernimmt Tabs, die Webseiten geöffnet haben (`window.open`,
+    /// `target=_blank`, „Link in neuem Tab öffnen“). Sie kommen direkt
+    /// rechts neben ihren Ursprung, hinter die angehefteten Tabs.
+    fn adopt_new_tabs(&mut self) {
+        for source in (0..self.tabs.len()).rev() {
+            let TabKind::Web(w) = &self.tabs[source].kind else {
+                continue;
+            };
+            let opened = w.take_new_tabs();
+            let pinned = self.tabs.iter().filter(|t| t.pinned).count();
+            let first = (source + 1).max(pinned);
+            for (at, tab) in (first..).zip(opened) {
+                tab.set_active(false);
+                self.tabs.insert(
+                    at,
+                    Tab {
+                        kind: TabKind::Web(Box::new(tab)),
+                        pinned: false,
+                    },
+                );
+                if self.active >= at {
+                    self.active += 1;
+                }
+                // Wie in anderen Browsern: der neue Tab kommt nach vorn.
+                if source == self.active {
+                    self.select(at);
+                }
+            }
+        }
     }
 
     /// Verarbeitet eine Eingabe aus Adressleiste oder Startseite.
@@ -1848,6 +1882,10 @@ impl RustyApp {
                 ui.horizontal_centered(|ui| {
                     let text = match &self.tabs[self.active].kind {
                         TabKind::Files(f) => f.status_text(),
+                        // Über einem Link: wohin er führt, wie in anderen Browsern.
+                        TabKind::Web(w) if w.state.status.borrow().is_some() => {
+                            w.state.status.borrow().clone().unwrap_or_default()
+                        }
                         TabKind::Web(w) if w.state.loading.get() => "Lädt…".to_owned(),
                         TabKind::Web(_) => "Fertig".to_owned(),
                         TabKind::Search(s) => s.status_text(),
@@ -1956,6 +1994,7 @@ impl eframe::App for RustyApp {
         self.toolbar(ui);
         self.status_bar(ui);
         self.content(ui);
+        self.adopt_new_tabs();
         self.run_actions(&ctx);
         self.record_visits();
         self.autosave_session();
