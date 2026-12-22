@@ -18,6 +18,7 @@ url = "2"
 # Downloads: Servo lädt selbst keine Dateien herunter.
 ureq = "3"
 data-url = "0.3"
+percent-encoding = "2"
 euclid = "0.22"
 dpi = "0.1"
 dirs = "6"
