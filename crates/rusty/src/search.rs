@@ -1,0 +1,704 @@
+//! Suche und Index-Verwaltung in der Oberfläche.
+//!
+//! Die eigentliche Suchmaschine steckt im Crate `rusty-search`. Hier sind
+//! die Suchergebnisseite mit Sofortantwort und die Seite „Suchindex“, auf der
+//! man den Crawler startet und anhält.
+
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+
+use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
+use egui_phosphor::regular as icon;
+use rusty_search::{CrawlConfig, CrawlEvent, Results, SearchIndex, StopHandle};
+use url::Url;
+
+use crate::local_files::{self, FileHit};
+use crate::theme;
+
+/// Treffer pro Seite.
+const PAGE_SIZE: usize = 10;
+
+/// Gemeinsamer Zugriff auf den Index für alle Tabs.
+#[derive(Clone)]
+pub struct SearchService {
+    index: Option<Arc<SearchIndex>>,
+    error: Option<String>,
+}
+
+impl SearchService {
+    pub fn open() -> Self {
+        match SearchIndex::open(&SearchIndex::default_dir()) {
+            Ok(index) => Self {
+                index: Some(Arc::new(index)),
+                error: None,
+            },
+            Err(e) => Self {
+                index: None,
+                error: Some(e.to_string()),
+            },
+        }
+    }
+
+    pub fn len(&self) -> u64 {
+        self.index.as_ref().map(|i| i.len()).unwrap_or(0)
+    }
+}
+
+/// Was die Ergebnisseite dem Fenster mitteilt.
+pub enum SearchAction {
+    Open(String),
+    OpenIndexPage,
+    /// Neue Suche, z. B. aus dem Suchfeld der Ergebnisseite.
+    Searched(String),
+}
+
+/// Wo gesucht wird.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scope {
+    Web,
+    Files,
+}
+
+/// Ein Tab mit Suchergebnissen.
+pub struct SearchTab {
+    pub query: String,
+    input: String,
+    scope: Scope,
+    page: usize,
+    results: Result<Results, String>,
+    files: Option<Vec<FileHit>>,
+    files_pending: Option<Receiver<Vec<FileHit>>>,
+}
+
+impl SearchTab {
+    pub fn new(service: &SearchService, query: String) -> Self {
+        let mut tab = Self {
+            input: query.clone(),
+            query,
+            scope: Scope::Web,
+            page: 0,
+            results: Ok(Results::default()),
+            files: None,
+            files_pending: None,
+        };
+        tab.run(service);
+        tab
+    }
+
+    /// Startet eine neue Suche mit `query`.
+    fn search(&mut self, service: &SearchService, query: String) {
+        self.query = query;
+        self.page = 0;
+        self.files = None;
+        self.files_pending = None;
+        self.run(service);
+        if self.scope == Scope::Files {
+            self.start_file_search();
+        }
+    }
+
+    fn start_file_search(&mut self) {
+        if self.files.is_some() || self.files_pending.is_some() {
+            return;
+        }
+        let root = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
+        self.files_pending = Some(local_files::search_async(
+            root,
+            self.query.clone(),
+            local_files::Limits::default(),
+        ));
+    }
+
+    fn run(&mut self, service: &SearchService) {
+        self.results = match &service.index {
+            Some(index) => index
+                .search(&self.query, self.page * PAGE_SIZE, PAGE_SIZE)
+                .map_err(|e| e.to_string()),
+            None => Err(service
+                .error
+                .clone()
+                .unwrap_or_else(|| "Index nicht verfügbar".into())),
+        };
+    }
+
+    pub fn status_text(&self) -> String {
+        if self.scope == Scope::Files {
+            return match &self.files {
+                Some(f) => format!("{} Dateien im Benutzerordner gefunden", f.len()),
+                None => "Durchsuche Dateien…".into(),
+            };
+        }
+        match &self.results {
+            Ok(r) => format!("{} Treffer in {} ms · eigener Index", r.total, r.took_ms),
+            Err(_) => "Suche nicht verfügbar".into(),
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, service: &SearchService) -> Option<SearchAction> {
+        let mut action = None;
+        let mut new_page = None;
+        let mut new_query = None;
+        let mut new_scope = None;
+        if let Some(rx) = &self.files_pending {
+            if let Ok(hits) = rx.try_recv() {
+                self.files = Some(hits);
+                self.files_pending = None;
+            } else {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(100));
+            }
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(40, 28))
+                .show(ui, |ui| {
+                    ui.set_max_width(780.0);
+                    // Kopf wie im Codex-Entwurf: Logo, Suchfeld, Knopf.
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::GEAR_SIX).size(26.0).color(theme::RUST));
+                        ui.label(RichText::new("Rusty").size(22.0).strong());
+                        ui.add_space(10.0);
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut self.input)
+                                .hint_text("Suchen")
+                                .desired_width((ui.available_width() - 90.0).max(120.0))
+                                .margin(egui::vec2(12.0, 8.0))
+                                .font(egui::FontId::proportional(15.0)),
+                        );
+                        let enter =
+                            field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if accent_button(ui, "Suchen").clicked() || enter {
+                            let q = self.input.trim().to_owned();
+                            if !q.is_empty() {
+                                new_query = Some(q);
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        for (scope, glyph, label) in [
+                            (Scope::Web, icon::GLOBE, "Web"),
+                            (Scope::Files, icon::FOLDER_SIMPLE, "Dateien"),
+                        ] {
+                            let active = self.scope == scope;
+                            let color = if active { theme::RUST } else { theme::TEXT_DIM };
+                            let resp = ui.add(
+                                egui::Button::new(
+                                    RichText::new(format!("{glyph}  {label}")).color(color),
+                                )
+                                .frame(false),
+                            );
+                            if active {
+                                let r = resp.rect;
+                                ui.painter().line_segment(
+                                    [
+                                        r.left_bottom() + egui::vec2(0.0, 3.0),
+                                        r.right_bottom() + egui::vec2(0.0, 3.0),
+                                    ],
+                                    Stroke::new(2.0, theme::RUST),
+                                );
+                            }
+                            if resp.clicked() && !active {
+                                new_scope = Some(scope);
+                            }
+                        }
+                    });
+                    ui.separator();
+                    if self.scope == Scope::Files {
+                        self.files_ui(ui, &mut action);
+                        return;
+                    }
+                    let results = match &self.results {
+                        Ok(r) => r,
+                        Err(e) => {
+                            ui.add_space(12.0);
+                            card(ui, false, |ui| {
+                                ui.label(RichText::new("Suche nicht verfügbar").strong());
+                                ui.label(RichText::new(e).color(theme::TEXT_DIM));
+                            });
+                            return;
+                        }
+                    };
+                    ui.label(
+                        RichText::new(format!(
+                            "{} Treffer in {} ms · {} Seiten im eigenen Index",
+                            results.total,
+                            results.took_ms,
+                            service.len()
+                        ))
+                        .color(theme::TEXT_DIM),
+                    );
+                    ui.add_space(14.0);
+
+                    if results.hits.is_empty() {
+                        card(ui, false, |ui| {
+                            if service.len() == 0 {
+                                ui.label(RichText::new("Der Suchindex ist noch leer").strong());
+                                ui.label(
+                                    RichText::new(
+                                        "Rusty sucht nur in Seiten, die sein eigener Crawler \
+                                         besucht hat. Bau den Index einmal auf, dann geht's los.",
+                                    )
+                                    .color(theme::TEXT_DIM),
+                                );
+                            } else {
+                                ui.label(RichText::new("Nichts gefunden").strong());
+                                ui.label(
+                                    RichText::new(
+                                        "Versuch andere Wörter oder erweitere den Index um \
+                                         neue Start-Adressen.",
+                                    )
+                                    .color(theme::TEXT_DIM),
+                                );
+                            }
+                            ui.add_space(6.0);
+                            if accent_button(ui, &format!("{}  Suchindex öffnen", icon::DATABASE))
+                                .clicked()
+                            {
+                                action = Some(SearchAction::OpenIndexPage);
+                            }
+                        });
+                        return;
+                    }
+
+                    // Sofortantwort: der beste Treffer, hervorgehoben (Idee aus dem Gemini-Entwurf).
+                    if self.page == 0 {
+                        if let Some(best) = results.hits.first() {
+                            card(ui, true, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(icon::SPARKLE).color(theme::RUST));
+                                    ui.label(
+                                        RichText::new("Sofortantwort")
+                                            .strong()
+                                            .color(theme::COPPER),
+                                    );
+                                });
+                                ui.add_space(2.0);
+                                ui.label(RichText::new(&best.snippet).size(15.0));
+                                ui.add_space(4.0);
+                                let link = ui
+                                    .link(RichText::new(format!("Quelle: {}", best.title)).small());
+                                if link.clicked() {
+                                    action = Some(SearchAction::Open(best.url.clone()));
+                                }
+                            });
+                            ui.add_space(16.0);
+                        }
+                    }
+
+                    for hit in &results.hits {
+                        let host = Url::parse(&hit.url)
+                            .ok()
+                            .and_then(|u| u.host_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(icon::GLOBE).small().color(theme::TEXT_DIM));
+                            ui.label(RichText::new(host).small().color(theme::TEXT_DIM));
+                        });
+                        let title = ui.add(
+                            egui::Label::new(
+                                RichText::new(&hit.title).size(17.0).color(theme::COPPER),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if title.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if title.clicked() {
+                            action = Some(SearchAction::Open(hit.url.clone()));
+                        }
+                        ui.label(
+                            RichText::new(&hit.url)
+                                .small()
+                                .color(theme::GREEN.gamma_multiply(0.8)),
+                        );
+                        ui.label(RichText::new(&hit.snippet).color(theme::TEXT));
+                        ui.add_space(14.0);
+                    }
+
+                    let pages = results.total.div_ceil(PAGE_SIZE);
+                    if pages > 1 {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(
+                                    self.page > 0,
+                                    egui::Button::new(format!("{}  Zurück", icon::CARET_LEFT)),
+                                )
+                                .clicked()
+                            {
+                                new_page = Some(self.page - 1);
+                            }
+                            ui.label(
+                                RichText::new(format!("Seite {} von {pages}", self.page + 1))
+                                    .color(theme::TEXT_DIM),
+                            );
+                            if ui
+                                .add_enabled(
+                                    self.page + 1 < pages,
+                                    egui::Button::new(format!("Weiter  {}", icon::CARET_RIGHT)),
+                                )
+                                .clicked()
+                            {
+                                new_page = Some(self.page + 1);
+                            }
+                        });
+                    }
+                });
+        });
+        if let Some(page) = new_page {
+            self.page = page;
+            self.run(service);
+        }
+        if let Some(scope) = new_scope {
+            self.scope = scope;
+            if scope == Scope::Files {
+                self.start_file_search();
+            }
+        }
+        if let Some(q) = new_query {
+            self.search(service, q.clone());
+            action = Some(SearchAction::Searched(q));
+        }
+        action
+    }
+
+    fn files_ui(&self, ui: &mut egui::Ui, action: &mut Option<SearchAction>) {
+        let Some(hits) = &self.files else {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new("Durchsuche deinen Benutzerordner…").color(theme::TEXT_DIM));
+            });
+            return;
+        };
+        ui.label(
+            RichText::new(format!(
+                "{} Treffer für „{}“ im Benutzerordner",
+                hits.len(),
+                self.query
+            ))
+            .color(theme::TEXT_DIM),
+        );
+        ui.add_space(8.0);
+        if hits.is_empty() {
+            ui.label("Keine Datei mit diesem Namen gefunden.");
+        }
+        for hit in hits {
+            let name = hit
+                .path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let glyph = if hit.is_dir {
+                icon::FOLDER_SIMPLE
+            } else {
+                icon::FILE
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(glyph).size(18.0).color(theme::RUST));
+                ui.vertical(|ui| {
+                    let title = ui.add(
+                        egui::Label::new(RichText::new(&name).size(15.0).color(theme::COPPER))
+                            .sense(egui::Sense::click()),
+                    );
+                    if title.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if title.clicked() {
+                        if hit.is_dir {
+                            *action = Some(SearchAction::Open(hit.path.display().to_string()));
+                        } else {
+                            let _ = open::that_detached(&hit.path);
+                        }
+                    }
+                    let parent = hit
+                        .path
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default();
+                    let folder = ui.add(
+                        egui::Label::new(
+                            RichText::new(parent.clone()).small().color(theme::TEXT_DIM),
+                        )
+                        .sense(egui::Sense::click()),
+                    );
+                    if folder.clicked() {
+                        *action = Some(SearchAction::Open(parent));
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+    }
+}
+
+/// Ein laufender oder beendeter Crawl.
+struct CrawlRun {
+    events: Receiver<CrawlEvent>,
+    stop: StopHandle,
+    log: Vec<CrawlEvent>,
+    indexed: usize,
+    finished: bool,
+}
+
+/// Seite „Suchindex“: Start-Adressen, Fortschritt, Start und Stopp.
+pub struct IndexTab {
+    seeds: String,
+    max_pages: usize,
+    max_depth: usize,
+    same_host: bool,
+    run: Option<CrawlRun>,
+}
+
+impl IndexTab {
+    pub fn new() -> Self {
+        Self {
+            seeds: rusty_search::DEFAULT_SEEDS.join("\n"),
+            max_pages: 300,
+            max_depth: 3,
+            same_host: true,
+            run: None,
+        }
+    }
+
+    pub fn is_crawling(&self) -> bool {
+        self.run.as_ref().is_some_and(|r| !r.finished)
+    }
+
+    pub fn status_text(&self, service: &SearchService) -> String {
+        match &self.run {
+            Some(r) if !r.finished => format!("Crawler läuft · {} Seiten neu indexiert", r.indexed),
+            _ => format!("{} Seiten im Index", service.len()),
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context, service: &SearchService) {
+        let Some(index) = service.index.clone() else {
+            return;
+        };
+        let seeds: Vec<Url> = self
+            .seeds
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .filter_map(|l| {
+                Url::parse(l)
+                    .or_else(|_| Url::parse(&format!("https://{l}")))
+                    .ok()
+            })
+            .collect();
+        if seeds.is_empty() {
+            return;
+        }
+        let config = CrawlConfig {
+            seeds,
+            max_pages: self.max_pages,
+            max_depth: self.max_depth,
+            same_host: self.same_host,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let stop = StopHandle::default();
+        let thread_stop = stop.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = rusty_search::crawl(&config, &index, &thread_stop, |event| {
+                let _ = tx.send(event);
+                ctx.request_repaint();
+            });
+            if let Err(e) = result {
+                let _ = tx.send(CrawlEvent::Failed {
+                    url: String::new(),
+                    error: format!("Index-Fehler: {e}"),
+                });
+                let _ = tx.send(CrawlEvent::Finished {
+                    indexed: 0,
+                    stopped: true,
+                });
+            }
+            ctx.request_repaint();
+        });
+        self.run = Some(CrawlRun {
+            events: rx,
+            stop,
+            log: Vec::new(),
+            indexed: 0,
+            finished: false,
+        });
+    }
+
+    fn poll(&mut self) {
+        let Some(run) = &mut self.run else { return };
+        while let Ok(event) = run.events.try_recv() {
+            match &event {
+                CrawlEvent::Indexed { count, .. } => run.indexed = *count,
+                CrawlEvent::Finished { .. } => run.finished = true,
+                _ => {}
+            }
+            run.log.push(event);
+            if run.log.len() > 500 {
+                run.log.remove(0);
+            }
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, service: &SearchService) {
+        self.poll();
+        let ctx = ui.ctx().clone();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(40, 28))
+                .show(ui, |ui| {
+                    ui.set_max_width(820.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(icon::DATABASE).size(24.0).color(theme::RUST));
+                        ui.label(RichText::new("Suchindex").size(24.0).strong());
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "{} Seiten · gespeichert unter {}",
+                            service.len(),
+                            SearchIndex::default_dir().display()
+                        ))
+                        .color(theme::TEXT_DIM),
+                    );
+                    ui.add_space(14.0);
+
+                    card(ui, false, |ui| {
+                        ui.label(RichText::new("Start-Adressen").strong());
+                        ui.label(
+                            RichText::new("Eine pro Zeile. Der Crawler folgt Links von dort aus.")
+                                .small()
+                                .color(theme::TEXT_DIM),
+                        );
+                        ui.add_enabled(
+                            !self.is_crawling(),
+                            egui::TextEdit::multiline(&mut self.seeds)
+                                .desired_rows(5)
+                                .desired_width(f32::INFINITY)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Höchstens");
+                            ui.add_enabled(
+                                !self.is_crawling(),
+                                egui::DragValue::new(&mut self.max_pages).range(1..=100_000).suffix(" Seiten"),
+                            );
+                            ui.label("· Tiefe");
+                            ui.add_enabled(!self.is_crawling(), egui::DragValue::new(&mut self.max_depth).range(0..=10));
+                            ui.add_enabled(
+                                !self.is_crawling(),
+                                egui::Checkbox::new(&mut self.same_host, "nur auf denselben Websites bleiben"),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if self.is_crawling() {
+                                if ui.button(format!("{}  Anhalten", icon::PAUSE)).clicked() {
+                                    if let Some(run) = &self.run {
+                                        run.stop.stop();
+                                    }
+                                }
+                                ui.spinner();
+                            } else if accent_button(ui, &format!("{}  Crawler starten", icon::PLAY)).clicked() {
+                                self.start(&ctx, service);
+                            }
+                            ui.label(
+                                RichText::new(
+                                    "Beachtet robots.txt, wartet pro Website mindestens 1 s zwischen Abrufen.",
+                                )
+                                .small()
+                                .color(theme::TEXT_DIM),
+                            );
+                        });
+                    });
+
+                    if let Some(run) = &self.run {
+                        ui.add_space(14.0);
+                        ui.label(
+                            RichText::new(if run.finished {
+                                format!("Fertig · {} Seiten indexiert", run.indexed)
+                            } else {
+                                format!("Läuft · {} Seiten indexiert", run.indexed)
+                            })
+                            .strong(),
+                        );
+                        if self.max_pages > 0 {
+                            ui.add(
+                                egui::ProgressBar::new((run.indexed as f32 / self.max_pages as f32).min(1.0))
+                                    .fill(theme::RUST)
+                                    .desired_height(6.0),
+                            );
+                        }
+                        ui.add_space(6.0);
+                        for event in run.log.iter().rev().take(60) {
+                            let (glyph, color, text) = match event {
+                                CrawlEvent::Indexed { url, title, .. } => {
+                                    (icon::CHECK, theme::GREEN, format!("{title} – {url}"))
+                                }
+                                CrawlEvent::Skipped { url, reason } => {
+                                    (icon::MINUS, theme::TEXT_DIM, format!("{url} ({reason})"))
+                                }
+                                CrawlEvent::Failed { url, error } => {
+                                    (icon::WARNING, theme::AMBER, format!("{url} ({error})"))
+                                }
+                                CrawlEvent::Finished { indexed, stopped } => (
+                                    icon::FLAG_CHECKERED,
+                                    theme::RUST,
+                                    if *stopped {
+                                        format!("Angehalten nach {indexed} Seiten")
+                                    } else {
+                                        format!("Fertig: {indexed} Seiten")
+                                    },
+                                ),
+                            };
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(glyph).color(color));
+                                ui.add(egui::Label::new(RichText::new(text).small()).truncate());
+                            });
+                        }
+                    }
+                });
+        });
+        if self.is_crawling() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
+    }
+}
+
+impl Drop for IndexTab {
+    fn drop(&mut self) {
+        if let Some(run) = &self.run {
+            run.stop.stop();
+        }
+    }
+}
+
+fn card(ui: &mut egui::Ui, accent: bool, add: impl FnOnce(&mut egui::Ui)) {
+    let (fill, stroke) = if accent {
+        (
+            theme::RUST.gamma_multiply(0.10),
+            theme::RUST_DEEP.gamma_multiply(0.6),
+        )
+    } else {
+        (theme::CHROME, theme::HAIRLINE)
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(18.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
+            .fill(theme::RUST_DEEP)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(egui::vec2(0.0, 30.0)),
+    )
+}
