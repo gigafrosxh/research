@@ -149,6 +149,8 @@ enum Action {
     OpenPalette,
     /// Cmd+F: Seitensuche im Web-Tab, Filter im Explorer.
     Find,
+    /// Cmd+Shift+R: Leseansicht im Web-Tab.
+    ToggleReader,
     /// Explorer im aktiven Tab zwischen Raster und Liste umschalten.
     ToggleGrid,
     Back,
@@ -402,6 +404,7 @@ impl RustyApp {
                 },
                 Command::ToggleGrid => Action::ToggleGrid,
                 Command::Find => Action::Find,
+                Command::Reader => Action::ToggleReader,
                 Command::Mode(m) => Action::SetMode(m),
                 Command::ZoomIn => Action::Zoom(Some(0.1)),
                 Command::ZoomOut => Action::Zoom(Some(-0.1)),
@@ -1025,6 +1028,11 @@ impl RustyApp {
                         None => Some(Palette::new()),
                     };
                 }
+                Action::ToggleReader => {
+                    if let TabKind::Web(w) = &mut self.tabs[self.active].kind {
+                        w.toggle_reader();
+                    }
+                }
                 Action::Find => match &mut self.tabs[self.active].kind {
                     TabKind::Web(w) => w.open_find(),
                     TabKind::Files(f) => f.focus_filter(),
@@ -1119,6 +1127,9 @@ impl RustyApp {
             }
             if i.consume_key(cmd, egui::Key::L) {
                 self.address_focus = true;
+            }
+            if i.consume_key(cmd | egui::Modifiers::SHIFT, egui::Key::R) {
+                self.actions.push(Action::ToggleReader);
             }
             if i.consume_key(cmd, egui::Key::R) {
                 self.actions.push(Action::Reload);
@@ -1511,7 +1522,12 @@ impl RustyApp {
                     }
                     ui.add_space(8.0);
 
-                    let right_icons = 3.0 * 38.0 + 12.0;
+                    let is_web = matches!(self.tabs[self.active].kind, TabKind::Web(_));
+                    let reading = matches!(
+                        &self.tabs[self.active].kind,
+                        TabKind::Web(w) if w.reader.is_some()
+                    );
+                    let right_icons = (3.0 + f32::from(u8::from(is_web))) * 38.0 + 12.0;
                     let width = (ui.available_width() - right_icons).max(160.0);
                     self.address_field(ui, width, loading);
 
@@ -1523,6 +1539,24 @@ impl RustyApp {
                         }
                         if icon_button(ui, icon::COPY, !address.is_empty(), "Adresse kopieren") {
                             ui.ctx().copy_text(address.clone());
+                        }
+                        if is_web {
+                            let glyph = RichText::new(icon::BOOK_OPEN_TEXT).size(17.0);
+                            let glyph = if reading {
+                                glyph.color(theme::rust())
+                            } else {
+                                glyph
+                            };
+                            let button = egui::Button::new(glyph)
+                                .min_size(egui::vec2(30.0, 28.0))
+                                .frame(false);
+                            if ui
+                                .add(button)
+                                .on_hover_text(theme::keys("Leseansicht (⌘⇧R)"))
+                                .clicked()
+                            {
+                                self.actions.push(Action::ToggleReader);
+                            }
                         }
                         let (star, hint) = if marked {
                             (icon::STAR, "Lesezeichen entfernen (⌘D)")

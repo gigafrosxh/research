@@ -84,6 +84,7 @@ impl Engine {
             recorded: None,
             seen: None,
             find: None,
+            reader: None,
         })
     }
 }
@@ -156,6 +157,19 @@ pub struct WebTab {
     pub(crate) seen: Option<(String, std::time::Instant)>,
     /// Leiste „Auf der Seite suchen“ (Cmd+F), falls offen.
     pub find: Option<FindBar>,
+    /// Leseansicht (Cmd+Shift+R), falls offen.
+    pub reader: Option<ReaderState>,
+}
+
+type ArticleSlot = Rc<RefCell<Option<Result<crate::reader::Article, String>>>>;
+
+/// Zustand der Leseansicht.
+pub struct ReaderState {
+    /// Adresse, für die sie geöffnet wurde; eine andere Seite schließt sie.
+    url: Url,
+    article: ArticleSlot,
+    /// Schriftgröße für Fließtext in Punkten.
+    size: f32,
 }
 
 /// Zustand der Seitensuche.
@@ -257,6 +271,139 @@ impl WebTab {
             };
             result.set(Some(parsed.unwrap_or((0, 0))));
         });
+    }
+
+    /// Leseansicht ein- oder ausschalten.
+    pub fn toggle_reader(&mut self) {
+        if self.reader.take().is_some() {
+            return;
+        }
+        self.close_find();
+        let article: ArticleSlot = Rc::new(RefCell::new(None));
+        let slot = article.clone();
+        self.webview
+            .evaluate_javascript(crate::reader::SCRIPT, move |value| {
+                let result = match value {
+                    Ok(servo::JSValue::String(json)) => crate::reader::Article::parse(&json),
+                    Ok(_) => Err("Die Seite lieferte keinen lesbaren Inhalt.".to_owned()),
+                    Err(e) => Err(format!("Seite konnte nicht gelesen werden: {e:?}")),
+                };
+                *slot.borrow_mut() = Some(result);
+            });
+        self.reader = Some(ReaderState {
+            url: self.url(),
+            article,
+            size: 17.0,
+        });
+    }
+
+    /// Zeichnet die Leseansicht. Gibt eine angeklickte Adresse zurück.
+    fn reader_ui(&mut self, ui: &mut egui::Ui) -> Option<String> {
+        use crate::theme;
+        use egui::RichText;
+        let reader = self.reader.as_mut()?;
+        let mut clicked = None;
+        let mut close = false;
+        egui::Frame::new()
+            .fill(theme::chrome())
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "{}  Leseansicht",
+                            egui_phosphor::regular::BOOK_OPEN_TEXT
+                        ))
+                        .color(theme::text_dim()),
+                    );
+                    if ui.button("A−").on_hover_text("Kleinere Schrift").clicked() {
+                        reader.size = (reader.size - 1.0).max(12.0);
+                    }
+                    if ui.button("A+").on_hover_text("Größere Schrift").clicked() {
+                        reader.size = (reader.size + 1.0).min(28.0);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button("Original anzeigen")
+                            .on_hover_text(crate::theme::keys("Leseansicht schließen (⌘⇧R)"))
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if close {
+            self.reader = None;
+            return None;
+        }
+        let size = reader.size;
+        let article = reader.article.borrow();
+        let rect = ui.available_rect_before_wrap();
+        ui.painter().rect_filled(rect, 0.0, theme::bg());
+        match article.as_ref() {
+            None => {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| ui.spinner());
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(50));
+            }
+            Some(Err(err)) => {
+                ui.add_space(40.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(err).color(theme::text_dim()));
+                });
+            }
+            Some(Ok(article)) => {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let width = ui.available_width().min(size * 42.0);
+                        let side = (ui.available_width() - width) / 2.0;
+                        ui.horizontal(|ui| {
+                            ui.add_space(side);
+                            ui.vertical(|ui| {
+                                ui.set_width(width);
+                                ui.add_space(28.0);
+                                ui.label(
+                                    RichText::new(&article.site)
+                                        .size(size * 0.8)
+                                        .color(theme::rust()),
+                                );
+                                ui.label(
+                                    RichText::new(&article.title)
+                                        .size(size * 1.9)
+                                        .strong()
+                                        .color(theme::text()),
+                                );
+                                ui.label(
+                                    RichText::new(format!("{} Min. Lesezeit", article.minutes()))
+                                        .size(size * 0.8)
+                                        .color(theme::text_dim()),
+                                );
+                                ui.add_space(size);
+                                // Erste Überschrift wiederholt oft nur den Titel.
+                                let skip_first = article.blocks.first().is_some_and(|b| {
+                                    b.kind == "h1"
+                                        && b.spans
+                                            .iter()
+                                            .map(|s| s.text.as_str())
+                                            .collect::<String>()
+                                            .trim()
+                                            == article.title.trim()
+                                });
+                                for block in article.blocks.iter().skip(usize::from(skip_first)) {
+                                    if let Some(url) = reader_block(ui, block, size) {
+                                        clicked = Some(url);
+                                    }
+                                }
+                                ui.add_space(60.0);
+                            });
+                        });
+                    });
+            }
+        }
+        clicked
     }
 
     /// Öffnet die Suchleiste oder setzt den Fokus wieder hinein.
@@ -406,6 +553,19 @@ impl WebTab {
 
     /// Zeichnet die Seite in `ui` und leitet Maus und Tastatur an Servo weiter.
     pub fn show(&mut self, ui: &mut egui::Ui) {
+        // Andere Seite geladen: Leseansicht gehört zur alten.
+        if self.reader.as_ref().is_some_and(|r| r.url != self.url()) {
+            self.reader = None;
+        }
+        if self.reader.is_some() {
+            if let Some(url) = self.reader_ui(ui)
+                && let Ok(url) = Url::parse(&url)
+            {
+                self.reader = None;
+                self.load(url);
+            }
+            return;
+        }
         self.find_ui(ui);
         let rect = ui.available_rect_before_wrap();
         let ppp = ui.ctx().pixels_per_point();
@@ -645,6 +805,100 @@ pub fn is_local_path(input: &str) -> bool {
             && bytes[0].is_ascii_alphabetic()
             && bytes[1] == b':'
             && (bytes[2] == b'\\' || bytes[2] == b'/'))
+}
+
+/// Zeichnet einen Block der Leseansicht; gibt einen angeklickten Link zurück.
+fn reader_block(ui: &mut egui::Ui, block: &crate::reader::Block, size: f32) -> Option<String> {
+    use crate::theme;
+    use egui::RichText;
+    let mut clicked = None;
+    let heading = |factor: f32| {
+        let text: String = block.spans.iter().map(|s| s.text.as_str()).collect();
+        RichText::new(text.trim().to_owned())
+            .size(size * factor)
+            .strong()
+            .color(theme::text())
+    };
+    match block.kind.as_str() {
+        "h1" => {
+            ui.add_space(size * 0.8);
+            ui.label(heading(1.6));
+        }
+        "h2" => {
+            ui.add_space(size * 0.8);
+            ui.label(heading(1.35));
+        }
+        "h3" | "h4" => {
+            ui.add_space(size * 0.5);
+            ui.label(heading(1.12));
+        }
+        "pre" => {
+            let text: String = block.spans.iter().map(|s| s.text.as_str()).collect();
+            egui::Frame::new()
+                .fill(theme::field())
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::same(10))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(text.trim_end())
+                            .monospace()
+                            .size(size * 0.8)
+                            .color(theme::text()),
+                    );
+                });
+        }
+        kind => {
+            let quote = kind == "quote";
+            let mut paint = |ui: &mut egui::Ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    if kind == "li" {
+                        ui.label(RichText::new("•  ").size(size).color(theme::rust()));
+                    }
+                    for span in &block.spans {
+                        let mut text = RichText::new(&span.text).size(size);
+                        if quote {
+                            text = text.italics();
+                        }
+                        match &span.href {
+                            Some(href) => {
+                                if ui
+                                    .link(text.color(theme::rust()))
+                                    .on_hover_text(href)
+                                    .clicked()
+                                {
+                                    clicked = Some(href.clone());
+                                }
+                            }
+                            None => {
+                                ui.label(text.color(theme::text()));
+                            }
+                        }
+                    }
+                });
+            };
+            if quote {
+                egui::Frame::new()
+                    .inner_margin(egui::Margin {
+                        left: 14,
+                        ..Default::default()
+                    })
+                    .stroke(egui::Stroke::NONE)
+                    .show(ui, |ui| {
+                        let top = ui.cursor().top();
+                        paint(ui);
+                        let bottom = ui.min_rect().bottom();
+                        let x = ui.min_rect().left() - 8.0;
+                        ui.painter()
+                            .vline(x, top..=bottom, egui::Stroke::new(3.0, theme::rust()));
+                    });
+            } else {
+                paint(ui);
+            }
+        }
+    }
+    ui.add_space(size * 0.55);
+    clicked
 }
 
 #[cfg(test)]

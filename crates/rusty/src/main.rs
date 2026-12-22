@@ -3,6 +3,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod archive;
 mod deep_search;
 mod explorer;
 mod fileops;
@@ -10,6 +11,7 @@ mod git;
 mod history;
 mod local_files;
 mod palette;
+mod reader;
 mod search;
 mod settings;
 mod settings_page;
