@@ -8,6 +8,7 @@ mod fileops;
 mod git;
 mod history;
 mod local_files;
+mod palette;
 mod search;
 mod settings;
 mod settings_page;

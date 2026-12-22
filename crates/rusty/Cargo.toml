@@ -12,6 +12,8 @@ servo = "0.9"
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "wayland", "x11", "accesskit"] }
 egui_extras = "0.38"
 egui-phosphor = "0.15"
+# Nur die Formate, die Servo ohnehin einbindet (kein zweiter Build).
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 url = "2"
 euclid = "0.22"
 dpi = "0.1"

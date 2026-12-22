@@ -11,6 +11,7 @@ use egui_phosphor::regular as icon;
 
 use crate::explorer::{self, ExplorerTab};
 use crate::history::{self, History, Source, Suggestion};
+use crate::palette::{Command, Palette, TabInfo, Target};
 use crate::search::{IndexTab, SearchAction, SearchService, SearchTab, VisitIndexer};
 use crate::settings::{Settings, Startup};
 use crate::settings_page::{self, SettingsAction};
@@ -127,6 +128,15 @@ enum Action {
     Search(String),
     OpenFolder(PathBuf),
     OpenFolderNewTab(PathBuf),
+    /// Zuletzt geschlossenen Tab wieder öffnen.
+    ReopenTab,
+    /// Tab von einer Stelle an eine andere schieben.
+    MoveTab(usize, usize),
+    ToggleSidebar,
+    SetMode(theme::Mode),
+    /// Zoom ändern; `None` setzt auf 100 % zurück.
+    Zoom(Option<f32>),
+    OpenPalette,
     Back,
     Forward,
     Up,
@@ -175,7 +185,16 @@ pub struct RustyApp {
     suggestions_hovered: bool,
     /// Seit dem Fokussieren wurde in der Adressleiste getippt.
     address_typed: bool,
+    /// Adressen zuletzt geschlossener Tabs, neueste zuletzt.
+    closed: Vec<String>,
+    /// Offene Befehlspalette (Cmd+K).
+    palette: Option<Palette>,
+    /// Index des Tabs, der gerade gezogen wird.
+    tab_drag: Option<usize>,
 }
+
+/// So viele geschlossene Tabs merkt sich Rusty.
+const CLOSED_LIMIT: usize = 25;
 
 /// Wie oft die Sitzung höchstens gesichert wird.
 const SESSION_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
@@ -254,6 +273,9 @@ impl RustyApp {
             suggestion_index: None,
             suggestions_hovered: false,
             address_typed: false,
+            closed: Vec::new(),
+            palette: None,
+            tab_drag: None,
         };
         for (i, target) in targets.into_iter().enumerate() {
             if i > 0 {
@@ -269,6 +291,63 @@ impl RustyApp {
         // clean_exit = false sofort festhalten.
         app.write_settings();
         app
+    }
+
+    /// Zeigt die Befehlspalette, falls offen, und führt die Auswahl aus.
+    fn palette_ui(&mut self, ctx: &egui::Context) {
+        let Some(palette) = &mut self.palette else {
+            return;
+        };
+        let tabs: Vec<TabInfo> = self
+            .tabs
+            .iter()
+            .map(|t| TabInfo {
+                title: t.title(),
+                address: t.address(),
+                glyph: t.icon().0,
+            })
+            .collect();
+        let Some(choice) = palette.show(ctx, &tabs, &self.settings.bookmarks, &self.history) else {
+            return;
+        };
+        self.palette = None;
+        let Some(target) = choice else {
+            return;
+        };
+        let action = match target {
+            Target::Tab(i) => Action::Select(i),
+            Target::Open(address) => {
+                // Lesezeichen und Verlauf in einem neuen Tab, außer der
+                // aktuelle ist leer.
+                if !matches!(self.tabs[self.active].kind, TabKind::Start) {
+                    self.actions.push(Action::NewTab);
+                }
+                Action::Navigate(address)
+            }
+            Target::Folder(path) => Action::OpenFolderNewTab(path),
+            Target::Command(c) => match c {
+                Command::NewTab => Action::NewTab,
+                Command::CloseTab => Action::CloseTab(self.active),
+                Command::ReopenTab => Action::ReopenTab,
+                Command::Settings => Action::OpenSettings,
+                Command::History => Action::OpenHistory,
+                Command::Index => Action::OpenIndex,
+                Command::Bookmark => Action::ToggleBookmark,
+                Command::Sidebar => Action::ToggleSidebar,
+                Command::Reload => Action::Reload,
+                Command::Back => Action::Back,
+                Command::Forward => Action::Forward,
+                Command::Files => match dirs::home_dir() {
+                    Some(home) => Action::OpenFolderNewTab(home),
+                    None => return,
+                },
+                Command::Mode(m) => Action::SetMode(m),
+                Command::ZoomIn => Action::Zoom(Some(0.1)),
+                Command::ZoomOut => Action::Zoom(Some(-0.1)),
+                Command::ZoomReset => Action::Zoom(None),
+            },
+        };
+        self.actions.push(action);
     }
 
     /// Servo bei Bedarf starten.
@@ -581,7 +660,11 @@ impl RustyApp {
                     }
                 }
             }
-            SettingsAction::Changed => {}
+            SettingsAction::Changed => {
+                if !self.settings.index_visits {
+                    self.visit_indexer = None;
+                }
+            }
             SettingsAction::ClearHistory => self.settings.history.clear(),
             SettingsAction::ResetBookmarks => {
                 self.settings.bookmarks = crate::settings::default_bookmarks();
@@ -636,6 +719,8 @@ impl RustyApp {
                     self.history_dirty = true;
                 }
                 Action::ClearVisits => {
+                    // Wartende Abrufe besuchter Seiten verwerfen.
+                    self.visit_indexer = None;
                     self.history.clear();
                     self.history_dirty = true;
                     self.save_history();
@@ -654,6 +739,15 @@ impl RustyApp {
                 }
                 Action::CloseTab(i) if i >= self.tabs.len() => {}
                 Action::CloseTab(i) => {
+                    self.tab_drag = None;
+                    let address = self.tabs[i].session_address();
+                    if !address.is_empty() {
+                        self.closed.retain(|a| *a != address);
+                        self.closed.push(address);
+                        if self.closed.len() > CLOSED_LIMIT {
+                            self.closed.remove(0);
+                        }
+                    }
                     if self.tabs.len() == 1 {
                         self.tabs[0] = Tab {
                             kind: TabKind::Start,
@@ -675,6 +769,44 @@ impl RustyApp {
                     }
                 }
                 Action::Select(i) => self.select(i),
+                Action::ReopenTab => {
+                    if let Some(address) = self.closed.pop() {
+                        self.tabs.push(Tab {
+                            kind: TabKind::Start,
+                        });
+                        let last = self.tabs.len() - 1;
+                        self.select(last);
+                        self.navigate(ctx, address);
+                    }
+                }
+                Action::ToggleSidebar => {
+                    self.settings.sidebar = !self.settings.sidebar;
+                    self.save_settings();
+                }
+                Action::SetMode(mode) => {
+                    self.settings.mode = mode;
+                    self.settings_action(SettingsAction::Theme);
+                }
+                Action::Zoom(delta) => {
+                    self.settings.zoom = match delta {
+                        Some(d) => (self.settings.zoom + d).clamp(0.6, 2.0),
+                        None => 1.0,
+                    };
+                    self.settings_action(SettingsAction::Theme);
+                }
+                Action::OpenPalette => {
+                    self.palette = match self.palette {
+                        Some(_) => None,
+                        None => Some(Palette::new()),
+                    };
+                }
+                Action::MoveTab(from, to) => {
+                    if from < self.tabs.len() && to < self.tabs.len() && from != to {
+                        let tab = self.tabs.remove(from);
+                        self.tabs.insert(to, tab);
+                        self.active = moved_index(self.active, from, to);
+                    }
+                }
                 Action::Navigate(input) => self.navigate(ctx, input),
                 Action::Search(query) => self.search(query),
                 Action::OpenFolder(p) => self.open_folder(ctx, p, false),
@@ -710,11 +842,47 @@ impl RustyApp {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         ctx.input_mut(|i| {
             let cmd = egui::Modifiers::COMMAND;
+            // Erst die Variante mit Shift prüfen: consume_key lässt eine
+            // zusätzliche Shift-Taste sonst durchgehen.
+            if i.consume_key(cmd | egui::Modifiers::SHIFT, egui::Key::T) {
+                self.actions.push(Action::ReopenTab);
+            }
             if i.consume_key(cmd, egui::Key::T) {
                 self.actions.push(Action::NewTab);
             }
             if i.consume_key(cmd, egui::Key::W) {
                 self.actions.push(Action::CloseTab(self.active));
+            }
+            // Cmd+1 bis Cmd+8 springen zum Tab, Cmd+9 zum letzten.
+            const NUMBERS: [egui::Key; 9] = [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+                egui::Key::Num6,
+                egui::Key::Num7,
+                egui::Key::Num8,
+                egui::Key::Num9,
+            ];
+            for (n, key) in NUMBERS.into_iter().enumerate() {
+                if i.consume_key(cmd, key) {
+                    let target = if n == 8 { self.tabs.len() - 1 } else { n };
+                    if target < self.tabs.len() {
+                        self.actions.push(Action::Select(target));
+                    }
+                }
+            }
+            // Ctrl+Tab und Ctrl+Shift+Tab wechseln reihum.
+            let count = self.tabs.len();
+            if i.consume_key(
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                egui::Key::Tab,
+            ) {
+                self.actions
+                    .push(Action::Select((self.active + count - 1) % count));
+            } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab) {
+                self.actions.push(Action::Select((self.active + 1) % count));
             }
             if i.consume_key(cmd, egui::Key::L) {
                 self.address_focus = true;
@@ -737,7 +905,12 @@ impl RustyApp {
                 self.actions.push(Action::Up);
             }
             if i.consume_key(cmd | egui::Modifiers::SHIFT, egui::Key::S) {
-                self.settings.sidebar = !self.settings.sidebar;
+                self.actions.push(Action::ToggleSidebar);
+            }
+            if i.consume_key(cmd, egui::Key::K)
+                || i.consume_key(cmd | egui::Modifiers::SHIFT, egui::Key::P)
+            {
+                self.actions.push(Action::OpenPalette);
             }
             if i.consume_key(cmd, egui::Key::Comma) {
                 self.actions.push(Action::OpenSettings);
@@ -749,16 +922,13 @@ impl RustyApp {
                 self.actions.push(Action::ToggleBookmark);
             }
             if i.consume_key(cmd, egui::Key::Plus) || i.consume_key(cmd, egui::Key::Equals) {
-                self.settings.zoom = (self.settings.zoom + 0.1).min(2.0);
-                self.actions.push(Action::Settings(SettingsAction::Theme));
+                self.actions.push(Action::Zoom(Some(0.1)));
             }
             if i.consume_key(cmd, egui::Key::Minus) {
-                self.settings.zoom = (self.settings.zoom - 0.1).max(0.6);
-                self.actions.push(Action::Settings(SettingsAction::Theme));
+                self.actions.push(Action::Zoom(Some(-0.1)));
             }
             if i.consume_key(cmd, egui::Key::Num0) {
-                self.settings.zoom = 1.0;
-                self.actions.push(Action::Settings(SettingsAction::Theme));
+                self.actions.push(Action::Zoom(None));
             }
         });
     }
@@ -893,9 +1063,9 @@ impl RustyApp {
                     }
                     let count = self.tabs.len();
                     let width = ((ui.available_width() - 70.0) / count as f32).clamp(110.0, 260.0);
-                    for i in 0..count {
-                        self.tab(ui, i, width);
-                    }
+                    let rects: Vec<egui::Rect> =
+                        (0..count).map(|i| self.tab(ui, i, width)).collect();
+                    self.drag_tabs(ui, &rects);
                     if icon_button(ui, icon::PLUS, true, "Neuer Tab (⌘T)") {
                         self.actions.push(Action::NewTab);
                     }
@@ -904,12 +1074,16 @@ impl RustyApp {
             });
     }
 
-    fn tab(&mut self, ui: &mut egui::Ui, i: usize, width: f32) {
+    fn tab(&mut self, ui: &mut egui::Ui, i: usize, width: f32) -> egui::Rect {
         let active = i == self.active;
         let title = self.tabs[i].title();
         let (glyph, glyph_color) = self.tabs[i].icon();
         let (rect, response) =
-            ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click());
+            ui.allocate_exact_size(egui::vec2(width, 30.0), egui::Sense::click_and_drag());
+        if response.drag_started() {
+            self.tab_drag = Some(i);
+            self.actions.push(Action::Select(i));
+        }
         let painter = ui.painter();
         let fill = if active {
             theme::active_tab()
@@ -978,6 +1152,33 @@ impl RustyApp {
             self.actions.push(Action::CloseTab(i));
         } else if response.clicked() {
             self.actions.push(Action::Select(i));
+        }
+        rect
+    }
+
+    /// Gezogenen Tab an die Stelle unter dem Zeiger schieben. Der Zustand
+    /// liegt in der App, weil sich die Kennung des Tabs beim Verschieben
+    /// ändert.
+    fn drag_tabs(&mut self, ui: &egui::Ui, rects: &[egui::Rect]) {
+        let Some(dragged) = self.tab_drag else {
+            return;
+        };
+        let (down, pointer) = ui.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos()));
+        if !down {
+            self.tab_drag = None;
+            return;
+        }
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        let Some(pointer) = pointer else {
+            return;
+        };
+        let target = rects
+            .iter()
+            .position(|r| pointer.x < r.right())
+            .unwrap_or(rects.len().saturating_sub(1));
+        if target != dragged && dragged < rects.len() {
+            self.actions.push(Action::MoveTab(dragged, target));
+            self.tab_drag = Some(target);
         }
     }
 
@@ -1369,6 +1570,7 @@ impl eframe::App for RustyApp {
             engine.spin();
         }
         self.shortcuts(&ctx);
+        self.palette_ui(&ctx);
         // „Wie das System“: einem Wechsel des Systemdesigns sofort folgen.
         if self.settings.mode == theme::Mode::System {
             let system = ctx.system_theme();
@@ -1421,6 +1623,20 @@ impl eframe::App for RustyApp {
         // Web-Ansichten vor der Engine freigeben.
         self.tabs.clear();
         self.engine.take();
+    }
+}
+
+/// Neue Stelle des Tabs `index`, nachdem ein Tab von `from` nach `to`
+/// verschoben wurde.
+fn moved_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < index && index <= to {
+        index - 1
+    } else if to <= index && index < from {
+        index + 1
+    } else {
+        index
     }
 }
 
@@ -1896,5 +2112,24 @@ fn age_group(age_secs: u64) -> &'static str {
         1..=6 => "Letzte 7 Tage",
         7..=29 => "Letzte 30 Tage",
         _ => "Älter",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::moved_index;
+
+    #[test]
+    fn moved_index_follows_tab() {
+        // Tab 0 nach 2 schieben: [a b c] -> [b c a]
+        assert_eq!(moved_index(0, 0, 2), 2);
+        assert_eq!(moved_index(1, 0, 2), 0);
+        assert_eq!(moved_index(2, 0, 2), 1);
+        // Tab 2 nach 0: [a b c] -> [c a b]
+        assert_eq!(moved_index(2, 2, 0), 0);
+        assert_eq!(moved_index(0, 2, 0), 1);
+        assert_eq!(moved_index(1, 2, 0), 2);
+        // Unbeteiligte bleiben.
+        assert_eq!(moved_index(3, 0, 1), 3);
     }
 }

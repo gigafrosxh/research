@@ -93,7 +93,7 @@ fn page(
                 s.zoom = percent / 100.0;
                 *action = Some(SettingsAction::Theme);
             }
-            if ui.button("100 %").clicked() && s.zoom != 1.0 {
+            if ui.button("Zurücksetzen").clicked() && s.zoom != 1.0 {
                 s.zoom = 1.0;
                 *action = Some(SettingsAction::Theme);
             }
@@ -158,7 +158,9 @@ fn page(
                 .checkbox(&mut s.index_visits, "besuchte Seiten aufnehmen")
                 .on_hover_text(
                     "Holt öffentliche Seiten, die du besuchst, noch einmal ohne Cookies ab \
-                     und nimmt sie in Rustys Suchindex auf. robots.txt und noindex gelten.",
+                     und nimmt sie in Rustys Suchindex auf. robots.txt und noindex gelten. \
+                     Adressen mit Parametern (?…) oder Zugangsdaten und lokale Adressen \
+                     bleiben draußen. Ab Werk aus.",
                 )
                 .changed()
             {

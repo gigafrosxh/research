@@ -93,7 +93,7 @@ impl Default for Settings {
             session_active: 0,
             bookmarks: default_bookmarks(),
             clean_exit: true,
-            index_visits: true,
+            index_visits: false,
         }
     }
 }
@@ -120,6 +120,38 @@ pub struct Loaded {
     /// `false`: Die Datei existiert, ließ sich aber nicht lesen. Dann nicht
     /// speichern, sonst gingen die echten Einstellungen verloren.
     pub writable: bool,
+}
+
+/// Liest eine JSON-Datei wie Verlauf oder Tags. Fehlt sie, gibt es den
+/// Standardwert. Ist sie kaputt oder nicht lesbar, wird sie vorher als
+/// `<name>.json.bak-<Sekunden>` gesichert, damit das nächste Speichern
+/// nichts unwiederbringlich überschreibt.
+pub fn load_json<T: serde::de::DeserializeOwned + Default>(path: &Path) -> T {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return T::default(),
+        Err(e) => {
+            eprintln!(
+                "Rusty: {} nicht lesbar ({e}), Sicherung angelegt",
+                path.display()
+            );
+            let _ = fs::copy(path, backup_path(path));
+            return T::default();
+        }
+    };
+    match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(e) => {
+            let backup = backup_path(path);
+            eprintln!(
+                "Rusty: {} beschädigt ({e}), gesichert als {}",
+                path.display(),
+                backup.display()
+            );
+            let _ = fs::copy(path, &backup);
+            T::default()
+        }
+    }
 }
 
 /// `settings.json.bak-<Sekunden seit 1970>`, damit ältere Sicherungen bleiben.

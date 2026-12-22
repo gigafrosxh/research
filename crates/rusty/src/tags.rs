@@ -47,10 +47,7 @@ fn with<R>(f: impl FnOnce(&mut TagMap) -> R) -> R {
 }
 
 pub fn load(path: &Path) -> TagMap {
-    fs::read_to_string(path)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    crate::settings::load_json(path)
 }
 
 pub fn save_to(map: &TagMap, path: &Path) -> io::Result<()> {
