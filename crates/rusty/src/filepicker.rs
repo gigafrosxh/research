@@ -333,6 +333,10 @@ impl FilePickerState {
         keyboard: bool,
     ) -> PickerOutcome {
         self.poll(ctx);
+        // Vor dem Zeichnen merken, ob ein Textfeld die Tastatur hatte: Ein
+        // Enter im Filterfeld gibt den Fokus noch im selben Bild ab und
+        // soll dann nicht auch noch die Auswahl bestätigen.
+        let field_had_focus = ctx.memory(|m| m.focused()).is_some();
         ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, id.with("dim")))
             .rect_filled(page, 0.0, egui::Color32::from_black_alpha(70));
         let width = 680.0_f32.min(page.width() - 24.0);
@@ -515,7 +519,7 @@ impl FilePickerState {
         // Nur wenn kein Textfeld (Filter, Adressleiste …) die Tastatur hat:
         // sonst bestätigte ein Enter dort ungewollt den Upload.
         // Und nur in der aktiven Hälfte der geteilten Ansicht.
-        let keyboard_free = keyboard && ctx.memory(|m| m.focused()).is_none();
+        let keyboard_free = keyboard && !field_had_focus && ctx.memory(|m| m.focused()).is_none();
         let (up, down, enter, escape) = (
             up && keyboard_free,
             down && keyboard_free,

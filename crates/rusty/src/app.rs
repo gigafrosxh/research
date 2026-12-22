@@ -843,16 +843,25 @@ impl RustyApp {
             return;
         }
         let (title, address) = (tab.title(), tab.address());
-        let added = readinglist::add(
+        let note = match readinglist::add(
             &mut self.settings.reading_list,
             &title,
             &address,
             readinglist::now(),
-        );
-        if added {
-            self.save_settings();
-            self.flash = Some(("Auf der Leseliste".into(), std::time::Instant::now()));
-        }
+        ) {
+            readinglist::Added::Invalid => return,
+            readinglist::Added::Yes => "Auf der Leseliste",
+            readinglist::Added::DroppedUnread => {
+                "Auf der Leseliste; sie war voll, die älteste ungelesene Seite fiel heraus"
+            }
+        };
+        self.save_settings();
+        let note = if self.settings_writable {
+            note.to_owned()
+        } else {
+            format!("{note} (nur bis zum Beenden, Einstellungen sind schreibgeschützt)")
+        };
+        self.flash = Some((note, std::time::Instant::now()));
     }
 
     /// Führt aus, was die Lesezeichen-Seite verlangt, und sichert.

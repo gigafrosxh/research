@@ -166,6 +166,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.17.1 | Review-Funde: Dateiauswahl nur in der aktiven Hälfte, genauere Platzplanung, Import im Hintergrund |
 | 0.18.0 | Leseliste: Seiten für später merken |
 | 0.19.0 | Explorer: Duplizieren und Komprimieren |
+| 0.19.1 | Review-Funde: Absturz in der Python-Vorschau, Enter in der Dateiauswahl, robustere Leseliste, Windows-Ordner als Lesezeichen |
 | später | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
