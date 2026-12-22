@@ -32,6 +32,7 @@ pub enum Command {
     ToggleGrid,
     Find,
     Reader,
+    Split,
     Mode(Mode),
     ZoomIn,
     ZoomOut,
@@ -124,6 +125,12 @@ fn commands() -> Vec<Item> {
             Command::Find,
         ),
         c(icon::BOOK_OPEN_TEXT, "Leseansicht", "⌘⇧R", Command::Reader),
+        c(
+            icon::COLUMNS,
+            "Geteilte Ansicht ein/aus",
+            "⌘\\",
+            Command::Split,
+        ),
         c(
             icon::SQUARES_FOUR,
             "Explorer: Raster oder Liste",
