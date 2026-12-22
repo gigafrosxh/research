@@ -81,6 +81,67 @@ pub fn unique_path(dir: &Path, name: impl AsRef<std::ffi::OsStr>) -> PathBuf {
         .expect("unendlich viele Kandidaten")
 }
 
+/// Dupliziert Dateien und Ordner neben sich als „name Kopie.ext“ (wie
+/// der Finder), bei Bedarf mit Nummer. Gibt die neuen Pfade zurück.
+pub fn duplicate(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut done = Vec::new();
+    for src in paths {
+        let result = src
+            .parent()
+            .ok_or_else(|| "Kein übergeordneter Ordner".to_owned())
+            .and_then(|dir| {
+                let target = unique_path(dir, copy_name(src));
+                copy_recursive(src, &target)
+                    .map(|()| target)
+                    .map_err(|e| e.to_string())
+            });
+        match result {
+            Ok(target) => done.push(target),
+            // Sagen, was schon kopiert ist, statt es still liegen zu lassen.
+            Err(e) => {
+                let name = src.file_name().unwrap_or_default().to_string_lossy();
+                return Err(match done.len() {
+                    0 => format!("„{name}“: {e}"),
+                    n => format!("{n} von {} dupliziert, dann „{name}“: {e}", paths.len()),
+                });
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// „bericht.pdf“ → „bericht Kopie.pdf“, „Projekt“ → „Projekt Kopie“,
+/// „.zshrc“ → „.zshrc Kopie“.
+fn copy_name(path: &Path) -> std::ffi::OsString {
+    let name = path.file_name().unwrap_or_default();
+    let as_path = Path::new(name);
+    let hidden_only = name.to_string_lossy().starts_with('.') && as_path.extension().is_none();
+    // „x.tar.gz“ → „x Kopie.tar.gz“.
+    let lossy = name.to_string_lossy();
+    for double in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
+        if !path.is_dir()
+            && lossy.len() > double.len()
+            && lossy.to_ascii_lowercase().ends_with(double)
+        {
+            let (stem, ext) = lossy.split_at(lossy.len() - double.len());
+            return format!("{stem} Kopie{ext}").into();
+        }
+    }
+    match (as_path.file_stem(), as_path.extension()) {
+        (Some(stem), Some(ext)) if !path.is_dir() && !hidden_only => {
+            let mut out = stem.to_os_string();
+            out.push(" Kopie.");
+            out.push(ext);
+            out
+        }
+        _ => {
+            let mut out = name.to_os_string();
+            out.push(" Kopie");
+            out
+        }
+    }
+}
+
 /// Legt in `dir` einen neuen Ordner „Neuer Ordner“ (mit freier Nummer) an.
 pub fn new_folder(dir: &Path) -> io::Result<PathBuf> {
     let path = unique_path(dir, "Neuer Ordner");
@@ -125,7 +186,7 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
 
 /// Umbenennen, das ein vorhandenes Ziel nie ersetzt, auch wenn es erst
 /// nach der Prüfung angelegt wurde (Linux: renameat2, macOS: renamex_np).
-fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+pub fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::ffi::CString;
@@ -309,10 +370,19 @@ fn copy_inner(src: &Path, target: &Path, created: &mut bool) -> io::Result<()> {
     if meta.is_dir() {
         fs::create_dir(target)?;
         *created = true;
+        // Während des Kopierens nur für den Besitzer offen, danach die
+        // Rechte des Originals: ein privater Ordner bleibt privat, ein
+        // schreibgeschützter lässt sich trotzdem füllen.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(target, fs::Permissions::from_mode(0o700))?;
+        }
         for entry in fs::read_dir(src)? {
             let entry = entry?;
             copy_inner(&entry.path(), &target.join(entry.file_name()), created)?;
         }
+        fs::set_permissions(target, meta.permissions())?;
         return Ok(());
     }
     if !meta.is_file() {
@@ -332,8 +402,53 @@ fn copy_inner(src: &Path, target: &Path, created: &mut bool) -> io::Result<()> {
     *created = true;
     io::copy(&mut from, &mut to)?;
     to.set_permissions(meta.permissions())?;
+    copy_quarantine(src, target);
     Ok(())
 }
+
+/// Übernimmt unter macOS das Quarantäne-Merkmal: Eine Kopie einer Datei
+/// aus dem Internet soll beim Öffnen genauso nachfragen.
+#[cfg(target_os = "macos")]
+fn copy_quarantine(src: &Path, target: &Path) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let (Ok(src), Ok(target), Ok(name)) = (
+        CString::new(src.as_os_str().as_bytes()),
+        CString::new(target.as_os_str().as_bytes()),
+        CString::new("com.apple.quarantine"),
+    ) else {
+        return;
+    };
+    let mut value = [0u8; 512];
+    // SAFETY: gültige, nullterminierte Pfade; der Puffer hat die
+    // angegebene Länge.
+    let len = unsafe {
+        libc::getxattr(
+            src.as_ptr(),
+            name.as_ptr(),
+            value.as_mut_ptr().cast(),
+            value.len(),
+            0,
+            0,
+        )
+    };
+    if len > 0 {
+        // SAFETY: wie oben; `len` Bytes des Puffers sind gefüllt.
+        unsafe {
+            libc::setxattr(
+                target.as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                len as usize,
+                0,
+                0,
+            );
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn copy_quarantine(_src: &Path, _target: &Path) {}
 
 #[cfg(unix)]
 fn symlink(link: &Path, target: &Path) -> io::Result<()> {
@@ -363,6 +478,48 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn duplizieren_wie_finder() {
+        let dir = temp("dup");
+        fs::write(dir.join("bericht.pdf"), b"x").unwrap();
+        fs::write(dir.join(".zshrc"), b"y").unwrap();
+        fs::create_dir_all(dir.join("Projekt.v2/sub")).unwrap();
+        fs::write(dir.join("Projekt.v2/sub/f"), b"z").unwrap();
+        let done = duplicate(&[
+            dir.join("bericht.pdf"),
+            dir.join(".zshrc"),
+            dir.join("Projekt.v2"),
+        ])
+        .unwrap();
+        assert_eq!(
+            done,
+            [
+                dir.join("bericht Kopie.pdf"),
+                dir.join(".zshrc Kopie"),
+                dir.join("Projekt.v2 Kopie"),
+            ]
+        );
+        assert_eq!(fs::read(dir.join("Projekt.v2 Kopie/sub/f")).unwrap(), b"z");
+        fs::write(dir.join("x.tar.gz"), b"t").unwrap();
+        assert_eq!(
+            duplicate(&[dir.join("x.tar.gz")]).unwrap(),
+            [dir.join("x Kopie.tar.gz")]
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::create_dir(dir.join("privat")).unwrap();
+            fs::set_permissions(dir.join("privat"), fs::Permissions::from_mode(0o700)).unwrap();
+            let copy = duplicate(&[dir.join("privat")]).unwrap();
+            let mode = fs::metadata(&copy[0]).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        // Noch einmal: Nummer statt Überschreiben.
+        let again = duplicate(&[dir.join("bericht.pdf")]).unwrap();
+        assert_eq!(again, [dir.join("bericht Kopie 2.pdf")]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

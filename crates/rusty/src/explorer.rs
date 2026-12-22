@@ -715,6 +715,22 @@ impl ExplorerTab {
         });
     }
 
+    /// Dupliziert die Auswahl neben sich und wählt die erste Kopie aus.
+    fn duplicate_selected(&mut self, ctx: &egui::Context) {
+        let targets = self.targets();
+        if targets.is_empty() {
+            return;
+        }
+        self.run_op(ctx, false, move || {
+            let done = fileops::duplicate(&targets)?;
+            let note = match done.len() {
+                1 => "Dupliziert".to_owned(),
+                n => format!("{n} Einträge dupliziert"),
+            };
+            Ok((note, done.into_iter().next()))
+        });
+    }
+
     fn trash_selected(&mut self, ctx: &egui::Context) {
         let paths = self.targets();
         if paths.is_empty() {
@@ -1519,6 +1535,25 @@ impl ExplorerTab {
                 }
             }
             MenuItem::NewFolder => self.new_folder(ctx),
+            MenuItem::Duplicate => self.duplicate_selected(ctx),
+            MenuItem::Compress => {
+                let targets = self.targets();
+                if targets.is_empty() {
+                    return;
+                }
+                self.run_op(ctx, false, move || {
+                    let (out, skipped) = crate::archive::compress(&targets)?;
+                    let name = out
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    let note = match skipped {
+                        0 => format!("„{name}“ erstellt"),
+                        n => format!("„{name}“ erstellt, {n} Verknüpfungen übersprungen"),
+                    };
+                    Ok((note, Some(out)))
+                });
+            }
             MenuItem::Tag(tag) => {
                 // Alle Ausgewählten bekommen den neuen Zustand des
                 // angeklickten Eintrags.
@@ -1788,6 +1823,8 @@ enum MenuItem {
     Extract,
     DirSize,
     NewFolder,
+    Duplicate,
+    Compress,
     Trash,
     Tag(&'static str),
 }
@@ -1832,8 +1869,17 @@ fn context_menu(ui: &mut egui::Ui, path: &Path) -> Option<MenuItem> {
         "",
         MenuItem::CopyPath,
     );
+    item(
+        ui,
+        icon::COPY_SIMPLE,
+        "Duplizieren",
+        "",
+        MenuItem::Duplicate,
+    );
     if crate::archive::is_zip(path) {
         item(ui, icon::FILE_ZIP, "Entpacken", "", MenuItem::Extract);
+    } else {
+        item(ui, icon::FILE_ZIP, "Komprimieren", "", MenuItem::Compress);
     }
     if path.is_dir() {
         item(

@@ -1412,7 +1412,7 @@ pub fn timestamp() -> String {
 }
 
 /// Verschiebung der Ortszeit gegen UTC in Sekunden.
-fn local_offset(now: i64) -> i64 {
+pub(crate) fn local_offset(now: i64) -> i64 {
     #[cfg(unix)]
     {
         let t = now as libc::time_t;
