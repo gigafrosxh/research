@@ -239,9 +239,10 @@ fn extract_into(
 
 /// Packt `paths` (Dateien und Ordner aus demselben Ordner) in ein neues
 /// ZIP daneben: „name.zip“ für einen Eintrag, sonst „Archiv.zip“.
-/// Symbolische Links werden übersprungen (wie beim Entpacken). Bricht das
-/// Packen ab, bleibt keine halbe Datei liegen. Gibt das Archiv und die
-/// Zahl übersprungener Links zurück.
+/// Symbolische Links werden als Links gespeichert (Mac-Apps bleiben
+/// intakt), Sonderdateien (Pipes, Sockets, Geräte) übersprungen. Bricht
+/// das Packen ab, bleibt keine halbe Datei liegen. Gibt das Archiv und
+/// die Zahl übersprungener Sonderdateien zurück.
 pub fn compress(paths: &[PathBuf]) -> Result<(PathBuf, usize), String> {
     let first = paths.first().ok_or("Nichts ausgewählt")?;
     let dir = first.parent().ok_or("Kein übergeordneter Ordner")?;
@@ -253,15 +254,16 @@ pub fn compress(paths: &[PathBuf]) -> Result<(PathBuf, usize), String> {
         ),
         _ => "Archiv.zip".to_owned(),
     };
-    // Teildatei exklusiv anlegen, am Ende unter freiem Namen ablegen.
+    // Teildatei mit kurzem Namen (lange Namen scheitern sonst schon hier),
+    // exklusiv und zunächst nur für den Besitzer lesbar.
     let mut opened = None;
     for n in 0..20 {
-        let part = dir.join(format!(".{name}.{n}.part"));
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&part)
-        {
+        let part = dir.join(format!(".rusty-zip-{}-{n}.part", std::process::id()));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&part) {
             Ok(file) => {
                 opened = Some((part, file));
                 break;
@@ -284,7 +286,16 @@ pub fn compress(paths: &[PathBuf]) -> Result<(PathBuf, usize), String> {
         }
         let mut out = zip.finish().map_err(|e| e.to_string())?;
         io::Write::flush(&mut out).map_err(|e| e.to_string())?;
-        out.get_ref().sync_all().map_err(|e| e.to_string())?;
+        let file = out.into_inner().map_err(|e| e.to_string())?;
+        // Nur wenn alles Gepackte für andere lesbar war, darf es das
+        // Archiv auch sein.
+        #[cfg(unix)]
+        if !budget.private {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o644))
+                .map_err(|e| e.to_string())?;
+        }
+        file.sync_all().map_err(|e| e.to_string())?;
         Ok::<_, String>(budget.skipped)
     })();
     let skipped = match result {
@@ -296,26 +307,13 @@ pub fn compress(paths: &[PathBuf]) -> Result<(PathBuf, usize), String> {
     };
     for _ in 0..20 {
         let target = fileops::unique_path(dir, &name);
-        // Harter Link schlägt fehl, wenn das Ziel inzwischen existiert;
-        // so wird nie etwas ersetzt.
-        match fs::hard_link(&part, &target) {
-            Ok(()) => {
-                let _ = fs::remove_file(&part);
-                return Ok((target, skipped));
-            }
+        // Umbenennen, das nie ersetzt (auch auf exFAT ohne harte Links).
+        match fileops::rename_no_replace(&part, &target) {
+            Ok(()) => return Ok((target, skipped)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(_) => {
-                // Ohne harte Links (exFAT …): prüfen und umbenennen.
-                if target.symlink_metadata().is_ok() {
-                    continue;
-                }
-                return match fs::rename(&part, &target) {
-                    Ok(()) => Ok((target, skipped)),
-                    Err(e) => {
-                        let _ = fs::remove_file(&part);
-                        Err(e.to_string())
-                    }
-                };
+            Err(e) => {
+                let _ = fs::remove_file(&part);
+                return Err(e.to_string());
             }
         }
     }
@@ -329,6 +327,39 @@ struct Budget {
     entries: usize,
     bytes: u64,
     skipped: usize,
+    /// Mindestens ein Eintrag war für andere Benutzer nicht lesbar.
+    private: bool,
+}
+
+/// Änderungszeit als ZIP-Zeitstempel (Ortszeit, wie Finder und zip).
+fn zip_time(meta: &fs::Metadata) -> Option<zip::DateTime> {
+    let secs = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    let local = secs + crate::downloads::local_offset(secs);
+    let (days, rest) = (local.div_euclid(86_400), local.rem_euclid(86_400));
+    // Tage seit 1970 in ein Datum (Howard Hinnant, civil_from_days).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    zip::DateTime::from_date_and_time(
+        u16::try_from(year).ok()?,
+        month as u8,
+        day as u8,
+        (rest / 3600) as u8,
+        (rest / 60 % 60) as u8,
+        (rest % 60) as u8,
+    )
+    .ok()
 }
 
 fn add_to_zip<W: io::Write + io::Seek>(
@@ -337,44 +368,80 @@ fn add_to_zip<W: io::Write + io::Seek>(
     name: &str,
     budget: &mut Budget,
 ) -> Result<(), String> {
-    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if meta.file_type().is_symlink() {
-        budget.skipped += 1;
-        return Ok(());
-    }
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("{name}: {e}"))?;
     budget.entries += 1;
     if budget.entries > MAX_ENTRIES {
         return Err(format!("Zu viele Einträge, höchstens {MAX_ENTRIES}"));
     }
     let mut options = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
+    if let Some(time) = zip_time(&meta) {
+        options = options.last_modified_time(time);
+    }
+    if meta.file_type().is_symlink() {
+        // Als Link speichern; Rustys Entpacken legt Links ohnehin nicht an.
+        let target = fs::read_link(path).map_err(|e| format!("{name}: {e}"))?;
+        zip.add_symlink(name, target.to_string_lossy(), options)
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        options = options.unix_permissions(meta.permissions().mode() & 0o7777);
+        let mode = meta.permissions().mode();
+        if mode & 0o044 == 0 {
+            budget.private = true;
+        }
+        options = options.unix_permissions(mode & 0o7777);
     }
     if meta.is_dir() {
         zip.add_directory(format!("{name}/"), options)
             .map_err(|e| e.to_string())?;
-        let mut children: Vec<_> = fs::read_dir(path)
-            .map_err(|e| e.to_string())?
-            .filter_map(Result::ok)
-            .collect();
-        children.sort_by_key(|c| c.file_name());
+        // Lesefehler abbrechen statt ein unvollständiges Archiv als Erfolg
+        // zu melden.
+        let mut children = Vec::new();
+        for child in fs::read_dir(path).map_err(|e| format!("{name}: {e}"))? {
+            let child = child.map_err(|e| format!("{name}: {e}"))?;
+            children.push(child.file_name());
+            if children.len() > MAX_ENTRIES {
+                return Err(format!("Zu viele Einträge, höchstens {MAX_ENTRIES}"));
+            }
+        }
+        children.sort();
         for child in children {
-            let child_name = format!("{name}/{}", child.file_name().to_string_lossy());
-            add_to_zip(zip, &child.path(), &child_name, budget)?;
+            let child_name = format!("{name}/{}", child.to_string_lossy());
+            add_to_zip(zip, &path.join(&child), &child_name, budget)?;
         }
         return Ok(());
     }
-    budget.bytes = budget.bytes.saturating_add(meta.len());
+    if !meta.is_file() {
+        // Pipes, Sockets, Geräte: Lesen könnte ewig warten.
+        budget.skipped += 1;
+        return Ok(());
+    }
+    // Ohne Links zu folgen und ohne an einer Pipe zu warten öffnen, dann
+    // prüfen, ob es wirklich noch eine normale Datei ist (jemand könnte sie
+    // inzwischen gegen einen Link getauscht haben).
+    let mut open = fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut open, libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = open.open(path).map_err(|e| format!("{name}: {e}"))?;
+    let opened = file.metadata().map_err(|e| format!("{name}: {e}"))?;
+    if !opened.is_file() {
+        budget.skipped += 1;
+        return Ok(());
+    }
+    budget.bytes = budget.bytes.saturating_add(opened.len());
     if budget.bytes > MAX_TOTAL {
         return Err(format!("Zu groß, höchstens {}", format_size(MAX_TOTAL)));
     }
-    let options = options.large_file(meta.len() >= u64::from(u32::MAX));
+    let options = options.large_file(opened.len() >= u64::from(u32::MAX));
     zip.start_file(name, options).map_err(|e| e.to_string())?;
-    let mut file = fs::File::open(path).map_err(|e| format!("{name}: {e}"))?;
-    io::copy(&mut file, zip).map_err(|e| format!("{name}: {e}"))?;
+    // Nicht mehr lesen als beim Öffnen da war: eine wachsende Datei
+    // umginge sonst die Grenze.
+    let mut limited = io::Read::take(file, opened.len());
+    io::copy(&mut limited, zip).map_err(|e| format!("{name}: {e}"))?;
     Ok(())
 }
 
@@ -397,10 +464,33 @@ mod tests {
         fs::write(dir.join("Projekt/src/main.rs"), b"fn main() {}").unwrap();
         fs::write(dir.join("Projekt/Lies mich.md"), "Grüße".as_bytes()).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink("/etc/passwd", dir.join("Projekt/link")).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::os::unix::fs::symlink("/etc/passwd", dir.join("Projekt/link")).unwrap();
+            // Eine Pipe darf das Packen nicht aufhalten.
+            let fifo =
+                std::ffi::CString::new(dir.join("Projekt/pipe").to_str().unwrap().as_bytes())
+                    .unwrap();
+            // SAFETY: gültiger, nullterminierter Pfad.
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            fs::set_permissions(dir.join("Projekt/src"), fs::Permissions::from_mode(0o700))
+                .unwrap();
+        }
         let (zip, skipped) = compress(&[dir.join("Projekt")]).unwrap();
         assert_eq!(zip, dir.join("Projekt.zip"));
         assert_eq!(skipped, usize::from(cfg!(unix)));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Privates im Archiv: Archiv nur für den Besitzer.
+            let mode = fs::metadata(&zip).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "{mode:o}");
+            // Der Link steht als Link im Archiv, mit Datum statt 1980.
+            let mut archive = zip::ZipArchive::new(fs::File::open(&zip).unwrap()).unwrap();
+            let link = archive.by_name("Projekt/link").unwrap();
+            assert!(link.is_symlink());
+            assert!(link.last_modified().is_some_and(|t| t.year() > 2000));
+        }
         // Kein Rest der Teildatei.
         let names: Vec<_> = fs::read_dir(&dir)
             .unwrap()
