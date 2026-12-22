@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.7.0, mit Seitensuche und Suche in Unterordnern.** Vieles ist noch einfach gehalten.
+> Status: **0.8.0, mit Leseansicht und ZIP-Archiven.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -20,6 +20,8 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 - **Befehlspalette** (ab 0.5.0, ⌘K): Befehle, offene Tabs, Lesezeichen, Orte und Verlauf
   in einem Suchfeld, mit unscharfer Suche
 - **Tabs** lassen sich per Ziehen umsortieren; ⌘⇧T holt geschlossene Tabs zurück
+- **Leseansicht** (ab 0.8.0, Cmd+Shift+R): Artikel ohne Navigation und Werbung, Schrift einstellbar
+- **ZIP-Archive** im Explorer (ab 0.8.0): Inhalt in der Vorschau, Entpacken per Rechtsklick, geschützt gegen Zip-Slip und Zip-Bomben
 - **Auf der Seite suchen** mit Cmd+F (ab 0.7.0), Treffer markiert, Enter springt weiter
 - **Suche in Unterordnern** im Explorer (ab 0.7.0, Cmd+F zweimal oder Schalter neben dem Filter)
 - **Rasteransicht** im Explorer (ab 0.6.0) mit Miniaturen für Bilder
@@ -124,6 +126,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.6.0 | Rasteransicht, angeheftete Tabs, site:-Filter, Umbenennen ohne Ersetzen |
 | 0.6.1 | Review-Funde: Schutz vor DNS-Rebinding, Miniaturen, Vorschau, site:-Normalisierung |
 | 0.7.0 | Suchen auf der Seite, Suche in Unterordnern |
+| 0.8.0 | Leseansicht, ZIP-Archive ansehen und entpacken |
 | später | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
