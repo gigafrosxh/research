@@ -660,6 +660,7 @@ impl WebTab {
 pub enum PageRequest {
     Screenshot,
     CopyAddress,
+    ReadLater,
 }
 
 type ArticleSlot = Rc<RefCell<Option<Result<crate::reader::Article, String>>>>;
@@ -1852,6 +1853,9 @@ fn menu_ui(
                 }
                 if popup_row(ui, "Adresse kopieren", true, false) {
                     choice = Some(MenuChoice::Request(PageRequest::CopyAddress));
+                }
+                if popup_row(ui, "Später lesen", true, false) {
+                    choice = Some(MenuChoice::Request(PageRequest::ReadLater));
                 }
             });
         });

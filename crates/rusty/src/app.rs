@@ -13,6 +13,7 @@ use crate::bookmarks::{self, BookmarkAction, BookmarksPage};
 use crate::explorer::{self, ExplorerTab};
 use crate::history::{self, History, Source, Suggestion};
 use crate::palette::{Command, Palette, TabInfo, Target};
+use crate::readinglist::{self, ReadingAction, ReadingPage};
 use crate::search::{IndexTab, SearchAction, SearchService, SearchTab, VisitIndexer};
 use crate::settings::{self, Settings, Startup};
 use crate::settings_page::{self, SettingsAction};
@@ -35,6 +36,8 @@ enum TabKind {
     Settings,
     /// Lesezeichen verwalten, importieren, exportieren.
     Bookmarks(Box<BookmarksPage>),
+    /// Leseliste.
+    Reading(Box<ReadingPage>),
     /// Browserverlauf.
     History(String),
     /// Alle Dateien und Ordner mit einem Tag.
@@ -58,6 +61,7 @@ impl Tab {
             TabKind::Settings => "Einstellungen".to_owned(),
             TabKind::History(_) => "Verlauf".to_owned(),
             TabKind::Bookmarks(_) => "Lesezeichen".to_owned(),
+            TabKind::Reading(_) => "Leseliste".to_owned(),
             TabKind::Tagged(tag) => format!("Tag: {tag}"),
         }
     }
@@ -72,6 +76,7 @@ impl Tab {
             TabKind::Settings => (icon::SLIDERS_HORIZONTAL, theme::rust()),
             TabKind::History(_) => (icon::CLOCK_COUNTER_CLOCKWISE, theme::rust()),
             TabKind::Bookmarks(_) => (icon::BOOKMARKS_SIMPLE, theme::rust()),
+            TabKind::Reading(_) => (icon::EYEGLASSES, theme::rust()),
             TabKind::Tagged(tag) => (icon::TAG, tags::color(tag)),
         }
     }
@@ -99,6 +104,7 @@ impl Tab {
             TabKind::Settings => SETTINGS_ADDRESS.to_owned(),
             TabKind::History(_) => HISTORY_ADDRESS.to_owned(),
             TabKind::Bookmarks(_) => BOOKMARKS_ADDRESS.to_owned(),
+            TabKind::Reading(_) => READING_ADDRESS.to_owned(),
             TabKind::Tagged(tag) => format!("{TAG_PREFIX}{tag}"),
         }
     }
@@ -116,6 +122,8 @@ const TAG_PREFIX: &str = "rusty:tag/";
 const HISTORY_ADDRESS: &str = "rusty:history";
 /// Interne Adresse der Lesezeichen-Verwaltung.
 const BOOKMARKS_ADDRESS: &str = "rusty:bookmarks";
+/// Interne Adresse der Leseliste.
+const READING_ADDRESS: &str = "rusty:reading";
 /// So viele Lesezeichen zeigt die Seitenleiste, der Rest steht unter
 /// „Alle Lesezeichen“.
 const SIDEBAR_BOOKMARKS: usize = 12;
@@ -134,6 +142,10 @@ enum Action {
     OpenHistory,
     OpenBookmarks,
     Bookmarks(BookmarkAction),
+    OpenReading,
+    Reading(ReadingAction),
+    /// Die Seite im Tab mit diesem Index für später merken.
+    ReadLater(usize),
     RemoveVisit(String),
     ClearVisits,
     OpenSettings,
@@ -440,6 +452,8 @@ impl RustyApp {
                 Command::Settings => Action::OpenSettings,
                 Command::History => Action::OpenHistory,
                 Command::Bookmarks => Action::OpenBookmarks,
+                Command::ReadingList => Action::OpenReading,
+                Command::ReadLater => Action::ReadLater(self.active),
                 Command::Index => Action::OpenIndex,
                 Command::Bookmark => Action::ToggleBookmark,
                 Command::Sidebar => Action::ToggleSidebar,
@@ -792,6 +806,55 @@ impl RustyApp {
         self.select(last);
     }
 
+    /// Wechselt zur Leseliste oder öffnet sie in einem neuen Tab.
+    fn open_reading(&mut self) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t.kind, TabKind::Reading(_)))
+        {
+            self.select(i);
+            return;
+        }
+        let page = TabKind::Reading(Box::default());
+        if matches!(self.tabs[self.active].kind, TabKind::Start) {
+            self.tabs[self.active].kind = page;
+            self.address = READING_ADDRESS.to_owned();
+            return;
+        }
+        self.tabs.push(Tab {
+            kind: page,
+            pinned: false,
+        });
+        let last = self.tabs.len() - 1;
+        self.select(last);
+    }
+
+    /// Merkt die Seite im Tab `i` für später.
+    fn read_later(&mut self, i: usize) {
+        let Some(tab) = self.tabs.get(i) else {
+            return;
+        };
+        if !matches!(tab.kind, TabKind::Web(_)) {
+            self.flash = Some((
+                "Nur Webseiten kommen auf die Leseliste".into(),
+                std::time::Instant::now(),
+            ));
+            return;
+        }
+        let (title, address) = (tab.title(), tab.address());
+        let added = readinglist::add(
+            &mut self.settings.reading_list,
+            &title,
+            &address,
+            readinglist::now(),
+        );
+        if added {
+            self.save_settings();
+            self.flash = Some(("Auf der Leseliste".into(), std::time::Instant::now()));
+        }
+    }
+
     /// Führt aus, was die Lesezeichen-Seite verlangt, und sichert.
     fn bookmark_action(&mut self, action: BookmarkAction) {
         let list = &mut self.settings.bookmarks;
@@ -973,6 +1036,7 @@ impl RustyApp {
                         ctx.copy_text(self.tabs[i].address());
                         self.flash = Some(("Adresse kopiert".into(), std::time::Instant::now()));
                     }
+                    web::PageRequest::ReadLater => self.actions.push(Action::ReadLater(i)),
                 }
             }
         }
@@ -1172,6 +1236,10 @@ impl RustyApp {
         }
         if input == BOOKMARKS_ADDRESS || input == "rusty://bookmarks" {
             self.open_bookmarks();
+            return;
+        }
+        if input == READING_ADDRESS || input == "rusty://reading" {
+            self.open_reading();
             return;
         }
         if let Some(tag) = input.strip_prefix(TAG_PREFIX) {
@@ -1386,6 +1454,15 @@ impl RustyApp {
                 Action::OpenHistory => self.open_history(),
                 Action::OpenBookmarks => self.open_bookmarks(),
                 Action::Bookmarks(a) => self.bookmark_action(a),
+                Action::OpenReading => self.open_reading(),
+                Action::Reading(a) => {
+                    if let Some(address) = readinglist::apply(&mut self.settings.reading_list, a) {
+                        self.actions.push(Action::NewTab);
+                        self.actions.push(Action::Navigate(address));
+                    }
+                    self.save_settings();
+                }
+                Action::ReadLater(i) => self.read_later(i),
                 Action::RemoveVisit(url) => {
                     let indexed: Vec<String> = self
                         .history
@@ -1641,6 +1718,10 @@ impl RustyApp {
             } else if i.consume_key(egui::Modifiers::CTRL, egui::Key::Tab) {
                 self.actions.push(Action::Select((self.active + 1) % count));
             }
+            // Vor ⌘L: consume_key ignoriert ein zusätzliches Shift.
+            if i.consume_key(cmd | egui::Modifiers::SHIFT, egui::Key::L) {
+                self.actions.push(Action::ReadLater(self.active));
+            }
             if i.consume_key(cmd, egui::Key::L) {
                 self.address_focus = true;
             }
@@ -1761,6 +1842,20 @@ impl RustyApp {
                     if sidebar_item(ui, icon::BOOKMARKS_SIMPLE, &label, on_page) {
                         self.actions.push(Action::OpenBookmarks);
                     }
+                }
+                let unread = self
+                    .settings
+                    .reading_list
+                    .iter()
+                    .filter(|i| !i.read)
+                    .count();
+                let on_reading = matches!(self.tabs[self.active].kind, TabKind::Reading(_));
+                let label = match unread {
+                    0 => "Leseliste".to_owned(),
+                    n => format!("Leseliste ({n})"),
+                };
+                if sidebar_item(ui, icon::EYEGLASSES, &label, on_reading) {
+                    self.actions.push(Action::OpenReading);
                 }
                 if self.settings.bookmarks.is_empty() {
                     ui.label(
@@ -2449,6 +2544,10 @@ impl RustyApp {
                         TabKind::Bookmarks(_) => {
                             format!("{} Lesezeichen", self.settings.bookmarks.len())
                         }
+                        TabKind::Reading(_) => format!(
+                            "{} Seiten auf der Leseliste",
+                            self.settings.reading_list.len()
+                        ),
                         TabKind::Start | TabKind::Settings | TabKind::Tagged(_) => String::new(),
                     };
                     let flash = self
@@ -2656,6 +2755,11 @@ impl Page<'_> {
             TabKind::History(filter) => {
                 if let Some(a) = history_page(ui, self.history, filter) {
                     actions.push(a);
+                }
+            }
+            TabKind::Reading(page) => {
+                if let Some(a) = page.show(ui, &self.settings.reading_list) {
+                    actions.push(Action::Reading(a));
                 }
             }
             TabKind::Bookmarks(page) => {

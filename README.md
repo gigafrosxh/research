@@ -59,6 +59,8 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 - **Lesezeichen verwalten** (ab 0.17.0, `rusty:bookmarks` oder ⌥⌘B): suchen, umbenennen, Adresse ändern,
   sortieren, löschen; **Import** der HTML-Datei aus Safari, Chrome, Firefox oder Edge (ohne Duplikate)
   und **Export** als HTML in den Download-Ordner
+- **Leseliste** (ab 0.18.0, `rusty:reading`): ⌘⇧L, die Befehlspalette oder „Später lesen“ im Kontextmenü merkt
+  eine Seite für später; Ungelesenes steht oben, Öffnen markiert als gelesen, Gelesenes lässt sich gesammelt entfernen
 - **Sitzung**: Rusty merkt sich die offenen Tabs und öffnet sie beim nächsten Start wieder.
   Einstellungen, Verlauf und Lesezeichen liegen in
   `~/Library/Application Support/Rusty/settings.json` (Windows: `%APPDATA%\Rusty`)
@@ -79,6 +81,7 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 | ⌘, | Einstellungen |
 | ⌘D | Lesezeichen setzen/entfernen |
 | ⌥⌘B | Lesezeichen verwalten |
+| ⌘⇧L | Seite auf die Leseliste |
 | ⌘Y | Verlauf |
 | ⌘K | Befehlspalette |
 | ⌘1 … ⌘8, ⌘9 | Zu Tab 1 bis 8, zum letzten Tab |
@@ -160,6 +163,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.16.2 | Parallele Downloads planen den Platz gemeinsam, längerer Lese-Timeout |
 | 0.17.0 | Lesezeichen verwalten, importieren (Safari/Chrome/Firefox/Edge) und exportieren |
 | 0.17.1 | Review-Funde: Dateiauswahl nur in der aktiven Hälfte, genauere Platzplanung, Import im Hintergrund |
+| 0.18.0 | Leseliste: Seiten für später merken |
 | später | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
