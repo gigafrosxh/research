@@ -12,6 +12,7 @@ mod explorer;
 mod fileops;
 mod filepicker;
 mod git;
+mod highlight;
 mod history;
 mod local_files;
 mod palette;
