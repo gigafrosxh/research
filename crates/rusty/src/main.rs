@@ -8,6 +8,7 @@ mod deep_search;
 mod dir_size;
 mod explorer;
 mod fileops;
+mod filepicker;
 mod git;
 mod history;
 mod local_files;

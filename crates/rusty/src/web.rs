@@ -13,11 +13,12 @@ use dpi::PhysicalSize;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use servo::{
     ColorPicker, ContextMenu, ContextMenuAction, ContextMenuItem, CreateNewWebViewRequest, Cursor,
-    DeviceIntRect, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent,
-    Key, KeyState, KeyboardEvent, LoadStatus, Modifiers, MouseButton, MouseButtonAction,
-    MouseButtonEvent, MouseMoveEvent, NamedKey, RenderingContext, RgbColor, SelectElement,
-    SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog, SoftwareRenderingContext,
-    WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    DeviceIntRect, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, FilePicker,
+    InputEvent, Key, KeyState, KeyboardEvent, LoadStatus, Modifiers, MouseButton,
+    MouseButtonAction, MouseButtonEvent, MouseMoveEvent, NamedKey, RenderingContext, RgbColor,
+    SelectElement, SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog,
+    SoftwareRenderingContext, WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta,
+    WheelEvent, WheelMode,
 };
 use url::Url;
 
@@ -105,6 +106,10 @@ pub enum PageControl {
         original: Option<RgbColor>,
     },
     Menu(ContextMenu),
+    File {
+        picker: FilePicker,
+        state: crate::filepicker::FilePickerState,
+    },
 }
 
 /// Zustand einer Seite, den Servo über den Delegate meldet.
@@ -214,13 +219,27 @@ impl WebViewDelegate for PageState {
                 picker,
             },
             EmbedderControl::ContextMenu(menu) => PageControl::Menu(menu),
+            EmbedderControl::FilePicker(picker) => {
+                let accept: Vec<String> = picker
+                    .filter_patterns()
+                    .iter()
+                    .map(|p| p.0.clone())
+                    .collect();
+                let state = crate::filepicker::FilePickerState::new(
+                    picker.current_paths(),
+                    &accept,
+                    picker.allow_select_multiple(),
+                    picker.select_directory(),
+                );
+                PageControl::File { picker, state }
+            }
             EmbedderControl::Tooltip(tooltip) => {
                 *self.tooltip.borrow_mut() = Some((id, tooltip.text));
                 self.ctx.request_repaint();
                 return;
             }
-            // Dateiauswahl und Eingabemethoden folgen später; fallen
-            // gelassen antwortet Servo mit „abgebrochen“.
+            // Eingabemethoden braucht Rusty nicht: Tasten gehen direkt an
+            // die Seite.
             _ => return,
         };
         // Ein neues Steuerelement ersetzt ein altes; das alte antwortet
@@ -340,6 +359,8 @@ pub struct WebTab {
     pub reader: Option<ReaderState>,
     /// Fläche der Seite im letzten Bild, für Popups an Elementen.
     page_rect: egui::Rect,
+    /// Host, für den der Seitenzoom zuletzt gesetzt wurde.
+    pub(crate) zoom_host: Option<String>,
 }
 
 impl WebTab {
@@ -360,6 +381,7 @@ impl WebTab {
             find: None,
             reader: None,
             page_rect: egui::Rect::NOTHING,
+            zoom_host: None,
         }
     }
 
@@ -733,6 +755,15 @@ impl WebTab {
         self.webview.load(url);
     }
 
+    /// Aktueller Seitenzoom, 1.0 = 100 %.
+    pub fn page_zoom(&self) -> f32 {
+        self.webview.page_zoom()
+    }
+
+    pub fn set_page_zoom(&self, zoom: f32) {
+        self.webview.set_page_zoom(zoom);
+    }
+
     pub fn reload(&self) {
         self.webview.reload();
     }
@@ -989,6 +1020,14 @@ impl WebTab {
                 let anchor = to_rect(picker.position());
                 color_ui(&ctx, area_id, anchor, picker).or_escape(escape)
             }
+            PageControl::File { state, .. } => {
+                let host = self.url().host_str().unwrap_or("diese Seite").to_owned();
+                match state.ui(&ctx, area_id, rect, &host) {
+                    crate::filepicker::PickerOutcome::Open => Next::Keep,
+                    crate::filepicker::PickerOutcome::Cancel => Next::Close,
+                    crate::filepicker::PickerOutcome::Chosen(paths) => Next::Files(paths),
+                }
+            }
             PageControl::Menu(menu) => {
                 let at = to_rect(menu.position()).min;
                 match menu_ui(&ctx, area_id, at, menu) {
@@ -1023,6 +1062,11 @@ impl WebTab {
             }
             (Next::Close, PageControl::Dialog { dialog, .. }) => dialog.dismiss(),
             (Next::Close, PageControl::Menu(menu)) => menu.dismiss(),
+            (Next::Close, PageControl::File { picker, .. }) => picker.dismiss(),
+            (Next::Files(paths), PageControl::File { mut picker, .. }) => {
+                picker.select(&paths);
+                picker.submit();
+            }
             (Next::Action(action), PageControl::Menu(menu)) => menu.select(action),
             (Next::Reader, PageControl::Menu(menu)) => {
                 menu.dismiss();
@@ -1049,6 +1093,7 @@ enum Next {
     Close,
     Action(ContextMenuAction),
     Reader,
+    Files(Vec<std::path::PathBuf>),
 }
 
 /// Zustand eines Popups (Auswahlliste, Farbwähler) nach einem Bild.
