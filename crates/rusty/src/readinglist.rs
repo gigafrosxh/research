@@ -32,14 +32,25 @@ pub enum ReadingAction {
     ClearRead,
 }
 
+/// Ergebnis von [`add`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum Added {
+    Yes,
+    /// Gemerkt, aber die Liste war voll mit Ungelesenem: das älteste
+    /// ungelesene fiel heraus.
+    DroppedUnread,
+    /// Keine Web-Seite.
+    Invalid,
+}
+
 /// Fügt eine Seite vorne an. Ist sie schon in der Liste, rückt sie nach
-/// vorn und gilt wieder als ungelesen. Gibt `false` für Adressen zurück,
-/// die keine Web-Seite sind.
-pub fn add(list: &mut Vec<ReadingItem>, title: &str, address: &str, now: u64) -> bool {
+/// vorn und gilt wieder als ungelesen.
+pub fn add(list: &mut Vec<ReadingItem>, title: &str, address: &str, now: u64) -> Added {
     let lower = address.get(..8).unwrap_or(address).to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return false;
+        return Added::Invalid;
     }
+    let mut outcome = Added::Yes;
     list.retain(|item| item.address != address);
     let title = title.trim();
     list.insert(
@@ -56,13 +67,16 @@ pub fn add(list: &mut Vec<ReadingItem>, title: &str, address: &str, now: u64) ->
     );
     while list.len() > READING_LIMIT {
         // Zuerst das älteste gelesene, sonst das älteste überhaupt.
-        let victim = list
-            .iter()
-            .rposition(|item| item.read)
-            .unwrap_or(list.len() - 1);
+        let victim = match list.iter().rposition(|item| item.read) {
+            Some(read) => read,
+            None => {
+                outcome = Added::DroppedUnread;
+                list.len() - 1
+            }
+        };
         list.remove(victim);
     }
-    true
+    outcome
 }
 
 /// Führt eine Aktion aus. Gibt die Adresse zurück, die geöffnet werden
@@ -300,10 +314,13 @@ mod tests {
     #[test]
     fn merken_und_lesen() {
         let mut list = Vec::new();
-        assert!(add(&mut list, "A", "https://a.at", 1));
-        assert!(add(&mut list, " ", "https://b.at", 2));
-        assert!(!add(&mut list, "X", "javascript:alert(1)", 3));
-        assert!(!add(&mut list, "X", "rusty:history", 3));
+        assert_eq!(add(&mut list, "A", "https://a.at", 1), Added::Yes);
+        assert_eq!(add(&mut list, " ", "https://b.at", 2), Added::Yes);
+        assert_eq!(
+            add(&mut list, "X", "javascript:alert(1)", 3),
+            Added::Invalid
+        );
+        assert_eq!(add(&mut list, "X", "rusty:history", 3), Added::Invalid);
         assert_eq!(list[0].title, "https://b.at");
         assert_eq!(
             apply(&mut list, ReadingAction::Open("https://a.at".into())),
@@ -331,10 +348,15 @@ mod tests {
         // Das zweitälteste ist gelesen und fällt statt des ältesten weg.
         let second_oldest = list[READING_LIMIT - 2].address.clone();
         apply(&mut list, ReadingAction::ToggleRead(second_oldest.clone()));
-        add(&mut list, "neu", "https://neu.at", 9999);
+        assert_eq!(add(&mut list, "neu", "https://neu.at", 9999), Added::Yes);
         assert_eq!(list.len(), READING_LIMIT);
         assert!(!list.iter().any(|i| i.address == second_oldest));
         assert!(list.iter().any(|i| i.address == "https://0.at"));
+        // Jetzt nur Ungelesenes: das älteste fällt, und das wird gemeldet.
+        assert_eq!(
+            add(&mut list, "neu2", "https://neu2.at", 10_000),
+            Added::DroppedUnread
+        );
     }
 
     #[test]

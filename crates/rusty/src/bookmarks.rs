@@ -45,6 +45,8 @@ pub struct BookmarksPage {
     /// Laufender Import: Lesen und Zerlegen einer großen Datei geschieht
     /// abseits der Oberfläche.
     importing: Option<std::sync::mpsc::Receiver<Result<Parsed, String>>>,
+    /// Abgeholtes Import-Ergebnis, das noch an die App geht.
+    finished: Option<BookmarkAction>,
 }
 
 impl BookmarksPage {
@@ -55,7 +57,12 @@ impl BookmarksPage {
         bookmarks: &[Bookmark],
         active: bool,
     ) -> Option<BookmarkAction> {
-        let mut action = self.poll_import();
+        // Ein fertiger Import wartet, bis ein Bild ohne andere Aktion kommt;
+        // sonst ginge er neben einem Klick verloren.
+        if self.finished.is_none() {
+            self.finished = self.poll_import();
+        }
+        let mut action = None;
         let page = ui.max_rect();
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -86,6 +93,11 @@ impl BookmarksPage {
                     }
                 }
             }
+        }
+        if action.is_none() {
+            action = self.finished.take();
+        } else if self.finished.is_some() {
+            ui.ctx().request_repaint();
         }
         action
     }
@@ -534,7 +546,9 @@ fn read_href(html: &str, from: usize) -> (Option<&str>, usize) {
             let quote = b[i];
             let value_start = i + 1;
             i = value_start;
-            while i < b.len() && b[i] != quote {
+            // Ein fehlendes schließendes Anführungszeichen endet spätestens
+            // am Zeilenende, statt die restliche Datei zu verschlucken.
+            while i < b.len() && b[i] != quote && b[i] != b'\n' {
                 i += 1;
             }
             let value = &html[value_start..i];
@@ -562,7 +576,13 @@ fn title_end(lower: &str, from: usize) -> usize {
     while let Some(n) = lower[at..].find('<') {
         at += n;
         let rest = &lower[at..];
-        let next_entry = rest.starts_with("</a")
+        // `</a` nur als eigenes Tag, nicht als Anfang von `</abbr>`.
+        let closes_link = rest.starts_with("</a")
+            && rest[3..]
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_whitespace() || b == b'>');
+        let next_entry = closes_link
             || ["<dt", "<dd", "<dl", "</dl", "<h3"]
                 .iter()
                 .any(|m| rest.starts_with(m))
@@ -583,10 +603,18 @@ fn title_end(lower: &str, from: usize) -> usize {
 /// Rusty sie selbst exportiert).
 fn importable(address: &str) -> bool {
     let lower = address.get(..8).unwrap_or(address).to_ascii_lowercase();
+    let bytes = address.as_bytes();
+    // Windows: „C:\…“ oder „C:/…“ und Netzwerkpfade „\\server\…“.
+    let windows_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
     lower.starts_with("http://")
         || lower.starts_with("https://")
         || address.starts_with('/')
         || address.starts_with("~/")
+        || windows_drive
+        || address.starts_with("\\\\")
 }
 
 /// Entfernt Tags aus einem Text.
@@ -742,6 +770,12 @@ mod tests {
             ]
         );
         assert_eq!(b[1].title, "B ohne Ende");
+        let more = "<DT><A HREF=\"https://e.at\">E <abbr>X</abbr> Y</A>\n\
+                    <DT><A HREF=\"https://f.at>F</A>\n\
+                    <DT><A HREF=\"https://g.at\">G</A>";
+        let b = parse_netscape(more).bookmarks;
+        assert_eq!(b[0].title, "E X Y");
+        assert_eq!(b.last().unwrap().address, "https://g.at");
         // Zu lange Adressen werden übersprungen, nicht gekürzt.
         let long = format!("<a href=\"https://x.at/{}\">L</a>", "a".repeat(5000));
         let parsed = parse_netscape(&long);
@@ -821,6 +855,9 @@ mod tests {
         );
         assert!(valid_address("https://x"));
         assert!(valid_address("HTTPS://x"));
+        assert!(valid_address("C:\\Users\\ich"));
+        assert!(valid_address("\\\\server\\share"));
+        assert!(!valid_address("C:"));
         assert!(!valid_address("javascript:alert(1)"));
     }
 }

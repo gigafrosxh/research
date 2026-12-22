@@ -57,8 +57,13 @@ impl Reservation {
     /// Prüft unter der Sperre, ob `total` neben den anderen Downloads in
     /// `free` passt, und reserviert es. `Err` mit dem freien Platz, wenn
     /// nicht; `Ok((reservation, knapp))` sonst.
-    fn take(total: u64, free: u64) -> Result<(Self, bool), u64> {
+    fn take(total: u64, free: impl FnOnce() -> Option<u64>) -> Result<(Self, bool), u64> {
         let mut reserved = RESERVED.lock().unwrap_or_else(|e| e.into_inner());
+        // Freien Platz erst unter der Sperre lesen: so sieht kein zweiter
+        // Download denselben Platz als frei, den dieser gleich verplant.
+        let Some(free) = free() else {
+            return Ok((Self(0), false));
+        };
         let needed = total.saturating_add(*reserved);
         if needed.saturating_add(MIN_FREE) > free {
             return Err(free);
@@ -1198,8 +1203,8 @@ fn save(
     // Laufende Downloads haben ihren Platz schon verplant: Ihre Größe
     // zählt mit, bis sie fertig sind (die Reservierung lebt bis zum Ende
     // dieser Funktion).
-    let mut reservation = match (total, free_space(dir)) {
-        (Some(total), Some(free)) => match Reservation::take(total, free) {
+    let mut reservation = match total {
+        Some(total) => match Reservation::take(total, || free_space(dir)) {
             Ok((reservation, tight)) => {
                 if tight {
                     set(progress, |p| p.warning = Some("wenig freier Platz".into()));
@@ -1366,14 +1371,16 @@ pub fn write_new_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, S
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.to_string()),
         };
-        // Räumt die Teildatei bei jedem Ausgang weg; nach dem Umbenennen
-        // gibt es sie nicht mehr, dann ist das Löschen ein stiller Fehlschlag.
-        let _guard = PartGuard(Some(part.clone()));
+        // Räumt die Teildatei bei Fehlern weg. Nach Erfolg abgeschaltet:
+        // Unter dem alten Namen könnte inzwischen eine fremde Teildatei
+        // liegen.
+        let mut guard = PartGuard(Some(part.clone()));
         file.write_all(bytes)
             .and_then(|()| file.sync_all())
             .map_err(|e| e.to_string())?;
         drop(file);
         let (path, _) = finish(dir, name, &part)?;
+        guard.0 = None;
         return Ok(path);
     }
     Err("kein freier Dateiname".into())
@@ -1569,10 +1576,12 @@ mod tests {
     #[test]
     fn reservierung_schrumpft_mit_geschriebenen_bytes() {
         // Passt nicht: mehr als frei minus Mindestreserve.
-        assert!(Reservation::take(10, MIN_FREE).is_err());
+        assert!(Reservation::take(10, || Some(MIN_FREE)).is_err());
         // Riesige Größenangaben laufen nicht über.
-        assert!(Reservation::take(u64::MAX, 1 << 40).is_err());
-        let (mut r, _) = Reservation::take(1000, u64::MAX / 2).unwrap();
+        assert!(Reservation::take(u64::MAX, || Some(1 << 40)).is_err());
+        // Unbekannter freier Platz: nichts reservieren, nicht ablehnen.
+        assert_eq!(Reservation::take(5, || None).unwrap().0.0, 0);
+        let (mut r, _) = Reservation::take(1000, || Some(u64::MAX / 2)).unwrap();
         r.written(600);
         assert_eq!(r.0, 400);
         r.written(10_000);

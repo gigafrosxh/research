@@ -1105,7 +1105,9 @@ fn triple_end(rest: &str, quote: &str) -> Option<usize> {
             i += 2;
             continue;
         }
-        if rest[i..].starts_with(quote) {
+        // Byteweise vergleichen: `rest[i..]` kann mitten in einem Umlaut
+        // liegen.
+        if bytes[i..].starts_with(quote.as_bytes()) {
             return Some(i + 3);
         }
         i += 1;
@@ -1490,5 +1492,7 @@ mod tests {
         assert_eq!(triple_end(r#""""a\"""b""" c"#, "\"\"\""), Some(12));
         assert_eq!(triple_end(r#""""ohne Ende"#, "\"\"\""), None);
         assert_eq!(triple_end("\"\"\"\\", "\"\"\""), None);
+        let doc = "\"\"\"Gibt die Größe zurück.\"\"\" + x";
+        assert_eq!(triple_end(doc, "\"\"\""), Some(doc.find(" +").unwrap()));
     }
 }
