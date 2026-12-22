@@ -151,6 +151,9 @@ enum Action {
     Find,
     /// Cmd+Shift+R: Leseansicht im Web-Tab.
     ToggleReader,
+    /// Geteilte Ansicht: Tab neben dem aktiven zeigen (`None` beendet sie,
+    /// `Some(None)` wählt selbst einen Nachbarn).
+    Split(Option<Option<usize>>),
     /// Host nicht mehr als Kachel auf der Startseite zeigen.
     HideSite(String),
     /// Ordner aus „Zuletzt geöffnet“ nehmen.
@@ -190,6 +193,8 @@ pub struct RustyApp {
     downloads: crate::downloads::Downloads,
     /// Popover des Tracker-Blockers offen, und wo sein Knopf sitzt.
     blocker_open: bool,
+    /// Zweiter sichtbarer Tab der geteilten Ansicht (neben `active`).
+    split: Option<usize>,
     blocker_anchor: Option<(egui::Rect, egui::Id)>,
     /// Zeitpunkt der letzten Prüfung, ob sich die offenen Tabs geändert
     /// haben (für das Sichern der Sitzung nach einem Absturz).
@@ -322,6 +327,7 @@ impl RustyApp {
             actions: Vec::new(),
             downloads: crate::downloads::Downloads::new(),
             blocker_open: false,
+            split: None,
             blocker_anchor: None,
             session_checked: std::time::Instant::now(),
             started: Some(started),
@@ -420,6 +426,11 @@ impl RustyApp {
                 Command::ToggleGrid => Action::ToggleGrid,
                 Command::Find => Action::Find,
                 Command::Reader => Action::ToggleReader,
+                Command::Split => Action::Split(if self.split.is_some() {
+                    None
+                } else {
+                    Some(None)
+                }),
                 Command::Mode(m) => Action::SetMode(m),
                 Command::ZoomIn => Action::Zoom(Some(0.1)),
                 Command::ZoomOut => Action::Zoom(Some(-0.1)),
@@ -427,6 +438,41 @@ impl RustyApp {
             },
         };
         self.actions.push(action);
+    }
+
+    /// Schaltet die geteilte Ansicht. `None` beendet sie; `Some(None)`
+    /// nimmt den rechten Nachbarn (oder linken, oder einen neuen Tab).
+    fn set_split(&mut self, target: Option<Option<usize>>) {
+        let Some(target) = target else {
+            if let Some(TabKind::Web(w)) = self
+                .split
+                .take()
+                .and_then(|s| self.tabs.get(s))
+                .map(|t| &t.kind)
+            {
+                w.set_active(false);
+            }
+            return;
+        };
+        let other = match target {
+            Some(i) if i < self.tabs.len() && i != self.active => i,
+            _ if self.active + 1 < self.tabs.len() => self.active + 1,
+            _ if self.active > 0 => self.active - 1,
+            _ => {
+                self.tabs.push(Tab {
+                    kind: TabKind::Start,
+                    pinned: false,
+                });
+                self.tabs.len() - 1
+            }
+        };
+        if let Some(TabKind::Web(w)) = self.split.and_then(|s| self.tabs.get(s)).map(|t| &t.kind) {
+            w.set_active(false);
+        }
+        self.split = Some(other);
+        if let TabKind::Web(w) = &self.tabs[other].kind {
+            w.set_shown();
+        }
     }
 
     fn close_tab(&mut self, i: usize) {
@@ -448,12 +494,18 @@ impl RustyApp {
                 pinned: false,
             };
             self.active = 0;
+            self.split = None;
             self.address.clear();
         } else {
             if let TabKind::Web(w) = &self.tabs[i].kind {
                 w.set_active(false);
             }
             self.tabs.remove(i);
+            self.split = match self.split {
+                Some(s) if s == i => None,
+                Some(s) if s > i => Some(s - 1),
+                other => other,
+            };
             let next = if self.active > i || self.active == self.tabs.len() {
                 self.active.saturating_sub(1)
             } else {
@@ -489,6 +541,7 @@ impl RustyApp {
         let tab = self.tabs.remove(from);
         self.tabs.insert(to, tab);
         self.active = moved_index(self.active, from, to);
+        self.split = self.split.map(|s| moved_index(s, from, to));
         to
     }
 
@@ -709,10 +762,22 @@ impl RustyApp {
     }
 
     fn select(&mut self, index: usize) {
+        let index = index.min(self.tabs.len().saturating_sub(1));
+        // Wählt man die andere Hälfte der geteilten Ansicht, tauschen die
+        // beiden nur die Rolle; sonst ersetzt der neue Tab die aktive Hälfte.
+        if self.split == Some(index) && index != self.active {
+            self.split = Some(self.active);
+        }
         if let Some(TabKind::Web(w)) = self.tabs.get(self.active).map(|t| &t.kind) {
             w.set_active(false);
         }
-        self.active = index.min(self.tabs.len().saturating_sub(1));
+        self.active = index;
+        if self.split == Some(self.active) {
+            self.split = None;
+        }
+        if let Some(TabKind::Web(w)) = self.split.and_then(|s| self.tabs.get(s)).map(|t| &t.kind) {
+            w.set_shown();
+        }
         if let Some(TabKind::Web(w)) = self.tabs.get(self.active).map(|t| &t.kind) {
             w.set_active(true);
         }
@@ -872,6 +937,11 @@ impl RustyApp {
                 );
                 if self.active >= at {
                     self.active += 1;
+                }
+                if let Some(s) = &mut self.split
+                    && *s >= at
+                {
+                    *s += 1;
                 }
                 // Wie in anderen Browsern: der neue Tab kommt nach vorn.
                 if source == self.active {
@@ -1252,6 +1322,7 @@ impl RustyApp {
                     self.settings.recent_folders.retain(|p| *p != path);
                     self.save_settings();
                 }
+                Action::Split(target) => self.set_split(target),
                 Action::ToggleReader => {
                     if let TabKind::Web(w) = &mut self.tabs[self.active].kind {
                         w.toggle_reader();
@@ -1366,6 +1437,13 @@ impl RustyApp {
             }
             if i.consume_key(cmd, egui::Key::R) {
                 self.actions.push(Action::Reload);
+            }
+            if i.consume_key(cmd, egui::Key::Backslash) {
+                self.actions.push(Action::Split(if self.split.is_some() {
+                    None
+                } else {
+                    Some(None)
+                }));
             }
             if i.consume_key(cmd, egui::Key::E)
                 && let Some(home) = dirs::home_dir()
@@ -1575,8 +1653,11 @@ impl RustyApp {
             self.actions.push(Action::Select(i));
         }
         let painter = ui.painter();
+        let in_split = self.split == Some(i);
         let fill = if active {
             theme::active_tab()
+        } else if in_split {
+            theme::active_tab().gamma_multiply(0.6)
         } else if response.hovered() {
             theme::hover()
         } else {
@@ -1654,6 +1735,21 @@ impl RustyApp {
                 .clicked()
             {
                 self.actions.push(Action::CloseRight(i));
+            }
+            ui.separator();
+            if in_split || (active && self.split.is_some()) {
+                if ui
+                    .button(format!("{}  Geteilte Ansicht beenden", icon::SQUARE))
+                    .clicked()
+                {
+                    self.actions.push(Action::Split(None));
+                }
+            } else if !active
+                && ui
+                    .button(format!("{}  Daneben anzeigen", icon::COLUMNS))
+                    .clicked()
+            {
+                self.actions.push(Action::Split(Some(Some(i))));
             }
         });
         if pinned {
@@ -2147,46 +2243,159 @@ impl RustyApp {
     }
 
     fn content(&mut self, ui: &mut egui::Ui) {
-        // Kacheln nur berechnen, wenn die Startseite zu sehen ist.
-        let top = if matches!(self.tabs[self.active].kind, TabKind::Start) {
+        // Ungültig gewordene Teilung (Tab weg oder jetzt aktiv) aufheben.
+        if self
+            .split
+            .is_some_and(|s| s >= self.tabs.len() || s == self.active)
+        {
+            self.split = None;
+        }
+        // Kacheln nur berechnen, wenn eine Startseite zu sehen ist.
+        let shows_start = std::iter::once(self.active)
+            .chain(self.split)
+            .any(|i| matches!(self.tabs[i].kind, TabKind::Start));
+        let top = if shows_start {
             self.history
                 .top_sites(8, &self.settings.hidden_sites, history::now())
         } else {
             Vec::new()
         };
         let folders = self.settings.recent_folders.clone();
-        let actions = &mut self.actions;
-        let search = &self.search;
+        let mut ratio = self.settings.split_ratio;
+        let mut save_ratio = false;
+        let active = self.active;
+        let split = self.split;
+        let mut page = Page {
+            actions: &mut self.actions,
+            search: &self.search,
+            top: &top,
+            folders: &folders,
+            history: &self.history,
+            settings: &mut self.settings,
+            settings_path: self.settings_path.as_deref(),
+        };
+        let tabs = &mut self.tabs;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::bg()))
-            .show(ui, |ui| match &mut self.tabs[self.active].kind {
-                TabKind::Start => start_page(ui, actions, &top, &folders),
-                TabKind::Web(w) => w.show(ui),
-                TabKind::Files(f) => f.show(ui),
-                TabKind::Search(s) => match s.show(ui, search) {
-                    Some(SearchAction::Open(url)) => actions.push(Action::Navigate(url)),
-                    Some(SearchAction::OpenIndexPage) => actions.push(Action::OpenIndex),
-                    Some(SearchAction::Searched(q)) => actions.push(Action::Remember(q)),
-                    None => {}
-                },
-                TabKind::Index(i) => i.show(ui, search),
-                TabKind::Tagged(tag) => {
-                    if let Some(a) = tagged_page(ui, tag) {
-                        actions.push(a);
-                    }
+            .show(ui, |ui| {
+                let Some(other) = split else {
+                    page.show(ui, &mut tabs[active]);
+                    return;
+                };
+                // Links steht der Tab, der im Tab-Streifen weiter links steht.
+                let (left, right) = (active.min(other), active.max(other));
+                let rect = ui.available_rect_before_wrap();
+                let x = (rect.left() + rect.width() * ratio).round();
+                let gap = 3.0;
+                let rects = [
+                    egui::Rect::from_min_max(rect.min, egui::pos2(x - gap, rect.max.y)),
+                    egui::Rect::from_min_max(egui::pos2(x + gap, rect.min.y), rect.max),
+                ];
+                // Trennlinie zum Ziehen.
+                let divider = egui::Rect::from_min_max(
+                    egui::pos2(x - gap, rect.min.y),
+                    egui::pos2(x + gap, rect.max.y),
+                );
+                let response = ui.interact(
+                    divider,
+                    ui.scope_id().with("split-divider"),
+                    egui::Sense::drag(),
+                );
+                if response.hovered() || response.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
                 }
-                TabKind::History(filter) => {
-                    if let Some(a) = history_page(ui, &self.history, filter) {
-                        actions.push(a);
-                    }
+                if response.dragged()
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    ratio = crate::settings::clamp_split((pos.x - rect.left()) / rect.width());
                 }
-                TabKind::Settings => {
-                    let path = self.settings_path.as_deref();
-                    if let Some(a) = settings_page::show(ui, &mut self.settings, path) {
-                        actions.push(Action::Settings(a));
+                save_ratio = response.drag_stopped();
+                let line = if response.hovered() || response.dragged() {
+                    theme::rust()
+                } else {
+                    theme::hairline()
+                };
+                ui.painter()
+                    .vline(x, rect.y_range(), Stroke::new(1.0, line));
+                let (head, tail) = tabs.split_at_mut(right);
+                let panes = [(left, &mut head[left]), (right, &mut tail[0])];
+                for ((index, tab), pane) in panes.into_iter().zip(rects) {
+                    let pressed = ui.input(|i| {
+                        i.pointer.any_pressed()
+                            && i.pointer.interact_pos().is_some_and(|p| pane.contains(p))
+                    });
+                    if pressed && index != active {
+                        page.actions.push(Action::Select(index));
+                    }
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(pane)
+                            .id_salt(("pane", index == left)),
+                        |ui| {
+                            ui.set_clip_rect(pane);
+                            page.show(ui, tab);
+                        },
+                    );
+                    if index == active {
+                        // Aktive Hälfte: feine Linie in Akzentfarbe oben.
+                        ui.painter().hline(
+                            pane.x_range(),
+                            pane.top() + 1.0,
+                            Stroke::new(2.0, theme::rust()),
+                        );
                     }
                 }
             });
+        self.settings.split_ratio = ratio;
+        // Erst beim Loslassen speichern, nicht in jedem Bild des Ziehens.
+        if save_ratio {
+            self.write_settings();
+        }
+    }
+}
+
+/// Was der Inhalt eines Tabs braucht, ohne die ganze App zu leihen
+/// (in der geteilten Ansicht sind zwei Tabs gleichzeitig zu zeichnen).
+struct Page<'a> {
+    actions: &'a mut Vec<Action>,
+    search: &'a SearchService,
+    top: &'a [history::TopSite],
+    folders: &'a [String],
+    history: &'a History,
+    settings: &'a mut Settings,
+    settings_path: Option<&'a std::path::Path>,
+}
+
+impl Page<'_> {
+    fn show(&mut self, ui: &mut egui::Ui, tab: &mut Tab) {
+        let actions = &mut *self.actions;
+        match &mut tab.kind {
+            TabKind::Start => start_page(ui, actions, self.top, self.folders),
+            TabKind::Web(w) => w.show(ui),
+            TabKind::Files(f) => f.show(ui),
+            TabKind::Search(s) => match s.show(ui, self.search) {
+                Some(SearchAction::Open(url)) => actions.push(Action::Navigate(url)),
+                Some(SearchAction::OpenIndexPage) => actions.push(Action::OpenIndex),
+                Some(SearchAction::Searched(q)) => actions.push(Action::Remember(q)),
+                None => {}
+            },
+            TabKind::Index(i) => i.show(ui, self.search),
+            TabKind::Tagged(tag) => {
+                if let Some(a) = tagged_page(ui, tag) {
+                    actions.push(a);
+                }
+            }
+            TabKind::History(filter) => {
+                if let Some(a) = history_page(ui, self.history, filter) {
+                    actions.push(a);
+                }
+            }
+            TabKind::Settings => {
+                if let Some(a) = settings_page::show(ui, self.settings, self.settings_path) {
+                    actions.push(Action::Settings(a));
+                }
+            }
+        }
     }
 }
 

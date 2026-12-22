@@ -91,6 +91,8 @@ pub struct Settings {
     pub block_trackers: bool,
     /// Websites, auf denen der Blocker nichts blockiert.
     pub tracker_allow: Vec<String>,
+    /// Anteil der linken Hälfte in der geteilten Ansicht.
+    pub split_ratio: f32,
 }
 
 impl Default for Settings {
@@ -115,7 +117,17 @@ impl Default for Settings {
             index_visits: false,
             block_trackers: true,
             tracker_allow: Vec::new(),
+            split_ratio: 0.5,
         }
+    }
+}
+
+/// Hält das Verhältnis der geteilten Ansicht in sinnvollen Grenzen.
+pub fn clamp_split(ratio: f32) -> f32 {
+    if ratio.is_finite() {
+        ratio.clamp(0.2, 0.8)
+    } else {
+        0.5
     }
 }
 
@@ -322,6 +334,7 @@ impl Settings {
             self.zoom = 1.0;
         }
         self.zoom = self.zoom.clamp(0.6, 2.0);
+        self.split_ratio = clamp_split(self.split_ratio);
         self.history.truncate(HISTORY_LIMIT);
         if self.session_active >= self.session.len() {
             self.session_active = 0;
@@ -423,6 +436,14 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn geteilte_ansicht_bleibt_in_grenzen() {
+        assert_eq!(clamp_split(0.5), 0.5);
+        assert_eq!(clamp_split(0.05), 0.2);
+        assert_eq!(clamp_split(2.0), 0.8);
+        assert_eq!(clamp_split(f32::NAN), 0.5);
+    }
 
     #[test]
     fn save_and_load_roundtrip() {
