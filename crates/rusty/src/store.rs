@@ -14,7 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 
 enum Job {
-    Write { path: PathBuf, bytes: Vec<u8> },
+    Write {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
     /// Meldet sich, sobald alles davor geschrieben ist.
     Flush(Sender<()>),
 }
@@ -41,7 +44,9 @@ pub fn claim_instance(dir: &Path) -> bool {
         Ok(file) => file,
         // Ohne Sperrdatei (z. B. schreibgeschützt) lieber normal laufen.
         Err(e) => {
-            eprintln!("Rusty: Sperrdatei nicht angelegt ({e}), zwei Fenster könnten sich überschreiben");
+            eprintln!(
+                "Rusty: Sperrdatei nicht angelegt ({e}), zwei Fenster könnten sich überschreiben"
+            );
             return true;
         }
     };

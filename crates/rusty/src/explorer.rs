@@ -1143,8 +1143,7 @@ impl ExplorerTab {
                                 );
                             }
                             // Umbenennen: Eingabefeld statt des Namens.
-                            if let Some(r) =
-                                self.renaming.as_mut().filter(|r| r.path == entry.path)
+                            if let Some(r) = self.renaming.as_mut().filter(|r| r.path == entry.path)
                             {
                                 let name_rect = egui::Rect::from_min_size(
                                     egui::pos2(cell.left() + 2.0, cell.top() + 76.0),

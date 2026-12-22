@@ -503,7 +503,10 @@ mod tests {
         fs::write(dir.join("ziel/fremd.txt"), "fremd").unwrap();
         let err = copy_recursive(&dir.join("quelle"), &dir.join("ziel")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
-        assert_eq!(fs::read_to_string(dir.join("ziel/fremd.txt")).unwrap(), "fremd");
+        assert_eq!(
+            fs::read_to_string(dir.join("ziel/fremd.txt")).unwrap(),
+            "fremd"
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 
