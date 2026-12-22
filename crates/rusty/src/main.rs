@@ -3,6 +3,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod app;
+mod archive;
 mod deep_search;
 mod explorer;
 mod fileops;

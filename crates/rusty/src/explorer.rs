@@ -1446,6 +1446,18 @@ impl ExplorerTab {
                     self.flash("Pfad kopiert", false);
                 }
             }
+            MenuItem::Extract => {
+                if let Some(path) = self.selected.clone() {
+                    self.run_op(ctx, false, move || {
+                        let out = crate::archive::extract(&path)?;
+                        let name = out
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        Ok((format!("Entpackt nach „{name}“"), Some(out)))
+                    });
+                }
+            }
             MenuItem::NewFolder => self.new_folder(ctx),
             MenuItem::Tag(tag) => {
                 // Alle Ausgewählten bekommen den neuen Zustand des
@@ -1646,6 +1658,7 @@ enum MenuItem {
     Cut,
     Paste,
     CopyPath,
+    Extract,
     NewFolder,
     Trash,
     Tag(&'static str),
@@ -1691,6 +1704,9 @@ fn context_menu(ui: &mut egui::Ui, path: &Path) -> Option<MenuItem> {
         "",
         MenuItem::CopyPath,
     );
+    if crate::archive::is_zip(path) {
+        item(ui, icon::FILE_ZIP, "Entpacken", "", MenuItem::Extract);
+    }
     ui.separator();
     // Tags als farbige Punkte; ein Klick setzt oder entfernt den Tag.
     let current = tags::of(path);
@@ -1853,6 +1869,9 @@ fn read_preview(path: &Path, wanted: &dyn Fn() -> bool) -> Result<PreviewData, S
     }
     if is_image(path) {
         return read_image(path, meta.len(), wanted);
+    }
+    if crate::archive::is_zip(path) {
+        return crate::archive::listing(path).map(PreviewData::Text);
     }
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; LIMIT];
