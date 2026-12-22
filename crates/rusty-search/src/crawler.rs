@@ -48,6 +48,10 @@ pub struct CrawlConfig {
     pub delay: Duration,
     /// Zeitlimit pro Abruf.
     pub timeout: Duration,
+    /// Start-Adressen dürfen auf private oder lokale Netze zeigen (etwa
+    /// `localhost:8080`, wenn jemand das selbst eingibt). Für automatisch
+    /// abgerufene Adressen, etwa besuchte Seiten, muss das aus sein.
+    pub private_seeds: bool,
 }
 
 impl Default for CrawlConfig {
@@ -59,6 +63,7 @@ impl Default for CrawlConfig {
             same_host: true,
             delay: Duration::from_millis(1000),
             timeout: Duration::from_secs(15),
+            private_seeds: true,
         }
     }
 }
@@ -255,7 +260,10 @@ impl Guard {
         let private_seed_hosts = config
             .seeds
             .iter()
-            .filter(|u| resolves_private(u))
+            .filter(|_| config.private_seeds)
+            // Nur Hosts, die sich tatsächlich privat auflösen; ein
+            // DNS-Fehler gibt nichts frei.
+            .filter(|u| resolve(u).is_some_and(|ips| ips.iter().any(|ip| !is_public(*ip))))
             .filter_map(host_port)
             .collect();
         Self {
@@ -300,21 +308,30 @@ pub fn is_private_url(url: &Url) -> bool {
     resolves_private(url)
 }
 
-/// `true`, wenn der Host auf mindestens eine nicht öffentliche IP zeigt
-/// (oder sich nicht auflösen lässt; dann scheitert der Abruf ohnehin).
-fn resolves_private(url: &Url) -> bool {
+/// IP-Adressen des Hosts; `None`, wenn er sich nicht auflösen lässt.
+fn resolve(url: &Url) -> Option<Vec<IpAddr>> {
     use std::net::ToSocketAddrs;
-    let Some(host) = url.host() else { return true };
+    let host = url.host()?;
     let port = url.port_or_known_default().unwrap_or(80);
-    let ips: Vec<IpAddr> = match host {
-        url::Host::Ipv4(ip) => vec![IpAddr::V4(ip)],
-        url::Host::Ipv6(ip) => vec![IpAddr::V6(ip)],
-        url::Host::Domain(name) => match (name, port).to_socket_addrs() {
-            Ok(addrs) => addrs.map(|a| a.ip()).collect(),
-            Err(_) => return false,
-        },
-    };
-    ips.iter().any(|ip| !is_public(*ip))
+    match host {
+        url::Host::Ipv4(ip) => Some(vec![IpAddr::V4(ip)]),
+        url::Host::Ipv6(ip) => Some(vec![IpAddr::V6(ip)]),
+        url::Host::Domain(name) => (name, port)
+            .to_socket_addrs()
+            .ok()
+            .map(|addrs| addrs.map(|a| a.ip()).collect()),
+    }
+}
+
+/// `true`, wenn der Host auf mindestens eine nicht öffentliche IP zeigt
+/// oder sich nicht auflösen lässt. Ein DNS-Fehler gilt als privat: Sonst
+/// könnte ein Name bei der Prüfung scheitern und beim Abruf ins lokale
+/// Netz zeigen.
+fn resolves_private(url: &Url) -> bool {
+    match resolve(url) {
+        Some(ips) => ips.is_empty() || ips.iter().any(|ip| !is_public(*ip)),
+        None => true,
+    }
 }
 
 /// Öffentlich erreichbare Adresse? Schließt Loopback, private Netze,
@@ -744,6 +761,7 @@ mod tests {
             same_host: false,
             delay: Duration::from_millis(1),
             timeout: Duration::from_secs(2),
+            private_seeds: true,
             ..Default::default()
         };
         let mut events = Vec::new();

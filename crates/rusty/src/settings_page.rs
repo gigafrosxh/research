@@ -158,7 +158,9 @@ fn page(
                 .checkbox(&mut s.index_visits, "besuchte Seiten aufnehmen")
                 .on_hover_text(
                     "Holt öffentliche Seiten, die du besuchst, noch einmal ohne Cookies ab \
-                     und nimmt sie in Rustys Suchindex auf. robots.txt und noindex gelten.",
+                     und nimmt sie in Rustys Suchindex auf. robots.txt und noindex gelten. \
+                     Adressen mit Parametern (?…) oder Zugangsdaten und lokale Adressen \
+                     bleiben draußen. Ab Werk aus.",
                 )
                 .changed()
             {

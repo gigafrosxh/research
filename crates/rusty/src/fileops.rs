@@ -94,13 +94,11 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     if target == path {
         return Ok(target);
     }
-    // Nur Groß-/Kleinschreibung geändert: auf macOS und Windows ist das
-    // dieselbe Datei, daher kein „existiert schon“-Fehler.
-    let same_file_case_change = path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase() == new_name.to_lowercase())
-        .unwrap_or(false);
-    if target.symlink_metadata().is_ok() && !same_file_case_change {
+    // Nur Groß-/Kleinschreibung geändert: Auf Laufwerken ohne
+    // Unterscheidung (macOS, Windows) zeigt das Ziel auf dieselbe Datei,
+    // das ist erlaubt. Auf Laufwerken mit Unterscheidung kann es aber eine
+    // andere Datei sein, die rename sonst überschreiben würde.
+    if target.symlink_metadata().is_ok() && !same_file(path, &target) {
         return Err(format!("„{new_name}“ gibt es hier schon"));
     }
     fs::rename(path, &target).map_err(|e| e.to_string())?;
@@ -119,7 +117,7 @@ pub fn paste(sources: &[PathBuf], dest_dir: &Path, cut: bool) -> Result<Vec<Path
             .ok_or_else(|| format!("{}: kein Dateiname", src.display()))?
             .to_string_lossy()
             .into_owned();
-        if src.is_dir() && dest_dir.starts_with(src) {
+        if src.is_dir() && inside(dest_dir, src) {
             return Err(format!(
                 "„{name}“ kann nicht in sich selbst eingefügt werden"
             ));
@@ -141,26 +139,91 @@ pub fn paste(sources: &[PathBuf], dest_dir: &Path, cut: bool) -> Result<Vec<Path
     Ok(done)
 }
 
-/// Verschiebt; über Laufwerksgrenzen hinweg per Kopieren und Löschen.
-fn move_path(src: &Path, target: &Path) -> io::Result<()> {
-    match fs::rename(src, target) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            copy_recursive(src, target)?;
-            if src.is_dir() {
-                fs::remove_dir_all(src)
-            } else {
-                fs::remove_file(src)
-            }
-        }
+/// Zeigen beide Pfade auf dieselbe Datei (gleiches Gerät und Inode)?
+#[cfg(unix)]
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (a.symlink_metadata(), b.symlink_metadata()) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
     }
 }
 
-/// Kopiert Dateien und Ordner rekursiv. Symbolische Links werden als Links
-/// kopiert, nicht verfolgt (sonst drohen Schleifen).
-pub fn copy_recursive(src: &Path, target: &Path) -> io::Result<()> {
+/// Zeigen beide Pfade auf dieselbe Datei? Ohne Inode über den
+/// aufgelösten Pfad (Windows unterscheidet Groß-/Kleinschreibung nicht).
+#[cfg(not(unix))]
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase(),
+        _ => false,
+    }
+}
+
+/// Liegt `dir` in `folder` oder ist es `folder` selbst? Prüft aufgelöste
+/// Pfade und jede Stufe einzeln, damit Symlinks und andere Schreibweisen
+/// („ordner“ statt „Ordner“) nicht durchrutschen.
+fn inside(dir: &Path, folder: &Path) -> bool {
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let folder_real = fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    if dir.starts_with(&folder_real) {
+        return true;
+    }
+    dir.ancestors().any(|a| same_file(a, &folder_real))
+}
+
+/// Verschiebt. Nur über Laufwerksgrenzen hinweg wird kopiert und danach
+/// gelöscht; jeder andere Fehler (z. B. fehlende Rechte) wird gemeldet,
+/// ohne etwas anzufassen.
+fn move_path(src: &Path, target: &Path) -> io::Result<()> {
+    match fs::rename(src, target) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            copy_recursive(src, target)?;
+            remove_copied(src, target)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Löscht in `src` nur, was nach `target` kopiert wurde. Was während des
+/// Kopierens neu dazukam, bleibt samt Ordner stehen.
+fn remove_copied(src: &Path, target: &Path) -> io::Result<()> {
     let meta = src.symlink_metadata()?;
-    if meta.file_type().is_symlink() {
+    if !meta.is_dir() {
+        return fs::remove_file(src);
+    }
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let copied = target.join(entry.file_name());
+        if copied.symlink_metadata().is_ok() {
+            remove_copied(&entry.path(), &copied)?;
+        }
+    }
+    // Schlägt fehl, wenn neue Einträge dazukamen: Dann bleibt der Ordner.
+    let _ = fs::remove_dir(src);
+    Ok(())
+}
+
+/// Kopiert Dateien und Ordner rekursiv. Symbolische Links werden als Links
+/// kopiert, nicht verfolgt (sonst drohen Schleifen). Schlägt das Kopieren
+/// fehl, wird das unvollständige Ziel wieder entfernt.
+pub fn copy_recursive(src: &Path, target: &Path) -> io::Result<()> {
+    let result = copy_inner(src, target);
+    if result.is_err() {
+        // Das Ziel war vorher frei (unique_path), also gehört alles dort uns.
+        let _ = match target.symlink_metadata() {
+            Ok(m) if m.is_dir() => fs::remove_dir_all(target),
+            Ok(_) => fs::remove_file(target),
+            Err(_) => Ok(()),
+        };
+    }
+    result
+}
+
+fn copy_inner(src: &Path, target: &Path) -> io::Result<()> {
+    let meta = src.symlink_metadata()?;
+    let kind = meta.file_type();
+    if kind.is_symlink() {
         let link = fs::read_link(src)?;
         return symlink(&link, target);
     }
@@ -168,12 +231,27 @@ pub fn copy_recursive(src: &Path, target: &Path) -> io::Result<()> {
         fs::create_dir(target)?;
         for entry in fs::read_dir(src)? {
             let entry = entry?;
-            copy_recursive(&entry.path(), &target.join(entry.file_name()))?;
+            copy_inner(&entry.path(), &target.join(entry.file_name()))?;
         }
-        Ok(())
-    } else {
-        fs::copy(src, target).map(|_| ())
+        return Ok(());
     }
+    if !meta.is_file() {
+        // Pipes, Sockets und Geräte: Lesen könnte ewig blockieren.
+        return Err(io::Error::other(format!(
+            "{}: Sonderdatei wird nicht kopiert",
+            src.display()
+        )));
+    }
+    // create_new: nie eine Datei überschreiben, die inzwischen jemand
+    // anderes unter diesem Namen angelegt hat.
+    let mut from = fs::File::open(src)?;
+    let mut to = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)?;
+    io::copy(&mut from, &mut to)?;
+    to.set_permissions(meta.permissions())?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -267,6 +345,60 @@ mod tests {
         assert_eq!(moved, [dest.join("quelle 3")]);
         assert!(!src.exists());
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_never_overwrites_other_case() {
+        let dir = temp("case");
+        fs::write(dir.join("bericht.txt"), "klein").unwrap();
+        fs::write(dir.join("Bericht.txt"), "groß").unwrap();
+        // Zwei verschiedene Dateien (Laufwerk unterscheidet Groß/klein):
+        // Umbenennen muss scheitern, statt eine zu überschreiben.
+        if !same_file(&dir.join("bericht.txt"), &dir.join("Bericht.txt")) {
+            assert!(rename(&dir.join("bericht.txt"), "Bericht.txt").is_err());
+            assert_eq!(fs::read_to_string(dir.join("Bericht.txt")).unwrap(), "groß");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_paste_into_itself_via_symlink() {
+        let dir = temp("self");
+        let folder = dir.join("Ordner");
+        fs::create_dir_all(folder.join("innen")).unwrap();
+        std::os::unix::fs::symlink(folder.join("innen"), dir.join("abkuerzung")).unwrap();
+        assert!(
+            paste(
+                std::slice::from_ref(&folder),
+                &dir.join("abkuerzung"),
+                false
+            )
+            .is_err()
+        );
+        assert!(paste(std::slice::from_ref(&folder), &dir.join("abkuerzung"), true).is_err());
+        assert!(folder.join("innen").is_dir());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_files_are_refused_and_cleaned_up() {
+        let dir = temp("fifo");
+        let src = dir.join("quelle");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "a").unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(src.join("pipe"))
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            let target = dir.join("ziel");
+            assert!(copy_recursive(&src, &target).is_err());
+            // Keine halbe Kopie bleibt liegen.
+            assert!(target.symlink_metadata().is_err());
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

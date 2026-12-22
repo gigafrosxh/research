@@ -46,17 +46,14 @@ impl History {
     }
 
     pub fn load(path: &Path) -> Self {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+        crate::settings::load_json(path)
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("json.tmp");
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
         fs::write(&tmp, serde_json::to_vec(self).map_err(io::Error::other)?)?;
         fs::rename(&tmp, path)
     }
@@ -220,6 +217,28 @@ fn score(lower_query: &str, v: &Visit, now: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kaputter_verlauf_wird_gesichert() {
+        let dir = std::env::temp_dir().join(format!("rusty-hist-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.json");
+        std::fs::write(&path, "{kaputt").unwrap();
+        let h = History::load(&path);
+        assert!(h.visits.is_empty());
+        let backups = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("history.json.bak-")
+            })
+            .count();
+        assert_eq!(backups, 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn record_moves_to_front_and_counts() {

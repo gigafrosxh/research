@@ -660,7 +660,11 @@ impl RustyApp {
                     }
                 }
             }
-            SettingsAction::Changed => {}
+            SettingsAction::Changed => {
+                if !self.settings.index_visits {
+                    self.visit_indexer = None;
+                }
+            }
             SettingsAction::ClearHistory => self.settings.history.clear(),
             SettingsAction::ResetBookmarks => {
                 self.settings.bookmarks = crate::settings::default_bookmarks();
@@ -715,6 +719,8 @@ impl RustyApp {
                     self.history_dirty = true;
                 }
                 Action::ClearVisits => {
+                    // Wartende Abrufe besuchter Seiten verwerfen.
+                    self.visit_indexer = None;
                     self.history.clear();
                     self.history_dirty = true;
                     self.save_history();
@@ -733,6 +739,7 @@ impl RustyApp {
                 }
                 Action::CloseTab(i) if i >= self.tabs.len() => {}
                 Action::CloseTab(i) => {
+                    self.tab_drag = None;
                     let address = self.tabs[i].session_address();
                     if !address.is_empty() {
                         self.closed.retain(|a| *a != address);

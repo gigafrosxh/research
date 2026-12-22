@@ -114,6 +114,8 @@ enum PreviewData {
 
 /// Längste Kante eines Vorschaubilds in Pixeln.
 const PREVIEW_PX: u32 = 1024;
+/// Bilder mit mehr Pixeln werden nicht dekodiert (etwa 50 Megapixel).
+const PREVIEW_MAX_PIXELS: u64 = 50_000_000;
 /// Größere Bilddateien werden nicht für die Vorschau dekodiert.
 const PREVIEW_IMAGE_LIMIT: u64 = 64 * 1024 * 1024;
 
@@ -199,6 +201,7 @@ impl ExplorerTab {
         self.selected = None;
         self.extra.clear();
         self.anchor = None;
+        self.renaming = None;
         // Alte Einträge sofort verwerfen: Sie gehören nicht zum neuen Ordner.
         self.entries.clear();
         self.error = None;
@@ -355,6 +358,10 @@ impl ExplorerTab {
             self.flash("Nichts zum Einfügen", true);
             return;
         };
+        if self.op.is_some() {
+            self.flash("Bitte warten, bis die laufende Aktion fertig ist", true);
+            return;
+        }
         let dest = self.path.clone();
         if clip.cut {
             fileops::clear_clip();
@@ -391,12 +398,15 @@ impl ExplorerTab {
         self.selected.as_deref() == Some(path) || self.extra.contains(path)
     }
 
-    /// Alle ausgewählten Pfade in der Reihenfolge der Liste.
+    /// Alle ausgewählten Pfade in der Reihenfolge der Liste, aber nur
+    /// sichtbare: Was ein Filter oder „Versteckte ausblenden“ verdeckt, darf
+    /// nicht unbemerkt mit in den Papierkorb wandern.
     fn targets(&self) -> Vec<PathBuf> {
-        self.entries
-            .iter()
-            .filter(|e| self.is_selected(&e.path))
-            .map(|e| e.path.clone())
+        self.visible()
+            .into_iter()
+            .map(|i| &self.entries[i].path)
+            .filter(|p| self.is_selected(p))
+            .cloned()
             .collect()
     }
 
@@ -1281,9 +1291,20 @@ fn read_image(path: &Path, size: u64) -> Result<PreviewData, String> {
             format_size(size)
         ));
     }
-    let image = image::ImageReader::open(path)
+    let reader = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|e| e.to_string())?;
+    // Riesige Bilder (z. B. 30 000 × 30 000) nicht dekodieren: Das kostet
+    // Gigabytes Speicher. Die Größe steht im Dateikopf.
+    let (w, h) = image::ImageReader::open(path)
         .and_then(|r| r.with_guessed_format())
         .map_err(|e| e.to_string())?
+        .into_dimensions()
+        .map_err(|e| format!("Bild kann nicht gelesen werden: {e}"))?;
+    if u64::from(w) * u64::from(h) > PREVIEW_MAX_PIXELS {
+        return Err(format!("Bild zu groß für die Vorschau ({w} × {h} Pixel)."));
+    }
+    let image = reader
         .decode()
         .map_err(|e| format!("Bild kann nicht gelesen werden: {e}"))?;
     let original = [image.width(), image.height()];
@@ -1492,7 +1513,7 @@ mod tests {
         match read_preview(&path) {
             Ok(PreviewData::Image(img, original)) => {
                 assert_eq!(original, [2048, 512]);
-                assert_eq!(img.size(), [1024, 256]);
+                assert_eq!(img.resolution(), [1024, 256]);
             }
             _ => panic!("Bild erwartet"),
         }

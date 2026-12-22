@@ -313,10 +313,20 @@ impl Palette {
         bookmarks: &[Bookmark],
         history: &History,
     ) -> Option<Option<Target>> {
-        if self.built_for.as_deref() != Some(self.query.as_str()) {
+        // Neu bauen, wenn sich Anfrage oder Tabs geändert haben (z. B. Cmd+W
+        // bei offener Palette), damit Einträge nicht auf falsche Tabs zeigen.
+        let tab_key: Vec<&str> = tabs.iter().map(|t| t.address.as_str()).collect();
+        let key = format!("{}\u{0}{}", self.query, tab_key.join("\u{0}"));
+        if self.built_for.as_deref() != Some(key.as_str()) {
+            let query_changed = self
+                .built_for
+                .as_deref()
+                .is_none_or(|k| k.split('\u{0}').next() != Some(self.query.as_str()));
             self.items = build(&self.query, tabs, bookmarks, history);
-            self.built_for = Some(self.query.clone());
-            self.selected = 0;
+            self.built_for = Some(key);
+            if query_changed || self.selected >= self.items.len() {
+                self.selected = 0;
+            }
         }
         let count = self.items.len();
         let mut enter = false;

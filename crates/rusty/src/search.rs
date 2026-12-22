@@ -54,16 +54,30 @@ impl SearchService {
 /// wird höchstens einmal pro Stunde geholt.
 pub struct VisitIndexer {
     tx: mpsc::Sender<Url>,
+    /// Beim Verwerfen gesetzt: wartende Abrufe fallen weg (z. B. nach
+    /// „Verlauf löschen“ oder Abschalten in den Einstellungen).
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for VisitIndexer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 impl VisitIndexer {
     pub fn new(service: &SearchService) -> Option<Self> {
         let index = service.index.clone()?;
         let (tx, rx) = mpsc::channel::<Url>();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let thread_stop = stop.clone();
         std::thread::spawn(move || {
             let mut recent: std::collections::HashMap<String, std::time::Instant> =
                 std::collections::HashMap::new();
             for url in rx {
+                if thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
                 let key = url.to_string();
                 if recent
                     .get(&key)
@@ -72,6 +86,9 @@ impl VisitIndexer {
                     continue;
                 }
                 recent.insert(key, std::time::Instant::now());
+                if recent.len() > 2000 {
+                    recent.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(3600));
+                }
                 if rusty_search::crawler::is_private_url(&url) {
                     continue;
                 }
@@ -82,20 +99,32 @@ impl VisitIndexer {
                     same_host: true,
                     delay: std::time::Duration::ZERO,
                     timeout: std::time::Duration::from_secs(10),
+                    private_seeds: false,
                 };
                 let _ = rusty_search::crawl(&config, &index, &StopHandle::default(), |_| {});
             }
         });
-        Some(Self { tx })
+        Some(Self { tx, stop })
     }
 
     pub fn submit(&self, url: &str) {
         if let Ok(url) = Url::parse(url)
-            && matches!(url.scheme(), "http" | "https")
+            && should_index_visit(&url)
         {
             let _ = self.tx.send(url);
         }
     }
+}
+
+/// Darf eine besuchte Seite erneut abgerufen und indexiert werden?
+/// Adressen mit Zugangsdaten oder Parametern bleiben draußen: Bei Links wie
+/// `…/reset?token=…` ist die Adresse selbst der Schlüssel, und ein zweiter
+/// Abruf kann Einmal-Links verbrauchen.
+pub fn should_index_visit(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
 }
 
 /// Was die Ergebnisseite dem Fenster mitteilt.
@@ -837,4 +866,18 @@ pub(crate) fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
             .corner_radius(CornerRadius::same(8))
             .min_size(egui::vec2(0.0, 30.0)),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geheime_adressen_nicht_indexieren() {
+        let ok = |s: &str| should_index_visit(&Url::parse(s).unwrap());
+        assert!(ok("https://www.rust-lang.org/learn"));
+        assert!(!ok("https://example.com/reset?token=abc"));
+        assert!(!ok("https://nutzer:geheim@example.com/"));
+        assert!(!ok("file:///etc/passwd"));
+    }
 }

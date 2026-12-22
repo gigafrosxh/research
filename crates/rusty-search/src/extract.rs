@@ -143,7 +143,10 @@ pub fn robots_directives<S: AsRef<str>>(values: &[S]) -> (bool, bool) {
     let mut index = true;
     let mut follow = true;
     for value in values {
-        for token in value.as_ref().split([',', ' ']) {
+        for token in value
+            .as_ref()
+            .split(|c: char| c == ',' || c.is_whitespace())
+        {
             // Werte mit Doppelpunkt sind Parameter wie
             // "max-image-preview:none" oder ein Bot-Präfix ("otherbot:"):
             // nie als eigene Anweisung lesen.
@@ -355,6 +358,7 @@ mod tests {
 
     #[test]
     fn robots_varianten() {
+        assert_eq!(robots_directives(&["noindex\tnofollow"]), (false, false));
         assert_eq!(robots_directives(&["none"]), (false, false));
         assert_eq!(robots_directives(&["index", "noindex"]), (false, true));
         assert_eq!(
