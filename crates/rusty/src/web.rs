@@ -240,6 +240,8 @@ pub struct PageState {
     activation: Cell<Option<std::time::Instant>>,
     /// Blockierte Anfragen des aktuellen Dokuments, je Host.
     pub blocked: RefCell<BTreeMap<String, u32>>,
+    /// Wünsche aus dem Kontextmenü, die die App erledigt.
+    pub requests: RefCell<Vec<PageRequest>>,
 }
 
 pub type SharedBlocker = Rc<RefCell<crate::blocker::Blocker>>;
@@ -303,6 +305,7 @@ impl PageState {
             id: NEXT_PAGE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             activation: Cell::new(None),
             blocked: RefCell::new(BTreeMap::new()),
+            requests: RefCell::new(Vec::new()),
             title: RefCell::new(None),
             url: RefCell::new(url),
             loading: Cell::new(true),
@@ -631,6 +634,17 @@ impl WebTab {
     pub fn take_downloads(&self) -> Vec<DownloadRequest> {
         std::mem::take(&mut *self.state.downloads.borrow_mut())
     }
+
+    pub fn take_requests(&self) -> Vec<PageRequest> {
+        std::mem::take(&mut *self.state.requests.borrow_mut())
+    }
+}
+
+/// Was die Seite über ihr Kontextmenü von der App möchte.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PageRequest {
+    Screenshot,
+    CopyAddress,
 }
 
 type ArticleSlot = Rc<RefCell<Option<Result<crate::reader::Article, String>>>>;
@@ -1043,6 +1057,16 @@ impl WebTab {
 
     /// Sichtbar, aber ohne Tastaturfokus (zweite Hälfte der geteilten
     /// Ansicht).
+    /// Der sichtbare Teil der Seite in voller Auflösung.
+    pub fn snapshot(&self) -> Option<image::RgbaImage> {
+        let _ = self.rendering_context.make_current();
+        let size = self.rendering_context.size();
+        let source =
+            DeviceIntRect::from_size(euclid::Size2D::new(size.width as i32, size.height as i32));
+        let image = self.rendering_context.read_to_image(source)?;
+        image::RgbaImage::from_raw(image.width(), image.height(), image.into_raw())
+    }
+
     pub fn set_shown(&self) {
         self.webview.show();
         self.webview.set_focused(false);
@@ -1314,6 +1338,7 @@ impl WebTab {
                     (Some(MenuChoice::Action(action)), _) => Next::Action(action),
                     (Some(MenuChoice::Reader), _) => Next::Reader,
                     (Some(MenuChoice::Download(url)), _) => Next::Download(url),
+                    (Some(MenuChoice::Request(r)), _) => Next::Request(r),
                     (None, area) if escape || clicked_elsewhere(&ctx, area) => Next::Close,
                     (None, _) => Next::Keep,
                 }
@@ -1362,6 +1387,10 @@ impl WebTab {
                     source: None,
                 });
             }
+            (Next::Request(request), PageControl::Menu(menu)) => {
+                menu.dismiss();
+                self.state.requests.borrow_mut().push(request);
+            }
             (Next::Reader, PageControl::Menu(menu)) => {
                 menu.dismiss();
                 self.toggle_reader();
@@ -1389,6 +1418,7 @@ enum Next {
     Reader,
     Files(Vec<std::path::PathBuf>),
     Download(Url),
+    Request(PageRequest),
 }
 
 /// Zustand eines Popups (Auswahlliste, Farbwähler) nach einem Bild.
@@ -1414,6 +1444,7 @@ enum MenuChoice {
     Action(ContextMenuAction),
     Reader,
     Download(Url),
+    Request(PageRequest),
 }
 
 /// Rahmen für Popups über der Seite, wie die Vorschläge der Adressleiste.
@@ -1755,6 +1786,12 @@ fn menu_ui(
                 }
                 if popup_row(ui, "In Leseansicht öffnen", true, false) {
                     choice = Some(MenuChoice::Reader);
+                }
+                if popup_row(ui, "Bildschirmfoto der Seite", true, false) {
+                    choice = Some(MenuChoice::Request(PageRequest::Screenshot));
+                }
+                if popup_row(ui, "Adresse kopieren", true, false) {
+                    choice = Some(MenuChoice::Request(PageRequest::CopyAddress));
                 }
             });
         });

@@ -224,6 +224,58 @@ impl Downloads {
     /// Startet einen Download. Ohne nachgewiesenen Klick, bei vielen
     /// Klick-Downloads kurz hintereinander oder bei lokalen Adressen wartet
     /// er auf Bestätigung.
+    /// Speichert ein Bildschirmfoto als PNG im Download-Ordner, im
+    /// Hintergrund, und zeigt es in der Liste wie einen Download.
+    pub fn save_screenshot(&mut self, ctx: &egui::Context, image: image::RgbaImage, title: &str) {
+        // Nur Buchstaben, Ziffern und wenige Zeichen aus dem Titel, damit
+        // aus „Was ist Rust?“ nicht „Was ist Rust_“ wird.
+        let title: String = title
+            .chars()
+            .filter(|c| c.is_alphanumeric() || " -–.,".contains(*c))
+            .take(60)
+            .collect();
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let base = sanitize_name(&format!("Bildschirmfoto {title} {}", timestamp()));
+        let name = format!("{}.png", base.trim_end_matches(".png"));
+        let progress = Arc::new(Mutex::new(Progress::new(State::Running, name.clone())));
+        let item = Download {
+            url: Url::parse("about:screenshot").expect("feste Adresse"),
+            suggested: Some(name.clone()),
+            by_extension: false,
+            progress: progress.clone(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            source: None,
+        };
+        let worker_progress = progress.clone();
+        let ctx2 = ctx.clone();
+        let result = std::thread::Builder::new()
+            .name("rusty-screenshot".into())
+            .spawn(move || {
+                let outcome = write_png(&download_dir(), &name, &image);
+                set(&worker_progress, |p| match outcome {
+                    Ok(path) => {
+                        let size = fs::metadata(&path).map_or(0, |m| m.len());
+                        p.received = size;
+                        p.total = Some(size);
+                        p.name = file_name(&path);
+                        p.path = Some(path);
+                        p.state = State::Done;
+                    }
+                    Err(e) => p.state = State::Failed(e),
+                });
+                ctx2.request_repaint();
+            });
+        match result {
+            Ok(handle) => self.workers.push(Worker { handle, progress }),
+            Err(e) => set(&progress, |p| p.state = State::Failed(e.to_string())),
+        }
+        self.items.insert(0, item);
+        self.changed_at = Instant::now();
+        self.trim();
+        self.open = true;
+        self.just_opened = true;
+    }
+
     pub fn start(
         &mut self,
         ctx: &egui::Context,
@@ -1235,6 +1287,77 @@ fn unique_path_ignoring(dir: &Path, name: &str, own_part: &Path) -> Option<PathB
     (2..1000).find_map(|i| free(&format!("{stem} ({i}){ext}")))
 }
 
+/// Schreibt `image` als PNG unter einem freien Namen in `dir`. Erst in
+/// eine neue Datei (create_new), damit nie etwas überschrieben wird.
+fn write_png(dir: &Path, name: &str, image: &image::RgbaImage) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for _ in 0..5 {
+        let path = unique_path(dir, name).ok_or("kein freier Dateiname")?;
+        let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        let mut writer = std::io::BufWriter::new(file);
+        let encoded = image::DynamicImage::ImageRgba8(image.clone())
+            .write_to(&mut writer, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())
+            .and_then(|()| writer.flush().map_err(|e| e.to_string()));
+        if let Err(e) = encoded {
+            drop(writer);
+            let _ = fs::remove_file(&path);
+            return Err(e);
+        }
+        return Ok(path);
+    }
+    Err("kein freier Dateiname".into())
+}
+
+/// Ortszeit als „2026-12-22 um 08.15.03“ (wie macOS-Bildschirmfotos).
+fn timestamp() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    format_local(now + local_offset(now))
+}
+
+/// Verschiebung der Ortszeit gegen UTC in Sekunden.
+fn local_offset(now: i64) -> i64 {
+    #[cfg(unix)]
+    {
+        let t = now as libc::time_t;
+        // SAFETY: localtime_r schreibt nur in das übergebene tm.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        if !unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+            return tm.tm_gmtoff as i64;
+        }
+    }
+    let _ = now;
+    0
+}
+
+/// Sekunden seit 1970 (schon in Ortszeit) als Datum und Uhrzeit.
+fn format_local(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let rest = secs.rem_euclid(86_400);
+    // Algorithmus von Howard Hinnant (days_from_civil umgekehrt).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} um {:02}.{:02}.{:02}",
+        rest / 3600,
+        rest % 3600 / 60,
+        rest % 60
+    )
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1575,6 +1698,26 @@ mod tests {
         );
         assert!(err.is_err());
         assert!(fs::read_dir(&dir).unwrap().count() == 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn datum_fuer_bildschirmfotos() {
+        assert_eq!(format_local(0), "1970-01-01 um 00.00.00");
+        // 2026-12-22 08:15:03 UTC
+        assert_eq!(format_local(1_797_927_303), "2026-12-22 um 08.15.03");
+        assert_eq!(format_local(951_782_400), "2000-02-29 um 00.00.00");
+    }
+
+    #[test]
+    fn bildschirmfoto_wird_gespeichert() {
+        let dir = std::env::temp_dir().join(format!("rusty-shot-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let image = image::RgbaImage::from_pixel(4, 3, image::Rgba([200, 80, 20, 255]));
+        let a = write_png(&dir, "Foto.png", &image).unwrap();
+        let b = write_png(&dir, "Foto.png", &image).unwrap();
+        assert_ne!(a, b);
+        assert_eq!(image::open(&b).unwrap().width(), 4);
         let _ = fs::remove_dir_all(&dir);
     }
 }
