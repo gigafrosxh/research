@@ -15,6 +15,7 @@ mod filepicker;
 mod git;
 mod highlight;
 mod history;
+mod keywords;
 mod local_files;
 mod palette;
 mod reader;

@@ -95,6 +95,8 @@ pub struct Settings {
     pub split_ratio: f32,
     /// Seiten für später, neueste zuerst.
     pub reading_list: Vec<crate::readinglist::ReadingItem>,
+    /// Kürzel für Suchen in der Adressleiste („w Rust“).
+    pub keywords: Vec<crate::keywords::Keyword>,
 }
 
 impl Default for Settings {
@@ -121,6 +123,7 @@ impl Default for Settings {
             tracker_allow: Vec::new(),
             split_ratio: 0.5,
             reading_list: Vec::new(),
+            keywords: crate::keywords::defaults(),
         }
     }
 }
@@ -309,6 +312,7 @@ impl Settings {
             let value = match key.as_str() {
                 "reading_list" => keep_valid::<crate::readinglist::ReadingItem>(value),
                 "bookmarks" => keep_valid::<Bookmark>(value),
+                "keywords" => keep_valid::<crate::keywords::Keyword>(value),
                 _ => value,
             };
             let old = merged.insert(key.clone(), value);
@@ -370,6 +374,7 @@ impl Settings {
         self.reading_list
             .truncate(crate::readinglist::READING_LIMIT);
         self.bookmarks.truncate(crate::bookmarks::BOOKMARK_LIMIT);
+        crate::keywords::sanitize(&mut self.keywords);
         if !self.zoom.is_finite() {
             self.zoom = 1.0;
         }
