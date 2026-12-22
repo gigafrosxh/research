@@ -83,6 +83,7 @@ impl Engine {
             size,
             recorded: None,
             seen: None,
+            find: None,
         })
     }
 }
@@ -153,9 +154,212 @@ pub struct WebTab {
     /// Adresse eine Weile bleibt, kommt sie in den Verlauf: Seiten wie
     /// Karten ändern ihre Adresse sonst bei jeder Bewegung.
     pub(crate) seen: Option<(String, std::time::Instant)>,
+    /// Leiste „Auf der Seite suchen“ (Cmd+F), falls offen.
+    pub find: Option<FindBar>,
 }
 
+/// Zustand der Seitensuche.
+pub struct FindBar {
+    pub query: String,
+    /// Zuletzt an die Seite geschickte Anfrage.
+    sent: String,
+    /// Antwort der Seite: (aktueller Treffer, Anzahl).
+    result: Rc<Cell<Option<(u32, u32)>>>,
+    focus: bool,
+}
+
+impl FindBar {
+    pub fn new() -> Self {
+        Self {
+            query: String::new(),
+            sent: String::new(),
+            result: Rc::new(Cell::new(None)),
+            focus: true,
+        }
+    }
+}
+
+/// Sucht `q` auf der Seite, markiert alle Treffer und springt zum nächsten
+/// (`dir` 1), vorigen (-1) oder ersten (0). Gibt „aktuell/Anzahl“ zurück.
+/// Servo hat keine eigene Seitensuche, daher als Skript in der Seite.
+const FIND_SCRIPT: &str = r##"(function (q, dir) {
+  const S = window.__rustyFind || (window.__rustyFind = { marks: [], idx: -1, q: "" });
+  const LIMIT = 1000;
+  function clear() {
+    for (const m of S.marks) {
+      const p = m.parentNode;
+      if (!p) continue;
+      p.replaceChild(document.createTextNode(m.textContent), m);
+      p.normalize();
+    }
+    S.marks = []; S.idx = -1;
+  }
+  function paint(m, current) {
+    m.style.background = current ? "#ff7a1a" : "#ffd27a";
+    m.style.color = "#000";
+  }
+  if (q !== S.q) {
+    clear();
+    S.q = q;
+    if (q && document.body) {
+      const lower = q.toLowerCase();
+      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, {
+        acceptNode(n) {
+          const p = n.parentElement;
+          if (!p || /^(SCRIPT|STYLE|NOSCRIPT|TEXTAREA)$/.test(p.tagName)) return NodeFilter.FILTER_REJECT;
+          return n.nodeValue.toLowerCase().includes(lower) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+        }
+      });
+      const nodes = [];
+      while (walker.nextNode()) nodes.push(walker.currentNode);
+      outer: for (const n of nodes) {
+        let node = n, i;
+        while (node && (i = node.nodeValue.toLowerCase().indexOf(lower)) >= 0) {
+          const hit = node.splitText(i);
+          node = hit.splitText(q.length);
+          const m = document.createElement("mark");
+          m.className = "__rusty_find";
+          hit.parentNode.replaceChild(m, hit);
+          m.appendChild(hit);
+          paint(m, false);
+          S.marks.push(m);
+          if (S.marks.length >= LIMIT) break outer;
+        }
+      }
+    }
+    dir = 0;
+  }
+  const n = S.marks.length;
+  if (!n) return "0/0";
+  if (S.idx >= 0) paint(S.marks[S.idx], false);
+  S.idx = S.idx < 0 || dir === 0 ? (dir < 0 ? n - 1 : 0) : (S.idx + dir + n) % n;
+  const cur = S.marks[S.idx];
+  paint(cur, true);
+  cur.scrollIntoView({ block: "center" });
+  return (S.idx + 1) + "/" + n;
+})"##;
+
 impl WebTab {
+    /// Seitensuche ausführen; das Ergebnis landet in `find.result`.
+    fn run_find(&self, query: &str, dir: i32) {
+        let Some(find) = &self.find else { return };
+        let script = format!(
+            "{FIND_SCRIPT}({}, {dir})",
+            serde_json::to_string(query).unwrap_or_else(|_| "\"\"".into())
+        );
+        let result = find.result.clone();
+        self.webview.evaluate_javascript(script, move |value| {
+            let parsed = match value {
+                Ok(servo::JSValue::String(s)) => s
+                    .split_once('/')
+                    .and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?))),
+                _ => None,
+            };
+            result.set(Some(parsed.unwrap_or((0, 0))));
+        });
+    }
+
+    /// Öffnet die Suchleiste oder setzt den Fokus wieder hinein.
+    pub fn open_find(&mut self) {
+        match &mut self.find {
+            Some(find) => find.focus = true,
+            None => self.find = Some(FindBar::new()),
+        }
+    }
+
+    /// Schließt die Suchleiste und entfernt die Markierungen.
+    pub fn close_find(&mut self) {
+        if self.find.is_some() {
+            self.run_find("", 0);
+            self.find = None;
+        }
+    }
+
+    /// Zeichnet die Suchleiste über der Seite.
+    fn find_ui(&mut self, ui: &mut egui::Ui) {
+        let Some(find) = &mut self.find else { return };
+        let mut step = None;
+        let mut close = false;
+        egui::Frame::new()
+            .fill(crate::theme::chrome())
+            .inner_margin(egui::Margin::symmetric(12, 6))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(egui_phosphor::regular::MAGNIFYING_GLASS)
+                            .color(crate::theme::text_dim()),
+                    );
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut find.query)
+                            .hint_text("Auf der Seite suchen")
+                            .desired_width(260.0),
+                    );
+                    if find.focus {
+                        edit.request_focus();
+                        find.focus = false;
+                    }
+                    let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if enter {
+                        let back = ui.input(|i| i.modifiers.shift);
+                        step = Some(if back { -1 } else { 1 });
+                        // Fokus behalten, damit Enter weiterspringt.
+                        edit.request_focus();
+                    }
+                    if edit.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        || edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        close = true;
+                    }
+                    let label = match find.result.get() {
+                        _ if find.query.is_empty() => String::new(),
+                        Some((_, 0)) => "Keine Treffer".to_owned(),
+                        Some((cur, total)) if total >= 1000 => format!("{cur} von 1000+"),
+                        Some((cur, total)) => format!("{cur} von {total}"),
+                        None => String::new(),
+                    };
+                    ui.label(egui::RichText::new(label).color(crate::theme::text_dim()));
+                    if ui
+                        .button(egui_phosphor::regular::CARET_UP)
+                        .on_hover_text("Voriger Treffer (Shift+Enter)")
+                        .clicked()
+                    {
+                        step = Some(-1);
+                    }
+                    if ui
+                        .button(egui_phosphor::regular::CARET_DOWN)
+                        .on_hover_text("Nächster Treffer (Enter)")
+                        .clicked()
+                    {
+                        step = Some(1);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(egui_phosphor::regular::X)
+                            .on_hover_text("Schließen (Escape)")
+                            .clicked()
+                        {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if close {
+            self.close_find();
+            return;
+        }
+        let Some(find) = &mut self.find else { return };
+        if find.query != find.sent {
+            // Beim Tippen neu suchen und zum ersten Treffer springen.
+            find.sent = find.query.clone();
+            find.result.set(None);
+            let query = find.query.clone();
+            self.run_find(&query, 0);
+        } else if let Some(dir) = step {
+            let query = find.query.clone();
+            self.run_find(&query, dir);
+        }
+    }
+
     pub fn title(&self) -> String {
         self.state.title.borrow().clone().unwrap_or_else(|| {
             self.state
@@ -202,6 +406,7 @@ impl WebTab {
 
     /// Zeichnet die Seite in `ui` und leitet Maus und Tastatur an Servo weiter.
     pub fn show(&mut self, ui: &mut egui::Ui) {
+        self.find_ui(ui);
         let rect = ui.available_rect_before_wrap();
         let ppp = ui.ctx().pixels_per_point();
         let wanted = PhysicalSize::new(

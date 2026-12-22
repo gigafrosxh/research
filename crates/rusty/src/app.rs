@@ -147,6 +147,8 @@ enum Action {
     /// Zoom ändern; `None` setzt auf 100 % zurück.
     Zoom(Option<f32>),
     OpenPalette,
+    /// Cmd+F: Seitensuche im Web-Tab, Filter im Explorer.
+    Find,
     /// Explorer im aktiven Tab zwischen Raster und Liste umschalten.
     ToggleGrid,
     Back,
@@ -399,6 +401,7 @@ impl RustyApp {
                     None => return,
                 },
                 Command::ToggleGrid => Action::ToggleGrid,
+                Command::Find => Action::Find,
                 Command::Mode(m) => Action::SetMode(m),
                 Command::ZoomIn => Action::Zoom(Some(0.1)),
                 Command::ZoomOut => Action::Zoom(Some(-0.1)),
@@ -1022,6 +1025,11 @@ impl RustyApp {
                         None => Some(Palette::new()),
                     };
                 }
+                Action::Find => match &mut self.tabs[self.active].kind {
+                    TabKind::Web(w) => w.open_find(),
+                    TabKind::Files(f) => f.focus_filter(),
+                    _ => {}
+                },
                 Action::MoveTab(from, to) => {
                     if to < self.tabs.len() {
                         let at = self.move_tab(from, to);
@@ -1136,6 +1144,9 @@ impl RustyApp {
                 || i.consume_key(cmd | egui::Modifiers::SHIFT, egui::Key::P)
             {
                 self.actions.push(Action::OpenPalette);
+            }
+            if i.consume_key(cmd, egui::Key::F) {
+                self.actions.push(Action::Find);
             }
             if i.consume_key(cmd, egui::Key::Comma) {
                 self.actions.push(Action::OpenSettings);
