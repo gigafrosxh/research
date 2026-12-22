@@ -6287,6 +6287,7 @@ dependencies = [
  "egui-phosphor",
  "egui_extras",
  "euclid",
+ "image",
  "open",
  "rustls",
  "rusty-search",

@@ -5,6 +5,7 @@
 //! Ergebnis per Kanal abgeholt.
 
 use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Instant, SystemTime};
@@ -55,6 +56,10 @@ pub struct ExplorerTab {
     /// Ausgewählter Eintrag, als Pfad gemerkt, damit Sortieren und Filtern
     /// die Auswahl nicht auf eine andere Datei verschieben.
     selected: Option<PathBuf>,
+    /// Weitere ausgewählte Einträge (Cmd- oder Shift-Klick).
+    extra: HashSet<PathBuf>,
+    /// Ausgangspunkt für Shift-Klick.
+    anchor: Option<PathBuf>,
     filter: String,
     pub(crate) show_hidden: bool,
     sort_by: SortBy,
@@ -94,9 +99,23 @@ const MESSAGE_SECS: u64 = 6;
 struct Preview {
     entry: Entry,
     /// `None`, solange die Datei noch im Hintergrund gelesen wird.
-    text: Option<Result<String, String>>,
-    pending: Option<Receiver<Result<String, String>>>,
+    text: Option<Result<PreviewData, String>>,
+    pending: Option<Receiver<Result<PreviewData, String>>>,
+    /// Textur eines Bildes, sobald es auf der Grafikkarte liegt.
+    texture: Option<egui::TextureHandle>,
 }
+
+/// Gelesener Inhalt für die Vorschau.
+enum PreviewData {
+    Text(String),
+    /// Verkleinertes Bild und Originalgröße in Pixeln.
+    Image(egui::ColorImage, [u32; 2]),
+}
+
+/// Längste Kante eines Vorschaubilds in Pixeln.
+const PREVIEW_PX: u32 = 1024;
+/// Größere Bilddateien werden nicht für die Vorschau dekodiert.
+const PREVIEW_IMAGE_LIMIT: u64 = 64 * 1024 * 1024;
 
 impl ExplorerTab {
     pub fn new(ctx: &egui::Context, path: PathBuf) -> Self {
@@ -108,6 +127,8 @@ impl ExplorerTab {
             loading: None,
             took_ms: 0,
             selected: None,
+            extra: HashSet::new(),
+            anchor: None,
             filter: String::new(),
             show_hidden: false,
             sort_by: SortBy::Name,
@@ -176,6 +197,8 @@ impl ExplorerTab {
     fn load(&mut self, ctx: &egui::Context, path: PathBuf) {
         self.path = path.clone();
         self.selected = None;
+        self.extra.clear();
+        self.anchor = None;
         // Alte Einträge sofort verwerfen: Sie gehören nicht zum neuen Ordner.
         self.entries.clear();
         self.error = None;
@@ -224,7 +247,7 @@ impl ExplorerTab {
                 if self.pending_rename {
                     self.start_rename(&select);
                 }
-                self.selected = Some(select);
+                self.select_only(select);
             }
             self.pending_rename = false;
         }
@@ -313,22 +336,18 @@ impl ExplorerTab {
     }
 
     fn copy_selected(&mut self, ctx: &egui::Context, cut: bool) {
-        let Some(path) = self.selected.clone() else {
+        let paths = self.targets();
+        if paths.is_empty() {
             return;
-        };
-        // Pfad auch in die System-Zwischenablage, damit Cmd+V ein
-        // Einfügen-Ereignis auslöst und der Pfad woanders nutzbar ist.
-        ctx.copy_text(path.display().to_string());
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        fileops::set_clip(Clip {
-            paths: vec![path],
-            cut,
-        });
+        }
+        // Pfade auch in die System-Zwischenablage, damit Cmd+V ein
+        // Einfügen-Ereignis auslöst und die Pfade woanders nutzbar sind.
+        let text: Vec<String> = paths.iter().map(|p| p.display().to_string()).collect();
+        ctx.copy_text(text.join("\n"));
+        let what = describe(&paths);
+        fileops::set_clip(Clip { paths, cut });
         let verb = if cut { "Ausgeschnitten" } else { "Kopiert" };
-        self.flash(&format!("{verb}: „{name}“"), false);
+        self.flash(&format!("{verb}: {what}"), false);
     }
 
     fn paste(&mut self, ctx: &egui::Context) {
@@ -355,17 +374,71 @@ impl ExplorerTab {
     }
 
     fn trash_selected(&mut self, ctx: &egui::Context) {
-        let Some(path) = self.selected.clone() else {
+        let paths = self.targets();
+        if paths.is_empty() {
+            return;
+        }
+        let what = describe(&paths);
+        let verb = if paths.len() == 1 { "liegt" } else { "liegen" };
+        self.run_op(ctx, false, move || {
+            fileops::move_to_trash(&paths)?;
+            Ok((format!("{what} {verb} im Papierkorb"), None))
+        });
+    }
+
+    /// Ist der Eintrag ausgewählt (als Haupt- oder Zusatzauswahl)?
+    fn is_selected(&self, path: &Path) -> bool {
+        self.selected.as_deref() == Some(path) || self.extra.contains(path)
+    }
+
+    /// Alle ausgewählten Pfade in der Reihenfolge der Liste.
+    fn targets(&self) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .filter(|e| self.is_selected(&e.path))
+            .map(|e| e.path.clone())
+            .collect()
+    }
+
+    /// Nur diesen Eintrag auswählen.
+    fn select_only(&mut self, path: PathBuf) {
+        self.extra.clear();
+        self.anchor = Some(path.clone());
+        self.selected = Some(path);
+    }
+
+    /// Cmd-Klick: Eintrag zur Auswahl hinzufügen oder herausnehmen.
+    fn toggle_selected(&mut self, path: PathBuf) {
+        if self.selected.as_ref() == Some(&path) {
+            let next = self.extra.iter().next().cloned();
+            if let Some(n) = &next {
+                self.extra.remove(n);
+            }
+            self.selected = next;
+        } else if !self.extra.remove(&path) {
+            if let Some(old) = self.selected.take() {
+                self.extra.insert(old);
+            }
+            self.anchor = Some(path.clone());
+            self.selected = Some(path);
+        }
+    }
+
+    /// Shift-Klick: alles vom Ausgangspunkt bis zu diesem Eintrag.
+    fn select_range(&mut self, visible: &[usize], path: PathBuf) {
+        let anchor = self.anchor.clone().or_else(|| self.selected.clone());
+        let pos = |p: &Path| visible.iter().position(|&i| self.entries[i].path == p);
+        let (Some(a), Some(b)) = (anchor.as_deref().and_then(pos), pos(&path)) else {
+            self.select_only(path);
             return;
         };
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        self.run_op(ctx, false, move || {
-            fileops::move_to_trash(std::slice::from_ref(&path))?;
-            Ok((format!("„{name}“ liegt im Papierkorb"), None))
-        });
+        let (from, to) = if a <= b { (a, b) } else { (b, a) };
+        self.extra = visible[from..=to]
+            .iter()
+            .map(|&i| self.entries[i].path.clone())
+            .filter(|p| *p != path)
+            .collect();
+        self.selected = Some(path);
     }
 
     fn sort(&mut self) {
@@ -496,6 +569,7 @@ impl ExplorerTab {
 
         let visible = self.visible();
         let mut open: Option<usize> = None;
+        let mut select_all = false;
 
         // Tastatur: Pfeile wählen, Enter öffnet, Leertaste zeigt Vorschau.
         if !ctx.egui_wants_keyboard_input() {
@@ -509,7 +583,23 @@ impl ExplorerTab {
                     next = next_in(&visible, current, -1);
                 }
                 if let Some(n) = next {
-                    self.selected = Some(self.entries[n].path.clone());
+                    let path = self.entries[n].path.clone();
+                    if i.modifiers.shift {
+                        // Shift+Pfeil erweitert die Auswahl.
+                        if let Some(old) = self.selected.take() {
+                            self.extra.insert(old);
+                        }
+                        self.extra.remove(&path);
+                        self.selected = Some(path);
+                    } else {
+                        self.select_only(path);
+                    }
+                }
+                if i.modifiers.command && i.key_pressed(egui::Key::A) {
+                    select_all = true;
+                }
+                if i.key_pressed(egui::Key::Escape) {
+                    self.extra.clear();
                 }
                 if i.key_pressed(egui::Key::Enter) {
                     open = current;
@@ -519,8 +609,23 @@ impl ExplorerTab {
                 }
                 if i.modifiers.command && i.key_pressed(egui::Key::ArrowUp) {
                     self.selected = None;
+                    self.extra.clear();
                 }
             });
+            if select_all {
+                self.extra = visible
+                    .iter()
+                    .map(|&i| self.entries[i].path.clone())
+                    .collect();
+                if let Some(first) = self
+                    .selected
+                    .clone()
+                    .or_else(|| self.extra.iter().next().cloned())
+                {
+                    self.extra.remove(&first);
+                    self.selected = Some(first);
+                }
+            }
             // Dateioperationen per Tastatur. Cmd+C/X/V kommen bei egui als
             // eigene Ereignisse an, nicht als Tastendruck.
             let (mut copy, mut cut, mut trash, mut rename) = (false, false, false, false);
@@ -594,8 +699,16 @@ impl ExplorerTab {
         }
         if toggle_preview {
             self.toggle_preview(&visible);
+        } else if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| self.selected.as_ref().is_some_and(|s| *s != p.entry.path))
+        {
+            // Offene Vorschau folgt der Auswahl.
+            self.preview = None;
+            self.toggle_preview(&visible);
         }
-        self.poll_preview();
+        self.poll_preview(&ctx);
     }
 
     pub fn status_text(&self) -> String {
@@ -605,7 +718,12 @@ impl ExplorerTab {
         } else if self.loading.is_some() {
             "Lädt…".to_owned()
         } else {
-            format!("{visible} Objekte · gelesen in {} ms", self.took_ms)
+            let chosen = self.extra.len() + usize::from(self.selected.is_some());
+            if chosen > 1 {
+                format!("{chosen} von {visible} Objekten ausgewählt")
+            } else {
+                format!("{visible} Objekte · gelesen in {} ms", self.took_ms)
+            }
         }
     }
 
@@ -691,7 +809,7 @@ impl ExplorerTab {
                 body.rows(row_height, visible.len(), |mut row| {
                     let index = visible[row.index()];
                     let entry = &self.entries[index];
-                    row.set_selected(self.selected.as_ref() == Some(&entry.path));
+                    row.set_selected(self.is_selected(&entry.path));
                     let renaming = self.renaming.as_mut().filter(|r| r.path == entry.path);
                     row.col(|ui| {
                         let (glyph, color) = file_icon(entry);
@@ -765,8 +883,19 @@ impl ExplorerTab {
                         ui.label(RichText::new(text).monospace().strong().color(color));
                     });
                     let response = row.response();
-                    if response.clicked() || response.secondary_clicked() {
-                        self.selected = Some(self.entries[index].path.clone());
+                    let path = self.entries[index].path.clone();
+                    if response.clicked() {
+                        let modifiers = response.ctx.input(|i| i.modifiers);
+                        if modifiers.command {
+                            self.toggle_selected(path);
+                        } else if modifiers.shift {
+                            self.select_range(visible, path);
+                        } else {
+                            self.select_only(path);
+                        }
+                    } else if response.secondary_clicked() && !self.is_selected(&path) {
+                        // Rechtsklick in eine Auswahl behält sie, wie im Finder.
+                        self.select_only(path);
                     }
                     if response.double_clicked() {
                         *open = Some(index);
@@ -821,10 +950,19 @@ impl ExplorerTab {
             }
             MenuItem::NewFolder => self.new_folder(ctx),
             MenuItem::Tag(tag) => {
-                if let Some(path) = self.selected.clone()
-                    && let Err(e) = tags::toggle(&path, tag)
-                {
-                    self.flash(&format!("Tag nicht gespeichert: {e}"), true);
+                // Alle Ausgewählten bekommen den neuen Zustand des
+                // angeklickten Eintrags.
+                let Some(main) = self.selected.clone() else {
+                    return;
+                };
+                let on = tags::of(&main).iter().any(|t| t == tag);
+                for path in self.targets() {
+                    if tags::of(&path).iter().any(|t| t == tag) == on
+                        && let Err(e) = tags::toggle(&path, tag)
+                    {
+                        self.flash(&format!("Tag nicht gespeichert: {e}"), true);
+                        break;
+                    }
                 }
             }
             MenuItem::Trash => self.trash_selected(ctx),
@@ -877,8 +1015,12 @@ impl ExplorerTab {
         };
         if entry.is_dir {
             self.preview = Some(Preview {
-                text: Some(Ok(format!("Ordner: {}", entry.path.display()))),
+                text: Some(Ok(PreviewData::Text(format!(
+                    "Ordner: {}",
+                    entry.path.display()
+                )))),
                 pending: None,
+                texture: None,
                 entry,
             });
             return;
@@ -894,15 +1036,23 @@ impl ExplorerTab {
             entry,
             text: None,
             pending: Some(rx),
+            texture: None,
         });
     }
 
-    fn poll_preview(&mut self) {
+    fn poll_preview(&mut self, ctx: &egui::Context) {
         if let Some(preview) = &mut self.preview
             && let Some(rx) = &preview.pending
-            && let Ok(text) = rx.try_recv()
+            && let Ok(data) = rx.try_recv()
         {
-            preview.text = Some(text);
+            if let Ok(PreviewData::Image(image, _)) = &data {
+                preview.texture = Some(ctx.load_texture(
+                    format!("preview:{}", preview.entry.path.display()),
+                    image.clone(),
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            preview.text = Some(data);
             preview.pending = None;
         }
     }
@@ -912,8 +1062,20 @@ impl ExplorerTab {
         let entry = &preview.entry;
         ui.label(RichText::new("Vorschau").color(theme::text_dim()));
         ui.add_space(6.0);
-        let (glyph, color) = file_icon(entry);
-        ui.label(RichText::new(glyph).size(48.0).color(color));
+        if let Some(texture) = &preview.texture {
+            // Bild statt Symbol, auf die Breite des Panels eingepasst.
+            let size = texture.resolution_vec2();
+            let max = egui::vec2(ui.available_width(), 360.0);
+            let scale = (max.x / size.x).min(max.y / size.y).min(1.0);
+            ui.add(
+                egui::Image::new((texture.id(), size * scale))
+                    .corner_radius(egui::CornerRadius::same(6)),
+            );
+            ui.add_space(4.0);
+        } else {
+            let (glyph, color) = file_icon(entry);
+            ui.label(RichText::new(glyph).size(48.0).color(color));
+        }
         ui.label(RichText::new(&entry.name).strong().size(17.0));
         let size = if entry.is_dir {
             String::new()
@@ -943,6 +1105,11 @@ impl ExplorerTab {
                     .truncate(),
                 );
                 ui.end_row();
+                if let Some(Ok(PreviewData::Image(_, [w, h]))) = &preview.text {
+                    ui.label(RichText::new("Abmessungen").color(theme::text_dim()));
+                    ui.label(format!("{w} × {h} Pixel"));
+                    ui.end_row();
+                }
                 if let Some(g) = entry.git {
                     ui.label(RichText::new("Git").color(theme::text_dim()));
                     ui.label(git::describe(g));
@@ -956,9 +1123,10 @@ impl ExplorerTab {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(50));
             }
-            Some(Ok(text)) => {
+            Some(Ok(PreviewData::Text(text))) => {
                 ui.add(egui::Label::new(RichText::new(text).monospace()).selectable(true));
             }
+            Some(Ok(PreviewData::Image(..))) => {}
             Some(Err(err)) => {
                 ui.label(RichText::new(err).color(theme::text_dim()));
             }
@@ -1097,21 +1265,72 @@ pub fn read_dir(path: &Path) -> Result<Vec<Entry>, String> {
     Ok(out)
 }
 
-fn read_preview(path: &Path) -> Result<String, String> {
+/// Dateiendungen, die als Bild vorgeschaut werden.
+fn is_image(path: &Path) -> bool {
+    matches!(
+        extension(&path.to_string_lossy()).as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+    )
+}
+
+/// Bild lesen und auf höchstens [`PREVIEW_PX`] verkleinern.
+fn read_image(path: &Path, size: u64) -> Result<PreviewData, String> {
+    if size > PREVIEW_IMAGE_LIMIT {
+        return Err(format!(
+            "Bild zu groß für die Vorschau ({}).",
+            format_size(size)
+        ));
+    }
+    let image = image::ImageReader::open(path)
+        .and_then(|r| r.with_guessed_format())
+        .map_err(|e| e.to_string())?
+        .decode()
+        .map_err(|e| format!("Bild kann nicht gelesen werden: {e}"))?;
+    let original = [image.width(), image.height()];
+    let image = if image.width() > PREVIEW_PX || image.height() > PREVIEW_PX {
+        image.thumbnail(PREVIEW_PX, PREVIEW_PX)
+    } else {
+        image
+    };
+    let rgba = image.to_rgba8();
+    let pixels = [rgba.width() as usize, rgba.height() as usize];
+    Ok(PreviewData::Image(
+        egui::ColorImage::from_rgba_unmultiplied(pixels, rgba.as_raw()),
+        original,
+    ))
+}
+
+fn read_preview(path: &Path) -> Result<PreviewData, String> {
     use std::io::Read;
     const LIMIT: usize = 64 * 1024;
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("Keine Vorschau: keine normale Datei.".to_owned());
     }
+    if is_image(path) {
+        return read_image(path, meta.len());
+    }
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let mut buf = vec![0u8; LIMIT];
     let n = file.read(&mut buf).map_err(|e| e.to_string())?;
     buf.truncate(n);
     if buf.contains(&0) {
-        return Err("Keine Textvorschau für dieses Dateiformat (kommt später).".to_owned());
+        return Err("Keine Vorschau für dieses Dateiformat.".to_owned());
     }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
+    Ok(PreviewData::Text(
+        String::from_utf8_lossy(&buf).into_owned(),
+    ))
+}
+
+/// „„name““ für einen Pfad, „3 Objekte“ für mehrere.
+fn describe(paths: &[PathBuf]) -> String {
+    match paths {
+        [one] => format!(
+            "„{}“",
+            one.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        many => format!("{} Objekte", many.len()),
+    }
 }
 
 /// Vergleicht Namen so, dass „Datei 2“ vor „Datei 10“ kommt.
@@ -1259,6 +1478,39 @@ pub fn places() -> Vec<(&'static str, &'static str, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bildvorschau_verkleinert() {
+        let dir = std::env::temp_dir().join(format!("rusty-img-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Bild.PNG");
+        image::RgbaImage::from_pixel(2048, 512, image::Rgba([200, 80, 20, 255]))
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        assert!(is_image(&path));
+        assert!(!is_image(Path::new("notiz.txt")));
+        match read_preview(&path) {
+            Ok(PreviewData::Image(img, original)) => {
+                assert_eq!(original, [2048, 512]);
+                assert_eq!(img.size(), [1024, 256]);
+            }
+            _ => panic!("Bild erwartet"),
+        }
+        // Kaputte Bilddatei: Fehlermeldung statt Absturz.
+        let broken = dir.join("kaputt.jpg");
+        std::fs::write(&broken, b"kein bild").unwrap();
+        assert!(read_preview(&broken).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn auswahl_beschreiben() {
+        assert_eq!(describe(&[PathBuf::from("/a/b.txt")]), "„b.txt“");
+        assert_eq!(
+            describe(&[PathBuf::from("/a"), PathBuf::from("/b")]),
+            "2 Objekte"
+        );
+    }
 
     #[test]
     fn natuerliche_sortierung() {
