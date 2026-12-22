@@ -8,13 +8,16 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use crate::theme;
 use dpi::PhysicalSize;
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use servo::{
-    DeviceIntRect, DevicePoint, EventLoopWaker, InputEvent, Key, KeyState, KeyboardEvent,
-    LoadStatus, Modifiers, MouseButton, MouseButtonAction, MouseButtonEvent, MouseMoveEvent,
-    NamedKey, RenderingContext, Servo, ServoBuilder, SoftwareRenderingContext, WebView,
-    WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
+    ColorPicker, ContextMenu, ContextMenuAction, ContextMenuItem, CreateNewWebViewRequest, Cursor,
+    DeviceIntRect, DevicePoint, EmbedderControl, EmbedderControlId, EventLoopWaker, InputEvent,
+    Key, KeyState, KeyboardEvent, LoadStatus, Modifiers, MouseButton, MouseButtonAction,
+    MouseButtonEvent, MouseMoveEvent, NamedKey, RenderingContext, RgbColor, SelectElement,
+    SelectElementOptionOrOptgroup, Servo, ServoBuilder, SimpleDialog, SoftwareRenderingContext,
+    WebView, WebViewBuilder, WebViewDelegate, WebViewPoint, WheelDelta, WheelEvent, WheelMode,
 };
 use url::Url;
 
@@ -58,14 +61,7 @@ impl Engine {
     /// Öffnet eine neue Web-Ansicht für `url`.
     pub fn open(&self, url: Url) -> Option<WebTab> {
         let size = PhysicalSize::new(1024, 768);
-        let rendering_context = match SoftwareRenderingContext::new(size) {
-            Ok(rc) => Rc::new(rc),
-            Err(err) => {
-                eprintln!("Rusty: Renderkontext konnte nicht erstellt werden: {err:?}");
-                return None;
-            }
-        };
-        let _ = rendering_context.make_current();
+        let rendering_context = new_rendering_context(size)?;
 
         let state = Rc::new(PageState::new(self.ctx.clone(), url.clone()));
         let webview = WebViewBuilder::new(&self.servo, rendering_context.clone())
@@ -74,19 +70,41 @@ impl Engine {
             .build();
         webview.show();
         webview.set_focused(true);
-
-        Some(WebTab {
-            webview,
-            rendering_context,
-            state,
-            texture: None,
-            size,
-            recorded: None,
-            seen: None,
-            find: None,
-            reader: None,
-        })
+        Some(WebTab::new(webview, rendering_context, state, size))
     }
+}
+
+/// Erstellt einen Software-Renderkontext für eine neue Web-Ansicht.
+fn new_rendering_context(size: PhysicalSize<u32>) -> Option<Rc<SoftwareRenderingContext>> {
+    match SoftwareRenderingContext::new(size) {
+        Ok(rc) => {
+            let _ = rc.make_current();
+            Some(Rc::new(rc))
+        }
+        Err(err) => {
+            eprintln!("Rusty: Renderkontext konnte nicht erstellt werden: {err:?}");
+            None
+        }
+    }
+}
+
+/// Ein Steuerelement, das die Seite gerade zeigen möchte: Dialog,
+/// Auswahlliste, Farbwähler oder Kontextmenü.
+pub enum PageControl {
+    Dialog {
+        dialog: SimpleDialog,
+        /// Eingabe bei `prompt()`.
+        value: String,
+        /// Fokus aufs Eingabefeld erst im ersten Bild setzen.
+        focused: bool,
+    },
+    Select(SelectElement),
+    Color {
+        picker: ColorPicker,
+        /// Farbe vor dem Öffnen; Abbrechen stellt sie wieder her.
+        original: Option<RgbColor>,
+    },
+    Menu(ContextMenu),
 }
 
 /// Zustand einer Seite, den Servo über den Delegate meldet.
@@ -98,6 +116,23 @@ pub struct PageState {
     pub can_go_back: Cell<bool>,
     pub can_go_forward: Cell<bool>,
     frame_ready: Cell<bool>,
+    /// Offenes Steuerelement der Seite und seine Kennung.
+    control: RefCell<Option<(EmbedderControlId, PageControl)>>,
+    /// Wann das Steuerelement kam (siehe `hide_embedder_control`).
+    control_shown: Cell<Option<std::time::Instant>>,
+    /// Auswahlliste, die gleich nach dem Öffnen wieder zuging und noch
+    /// einmal angeklickt werden soll, und wann das zuletzt geschah.
+    reopen: Cell<Option<DeviceIntRect>>,
+    reopened: Cell<Option<std::time::Instant>>,
+    /// Tooltip (`title`-Attribut) unter der Maus.
+    tooltip: RefCell<Option<(EmbedderControlId, String)>>,
+    /// Mauszeiger, den die Seite gerade wünscht.
+    cursor: Cell<egui::CursorIcon>,
+    /// Statustext der Seite, meist die Adresse des Links unter der Maus.
+    pub status: RefCell<Option<String>>,
+    /// Von der Seite geöffnete Tabs (`window.open`, `target=_blank`),
+    /// die die App noch übernehmen muss.
+    new_tabs: RefCell<Vec<WebTab>>,
 }
 
 impl PageState {
@@ -110,6 +145,14 @@ impl PageState {
             can_go_back: Cell::new(false),
             can_go_forward: Cell::new(false),
             frame_ready: Cell::new(false),
+            control: RefCell::new(None),
+            control_shown: Cell::new(None),
+            reopen: Cell::new(None),
+            reopened: Cell::new(None),
+            tooltip: RefCell::new(None),
+            cursor: Cell::new(egui::CursorIcon::Default),
+            status: RefCell::new(None),
+            new_tabs: RefCell::new(Vec::new()),
         }
     }
 }
@@ -140,6 +183,142 @@ impl WebViewDelegate for PageState {
         self.can_go_forward.set(current + 1 < entries.len());
         self.ctx.request_repaint();
     }
+
+    fn notify_status_text_changed(&self, _webview: WebView, status: Option<String>) {
+        *self.status.borrow_mut() = status.filter(|s| !s.trim().is_empty());
+        self.ctx.request_repaint();
+    }
+
+    fn notify_cursor_changed(&self, _webview: WebView, cursor: Cursor) {
+        self.cursor.set(convert_cursor(cursor));
+        self.ctx.request_repaint();
+    }
+
+    fn show_embedder_control(&self, _webview: WebView, control: EmbedderControl) {
+        let id = control.id();
+        let control = match control {
+            EmbedderControl::SimpleDialog(dialog) => {
+                let value = match &dialog {
+                    SimpleDialog::Prompt(p) => p.current_value().to_owned(),
+                    _ => String::new(),
+                };
+                PageControl::Dialog {
+                    dialog,
+                    value,
+                    focused: false,
+                }
+            }
+            EmbedderControl::SelectElement(select) => PageControl::Select(select),
+            EmbedderControl::ColorPicker(picker) => PageControl::Color {
+                original: picker.current_color(),
+                picker,
+            },
+            EmbedderControl::ContextMenu(menu) => PageControl::Menu(menu),
+            EmbedderControl::Tooltip(tooltip) => {
+                *self.tooltip.borrow_mut() = Some((id, tooltip.text));
+                self.ctx.request_repaint();
+                return;
+            }
+            // Dateiauswahl und Eingabemethoden folgen später; fallen
+            // gelassen antwortet Servo mit „abgebrochen“.
+            _ => return,
+        };
+        // Ein neues Steuerelement ersetzt ein altes; das alte antwortet
+        // beim Verwerfen mit seinem Standardwert.
+        *self.control.borrow_mut() = Some((id, control));
+        self.control_shown.set(Some(std::time::Instant::now()));
+        self.ctx.request_repaint();
+    }
+
+    fn hide_embedder_control(&self, _webview: WebView, id: EmbedderControlId) {
+        let mut control = self.control.borrow_mut();
+        if let Some((c, current)) = control.as_ref()
+            && *c == id
+        {
+            // Servo (0.9) öffnet Auswahllisten beim Drücken der Maus und
+            // schließt sie sofort wieder, wenn das Element danach den Fokus
+            // bekommt. Beim zweiten Klick ist es schon fokussiert und die
+            // Liste bleibt offen: diesen Klick holen wir einmal selbst nach.
+            if let PageControl::Select(select) = current
+                && self
+                    .control_shown
+                    .get()
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(500))
+                && self
+                    .reopened
+                    .get()
+                    .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(2))
+            {
+                self.reopen.set(Some(select.position()));
+                self.reopened.set(Some(std::time::Instant::now()));
+            }
+            *control = None;
+        }
+        let mut tooltip = self.tooltip.borrow_mut();
+        if tooltip.as_ref().is_some_and(|(t, _)| *t == id) {
+            *tooltip = None;
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn request_create_new(&self, _parent: WebView, request: CreateNewWebViewRequest) {
+        let size = PhysicalSize::new(1024, 768);
+        let Some(rendering_context) = new_rendering_context(size) else {
+            return;
+        };
+        let blank = Url::parse("about:blank").expect("feste Adresse");
+        let state = Rc::new(PageState::new(self.ctx.clone(), blank));
+        let webview = request
+            .builder(rendering_context.clone())
+            .delegate(state.clone())
+            .build();
+        self.new_tabs
+            .borrow_mut()
+            .push(WebTab::new(webview, rendering_context, state, size));
+        self.ctx.request_repaint();
+    }
+}
+
+/// Bildet Servos Mauszeiger auf egui ab.
+fn convert_cursor(cursor: Cursor) -> egui::CursorIcon {
+    use egui::CursorIcon as C;
+    match cursor {
+        Cursor::None => C::None,
+        Cursor::Default => C::Default,
+        Cursor::Pointer => C::PointingHand,
+        Cursor::ContextMenu => C::ContextMenu,
+        Cursor::Help => C::Help,
+        Cursor::Progress => C::Progress,
+        Cursor::Wait => C::Wait,
+        Cursor::Cell => C::Cell,
+        Cursor::Crosshair => C::Crosshair,
+        Cursor::Text => C::Text,
+        Cursor::VerticalText => C::VerticalText,
+        Cursor::Alias => C::Alias,
+        Cursor::Copy => C::Copy,
+        Cursor::Move => C::Move,
+        Cursor::NoDrop => C::NoDrop,
+        Cursor::NotAllowed => C::NotAllowed,
+        Cursor::Grab => C::Grab,
+        Cursor::Grabbing => C::Grabbing,
+        Cursor::EResize => C::ResizeEast,
+        Cursor::NResize => C::ResizeNorth,
+        Cursor::NeResize => C::ResizeNorthEast,
+        Cursor::NwResize => C::ResizeNorthWest,
+        Cursor::SResize => C::ResizeSouth,
+        Cursor::SeResize => C::ResizeSouthEast,
+        Cursor::SwResize => C::ResizeSouthWest,
+        Cursor::WResize => C::ResizeWest,
+        Cursor::EwResize => C::ResizeHorizontal,
+        Cursor::NsResize => C::ResizeVertical,
+        Cursor::NeswResize => C::ResizeNeSw,
+        Cursor::NwseResize => C::ResizeNwSe,
+        Cursor::ColResize => C::ResizeColumn,
+        Cursor::RowResize => C::ResizeRow,
+        Cursor::AllScroll => C::AllScroll,
+        Cursor::ZoomIn => C::ZoomIn,
+        Cursor::ZoomOut => C::ZoomOut,
+    }
 }
 
 /// Ein Tab mit einer Webseite.
@@ -159,6 +338,35 @@ pub struct WebTab {
     pub find: Option<FindBar>,
     /// Leseansicht (Cmd+Shift+R), falls offen.
     pub reader: Option<ReaderState>,
+    /// Fläche der Seite im letzten Bild, für Popups an Elementen.
+    page_rect: egui::Rect,
+}
+
+impl WebTab {
+    fn new(
+        webview: WebView,
+        rendering_context: Rc<SoftwareRenderingContext>,
+        state: Rc<PageState>,
+        size: PhysicalSize<u32>,
+    ) -> Self {
+        Self {
+            webview,
+            rendering_context,
+            state,
+            texture: None,
+            size,
+            recorded: None,
+            seen: None,
+            find: None,
+            reader: None,
+            page_rect: egui::Rect::NOTHING,
+        }
+    }
+
+    /// Tabs, die die Seite seit dem letzten Aufruf geöffnet hat.
+    pub fn take_new_tabs(&self) -> Vec<WebTab> {
+        std::mem::take(&mut *self.state.new_tabs.borrow_mut())
+    }
 }
 
 type ArticleSlot = Rc<RefCell<Option<Result<crate::reader::Article, String>>>>;
@@ -299,7 +507,6 @@ impl WebTab {
 
     /// Zeichnet die Leseansicht. Gibt eine angeklickte Adresse zurück.
     fn reader_ui(&mut self, ui: &mut egui::Ui) -> Option<String> {
-        use crate::theme;
         use egui::RichText;
         let reader = self.reader.as_mut()?;
         let mut clicked = None;
@@ -596,10 +803,35 @@ impl WebTab {
             ui.painter().rect_filled(rect, 0.0, egui::Color32::WHITE);
         }
 
-        if response.clicked() || response.drag_started() {
+        self.page_rect = rect;
+        if let Some(select) = self.state.reopen.take() {
+            let center = select.center();
+            let point = WebViewPoint::Device(DevicePoint::new(center.x as f32, center.y as f32));
+            for action in [MouseButtonAction::Down, MouseButtonAction::Up] {
+                self.webview
+                    .notify_input_event(InputEvent::MouseButton(MouseButtonEvent::new(
+                        action,
+                        MouseButton::Primary,
+                        point,
+                    )));
+            }
+        }
+        let blocked = self.state.control.borrow().is_some();
+        if !blocked && (response.clicked() || response.drag_started()) {
             response.request_focus();
         }
-        self.forward_input(ui, &response, rect, ppp);
+        // Solange ein Dialog oder Menü offen ist, bekommt die Seite keine
+        // Eingaben; nur losgelassene Tasten, damit nichts „hängen“ bleibt.
+        self.forward_input(ui, &response, rect, ppp, blocked);
+        if blocked {
+            self.controls_ui(ui, rect, ppp);
+        } else if response.hovered() {
+            ui.ctx().set_cursor_icon(self.state.cursor.get());
+            let tooltip = self.state.tooltip.borrow().as_ref().map(|(_, t)| t.clone());
+            if let Some(text) = tooltip {
+                response.on_hover_text(text);
+            }
+        }
 
         if self.state.loading.get() {
             ui.ctx()
@@ -629,7 +861,14 @@ impl WebTab {
         self.rendering_context.present();
     }
 
-    fn forward_input(&self, ui: &egui::Ui, response: &egui::Response, rect: egui::Rect, ppp: f32) {
+    fn forward_input(
+        &self,
+        ui: &egui::Ui,
+        response: &egui::Response,
+        rect: egui::Rect,
+        ppp: f32,
+        blocked: bool,
+    ) {
         let to_point = |pos: egui::Pos2| {
             let local = (pos - rect.min) * ppp;
             WebViewPoint::Device(DevicePoint::new(local.x, local.y))
@@ -639,6 +878,9 @@ impl WebTab {
 
         let events = ui.input(|i| i.events.clone());
         for event in events {
+            if blocked && !matches!(event, egui::Event::PointerButton { pressed: false, .. }) {
+                continue;
+            }
             match event {
                 egui::Event::PointerMoved(pos) if rect.contains(pos) => {
                     self.webview
@@ -709,12 +951,450 @@ impl WebTab {
         }
     }
 
+    /// Zeichnet das offene Steuerelement der Seite (Dialog, Auswahlliste,
+    /// Farbwähler, Kontextmenü) und gibt die Antwort an Servo zurück.
+    fn controls_ui(&mut self, ui: &mut egui::Ui, rect: egui::Rect, ppp: f32) {
+        let Some((id, mut control)) = self.state.control.borrow_mut().take() else {
+            return;
+        };
+        let ctx = ui.ctx().clone();
+        // Position eines Elements (Gerätepixel der Seite) in egui-Punkten.
+        let to_rect = |r: DeviceIntRect| {
+            egui::Rect::from_min_max(
+                rect.min + egui::vec2(r.min.x as f32, r.min.y as f32) / ppp,
+                rect.min + egui::vec2(r.max.x as f32, r.max.y as f32) / ppp,
+            )
+        };
+        let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let area_id = ui.scope_id().with(("page-control", format!("{id:?}")));
+        let next = match &mut control {
+            PageControl::Dialog {
+                dialog,
+                value,
+                focused,
+            } => {
+                let host = self.url().host_str().unwrap_or("Diese Seite").to_owned();
+                match dialog_ui(&ctx, area_id, rect, &host, dialog, value, focused) {
+                    Some(true) => Next::Confirm,
+                    Some(false) => Next::Close,
+                    None if escape => Next::Close,
+                    None => Next::Keep,
+                }
+            }
+            PageControl::Select(select) => {
+                let anchor = to_rect(select.position());
+                select_ui(&ctx, area_id, anchor, select).or_escape(escape)
+            }
+            PageControl::Color { picker, .. } => {
+                let anchor = to_rect(picker.position());
+                color_ui(&ctx, area_id, anchor, picker).or_escape(escape)
+            }
+            PageControl::Menu(menu) => {
+                let at = to_rect(menu.position()).min;
+                match menu_ui(&ctx, area_id, at, menu) {
+                    (Some(MenuChoice::Action(action)), _) => Next::Action(action),
+                    (Some(MenuChoice::Reader), _) => Next::Reader,
+                    (None, area) if escape || clicked_elsewhere(&ctx, area) => Next::Close,
+                    (None, _) => Next::Keep,
+                }
+            }
+        };
+        match (next, control) {
+            (Next::Keep, control) => *self.state.control.borrow_mut() = Some((id, control)),
+            (Next::Confirm, PageControl::Dialog { dialog, value, .. }) => {
+                if let SimpleDialog::Prompt(mut prompt) = dialog {
+                    prompt.set_current_value(&value);
+                    prompt.confirm();
+                } else {
+                    dialog.confirm();
+                }
+            }
+            (Next::Confirm, PageControl::Select(select)) => select.submit(),
+            (Next::Confirm, PageControl::Color { picker, .. }) => picker.submit(),
+            (
+                Next::Close,
+                PageControl::Color {
+                    mut picker,
+                    original,
+                },
+            ) => {
+                picker.select(original);
+                picker.submit();
+            }
+            (Next::Close, PageControl::Dialog { dialog, .. }) => dialog.dismiss(),
+            (Next::Close, PageControl::Menu(menu)) => menu.dismiss(),
+            (Next::Action(action), PageControl::Menu(menu)) => menu.select(action),
+            (Next::Reader, PageControl::Menu(menu)) => {
+                menu.dismiss();
+                self.toggle_reader();
+            }
+            // Verworfen antworten Auswahlliste und Farbwähler mit dem
+            // unveränderten Wert.
+            (_, other) => drop(other),
+        }
+    }
+
     fn send_key(&self, state: KeyState, key: Key) {
         self.webview
             .notify_input_event(InputEvent::Keyboard(KeyboardEvent::from_state_and_key(
                 state, key,
             )));
     }
+}
+
+/// Was nach einem Bild mit offenem Steuerelement passiert.
+enum Next {
+    Keep,
+    Confirm,
+    Close,
+    Action(ContextMenuAction),
+    Reader,
+}
+
+/// Zustand eines Popups (Auswahlliste, Farbwähler) nach einem Bild.
+enum Popup {
+    Open,
+    Done,
+    Cancel,
+}
+
+impl Popup {
+    fn or_escape(self, escape: bool) -> Next {
+        match self {
+            Popup::Open if escape => Next::Close,
+            Popup::Open => Next::Keep,
+            Popup::Done => Next::Confirm,
+            Popup::Cancel => Next::Close,
+        }
+    }
+}
+
+/// Auswahl im Kontextmenü.
+enum MenuChoice {
+    Action(ContextMenuAction),
+    Reader,
+}
+
+/// Rahmen für Popups über der Seite, wie die Vorschläge der Adressleiste.
+fn popup_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(theme::chrome())
+        .stroke(egui::Stroke::new(1.0, theme::hairline()))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(5.0)
+        .shadow(egui::epaint::Shadow {
+            offset: [0, 6],
+            blur: 18,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(90),
+        })
+}
+
+/// Wurde in diesem Bild außerhalb des Popups mit der Fläche `area` geklickt?
+fn clicked_elsewhere(ctx: &egui::Context, area: egui::Rect) -> bool {
+    let Some(pos) = ctx.input(|i| {
+        i.pointer
+            .any_pressed()
+            .then(|| i.pointer.interact_pos())
+            .flatten()
+    }) else {
+        return false;
+    };
+    !area.contains(pos)
+}
+
+/// Ein Eintrag in Menü oder Liste: ganze Breite, Hervorhebung beim Überfahren.
+fn popup_row(ui: &mut egui::Ui, label: &str, enabled: bool, checked: bool) -> bool {
+    let height = 24.0;
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    if enabled && response.hovered() {
+        ui.painter()
+            .rect_filled(rect, egui::CornerRadius::same(5), theme::rust());
+    }
+    let color = if !enabled {
+        theme::text_dim().gamma_multiply(0.6)
+    } else if response.hovered() {
+        egui::Color32::WHITE
+    } else {
+        theme::text()
+    };
+    if checked {
+        ui.painter().text(
+            rect.left_center() + egui::vec2(6.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            egui_phosphor::regular::CHECK,
+            egui::FontId::proportional(12.0),
+            color,
+        );
+    }
+    ui.painter().text(
+        rect.left_center() + egui::vec2(24.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        color,
+    );
+    response.clicked()
+}
+
+/// `alert()`, `confirm()` und `prompt()` als Sheet oben über der Seite.
+/// Gibt `Some(true)` für OK, `Some(false)` für Abbrechen zurück.
+fn dialog_ui(
+    ctx: &egui::Context,
+    id: egui::Id,
+    page: egui::Rect,
+    host: &str,
+    dialog: &SimpleDialog,
+    value: &mut String,
+    focused: &mut bool,
+) -> Option<bool> {
+    // Seite abdunkeln: der Dialog gehört zu ihr, nicht zum Browser.
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, id.with("dim")))
+        .rect_filled(page, 0.0, egui::Color32::from_black_alpha(70));
+    let width = 400.0_f32.min(page.width() - 24.0);
+    let mut answer = None;
+    egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(egui::pos2(page.center().x - width / 2.0, page.top() + 8.0))
+        .show(ctx, |ui| {
+            popup_frame().inner_margin(16.0).show(ui, |ui| {
+                ui.set_width(width - 32.0);
+                ui.label(
+                    egui::RichText::new(format!("{host} meldet:"))
+                        .size(11.5)
+                        .color(theme::text_dim()),
+                );
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical()
+                    .max_height(260.0)
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new(dialog.message()).size(13.5))
+                    });
+                if matches!(dialog, SimpleDialog::Prompt(_)) {
+                    ui.add_space(8.0);
+                    let field =
+                        ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+                    if !*focused {
+                        field.request_focus();
+                        *focused = true;
+                    }
+                }
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let ok = ui.add(
+                        egui::Button::new(egui::RichText::new("OK").color(egui::Color32::WHITE))
+                            .fill(theme::rust())
+                            .min_size(egui::vec2(72.0, 26.0)),
+                    );
+                    if ok.clicked() {
+                        answer = Some(true);
+                    }
+                    if !matches!(dialog, SimpleDialog::Alert(_))
+                        && ui
+                            .add(egui::Button::new("Abbrechen").min_size(egui::vec2(72.0, 26.0)))
+                            .clicked()
+                    {
+                        answer = Some(false);
+                    }
+                });
+            });
+        });
+    if answer.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+        answer = Some(true);
+    }
+    answer
+}
+
+/// Popup-Liste eines `<select>`.
+fn select_ui(
+    ctx: &egui::Context,
+    id: egui::Id,
+    anchor: egui::Rect,
+    select: &mut SelectElement,
+) -> Popup {
+    let multiple = select.allow_select_multiple();
+    let mut chosen = select.selected_options();
+    let mut outcome = Popup::Open;
+    let mut row = |ui: &mut egui::Ui, option: &servo::SelectElementOption, indent: bool| {
+        let label = if indent {
+            format!("   {}", option.label)
+        } else {
+            option.label.clone()
+        };
+        let checked = chosen.contains(&option.id);
+        if popup_row(ui, &label, !option.is_disabled, checked) {
+            if multiple {
+                if checked {
+                    chosen.retain(|c| *c != option.id);
+                } else {
+                    chosen.push(option.id);
+                }
+            } else {
+                chosen = vec![option.id];
+                outcome = Popup::Done;
+            }
+        }
+    };
+    let area = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor.left_bottom() + egui::vec2(0.0, 2.0))
+        .constrain(true)
+        .show(ctx, |ui| {
+            popup_frame().show(ui, |ui| {
+                ui.set_width(anchor.width().max(180.0));
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        for item in select.options() {
+                            match item {
+                                SelectElementOptionOrOptgroup::Option(option) => {
+                                    row(ui, option, false)
+                                }
+                                SelectElementOptionOrOptgroup::Optgroup { label, options } => {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("   {label}"))
+                                            .size(11.5)
+                                            .strong()
+                                            .color(theme::text_dim()),
+                                    );
+                                    for option in options {
+                                        row(ui, option, true);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+        });
+    select.select(chosen);
+    if matches!(outcome, Popup::Open) && clicked_elsewhere(ctx, area.response.rect) {
+        // Mehrfachauswahl übernimmt beim Klick daneben, einfache bricht ab.
+        outcome = if multiple { Popup::Done } else { Popup::Cancel };
+    }
+    outcome
+}
+
+/// Farbwähler eines `<input type=color>`; die Seite sieht die Farbe sofort.
+fn color_ui(
+    ctx: &egui::Context,
+    id: egui::Id,
+    anchor: egui::Rect,
+    picker: &mut ColorPicker,
+) -> Popup {
+    let current = picker.current_color().unwrap_or(RgbColor {
+        red: 0,
+        green: 0,
+        blue: 0,
+    });
+    let mut color = egui::Color32::from_rgb(current.red, current.green, current.blue);
+    let mut outcome = Popup::Open;
+    let area = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(anchor.left_bottom() + egui::vec2(0.0, 2.0))
+        .constrain(true)
+        .show(ctx, |ui| {
+            popup_frame().inner_margin(10.0).show(ui, |ui| {
+                ui.set_width(220.0);
+                egui::color_picker::color_picker_color32(
+                    ui,
+                    &mut color,
+                    egui::color_picker::Alpha::Opaque,
+                );
+                ui.add_space(6.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Fertig").color(egui::Color32::WHITE),
+                            )
+                            .fill(theme::rust()),
+                        )
+                        .clicked()
+                    {
+                        outcome = Popup::Done;
+                    }
+                    if ui.button("Abbrechen").clicked() {
+                        outcome = Popup::Cancel;
+                    }
+                });
+            });
+        });
+    picker.select(Some(RgbColor {
+        red: color.r(),
+        green: color.g(),
+        blue: color.b(),
+    }));
+    if matches!(outcome, Popup::Open) && clicked_elsewhere(ctx, area.response.rect) {
+        outcome = Popup::Done;
+    }
+    outcome
+}
+
+/// Deutsche Beschriftung der Einträge, die Servo ins Kontextmenü legt.
+fn menu_label(action: ContextMenuAction) -> &'static str {
+    match action {
+        ContextMenuAction::GoBack => "Zurück",
+        ContextMenuAction::GoForward => "Vorwärts",
+        ContextMenuAction::Reload => "Neu laden",
+        ContextMenuAction::CopyLink => "Link kopieren",
+        ContextMenuAction::OpenLinkInNewWebView => "Link in neuem Tab öffnen",
+        ContextMenuAction::CopyImageLink => "Bildadresse kopieren",
+        ContextMenuAction::OpenImageInNewView => "Bild in neuem Tab öffnen",
+        ContextMenuAction::Cut => "Ausschneiden",
+        ContextMenuAction::Copy => "Kopieren",
+        ContextMenuAction::Paste => "Einfügen",
+        ContextMenuAction::SelectAll => "Alles auswählen",
+    }
+}
+
+/// Kontextmenü der Seite an der Mausposition.
+fn menu_ui(
+    ctx: &egui::Context,
+    id: egui::Id,
+    at: egui::Pos2,
+    menu: &ContextMenu,
+) -> (Option<MenuChoice>, egui::Rect) {
+    let mut choice = None;
+    let area = egui::Area::new(id)
+        .order(egui::Order::Foreground)
+        .fixed_pos(at)
+        .constrain(true)
+        .show(ctx, |ui| {
+            popup_frame().show(ui, |ui| {
+                ui.set_width(220.0);
+                for item in menu.items() {
+                    match item {
+                        ContextMenuItem::Item {
+                            action, enabled, ..
+                        } => {
+                            if popup_row(ui, menu_label(*action), *enabled, false) {
+                                choice = Some(MenuChoice::Action(*action));
+                            }
+                        }
+                        ContextMenuItem::Separator => {
+                            ui.add_space(2.0);
+                            ui.separator();
+                            ui.add_space(2.0);
+                        }
+                    }
+                }
+                ui.add_space(2.0);
+                ui.separator();
+                ui.add_space(2.0);
+                if popup_row(ui, "In Leseansicht öffnen", true, false) {
+                    choice = Some(MenuChoice::Reader);
+                }
+            });
+        });
+    (choice, area.response.rect)
 }
 
 fn convert_modifiers(m: egui::Modifiers) -> Modifiers {
@@ -809,7 +1489,6 @@ pub fn is_local_path(input: &str) -> bool {
 
 /// Zeichnet einen Block der Leseansicht; gibt einen angeklickten Link zurück.
 fn reader_block(ui: &mut egui::Ui, block: &crate::reader::Block, size: f32) -> Option<String> {
-    use crate::theme;
     use egui::RichText;
     let mut clicked = None;
     let heading = |factor: f32| {
@@ -903,7 +1582,32 @@ fn reader_block(ui: &mut egui::Ui, block: &crate::reader::Block, size: f32) -> O
 
 #[cfg(test)]
 mod tests {
-    use super::parse_address;
+    use super::{ContextMenuAction, Next, Popup, convert_cursor, menu_label, parse_address};
+
+    #[test]
+    fn popups_schliessen_mit_escape() {
+        assert!(matches!(Popup::Open.or_escape(false), Next::Keep));
+        assert!(matches!(Popup::Open.or_escape(true), Next::Close));
+        assert!(matches!(Popup::Done.or_escape(true), Next::Confirm));
+        assert!(matches!(Popup::Cancel.or_escape(false), Next::Close));
+    }
+
+    #[test]
+    fn kontextmenue_ist_deutsch_und_zeiger_passen() {
+        assert_eq!(
+            menu_label(ContextMenuAction::OpenLinkInNewWebView),
+            "Link in neuem Tab öffnen"
+        );
+        assert_eq!(menu_label(ContextMenuAction::Paste), "Einfügen");
+        assert_eq!(
+            convert_cursor(servo::Cursor::Pointer),
+            eframe::egui::CursorIcon::PointingHand
+        );
+        assert_eq!(
+            convert_cursor(servo::Cursor::Text),
+            eframe::egui::CursorIcon::Text
+        );
+    }
 
     #[test]
     fn erkennt_urls_und_suchanfragen() {
