@@ -277,7 +277,23 @@ impl Settings {
             writable: true,
         }
     }
+}
 
+/// Behält aus einer JSON-Liste nur die Einträge, die sich als `T` lesen
+/// lassen. Andere Werte bleiben unverändert.
+fn keep_valid<T: serde::de::DeserializeOwned>(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .into_iter()
+                .filter(|item| serde_json::from_value::<T>(item.clone()).is_ok())
+                .collect(),
+        ),
+        other => other,
+    }
+}
+
+impl Settings {
     /// Übernimmt Feld für Feld, was sich lesen lässt.
     fn from_fields(map: serde_json::Map<String, serde_json::Value>) -> Self {
         let mut merged = match serde_json::to_value(Self::default()) {
@@ -288,6 +304,13 @@ impl Settings {
             if !merged.contains_key(&key) {
                 continue;
             }
+            // Listen eintragsweise: ein kaputter Eintrag soll nicht die ganze
+            // Leseliste oder alle Lesezeichen kosten.
+            let value = match key.as_str() {
+                "reading_list" => keep_valid::<crate::readinglist::ReadingItem>(value),
+                "bookmarks" => keep_valid::<Bookmark>(value),
+                _ => value,
+            };
             let old = merged.insert(key.clone(), value);
             if serde_json::from_value::<Settings>(serde_json::Value::Object(merged.clone()))
                 .is_err()
@@ -333,6 +356,20 @@ impl Settings {
     /// Bringt Werte aus einer alten oder von Hand bearbeiteten Datei in
     /// gültige Grenzen.
     fn sanitize(&mut self) {
+        // Leseliste: nur Web-Adressen, höchstens die Grenze, keine doppelten.
+        let mut seen = std::collections::HashSet::new();
+        self.reading_list.retain(|item| {
+            let lower = item
+                .address
+                .get(..8)
+                .unwrap_or(&item.address)
+                .to_ascii_lowercase();
+            (lower.starts_with("http://") || lower.starts_with("https://"))
+                && seen.insert(item.address.clone())
+        });
+        self.reading_list
+            .truncate(crate::readinglist::READING_LIMIT);
+        self.bookmarks.truncate(crate::bookmarks::BOOKMARK_LIMIT);
         if !self.zoom.is_finite() {
             self.zoom = 1.0;
         }
@@ -439,6 +476,26 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kaputter_listeneintrag_kostet_nicht_die_liste() {
+        let json = serde_json::json!({
+            "reading_list": [
+                {"title": "A", "address": "https://a.at", "added": 1, "read": false},
+                {"title": 5, "address": "https://kaputt.at"},
+                {"title": "J", "address": "javascript:alert(1)", "added": 1, "read": false},
+                {"title": "B", "address": "https://b.at", "added": 2, "read": true}
+            ],
+            "bookmarks": [{"title": "X", "address": "https://x.at"}, 7]
+        });
+        let serde_json::Value::Object(map) = json else {
+            unreachable!()
+        };
+        let s = Settings::from_fields(map);
+        let addresses: Vec<_> = s.reading_list.iter().map(|i| i.address.as_str()).collect();
+        assert_eq!(addresses, ["https://a.at", "https://b.at"]);
+        assert_eq!(s.bookmarks.len(), 1);
+    }
 
     #[test]
     fn geteilte_ansicht_bleibt_in_grenzen() {
