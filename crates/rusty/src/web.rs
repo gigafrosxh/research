@@ -1041,6 +1041,13 @@ impl WebTab {
         }
     }
 
+    /// Sichtbar, aber ohne Tastaturfokus (zweite Hälfte der geteilten
+    /// Ansicht).
+    pub fn set_shown(&self) {
+        self.webview.show();
+        self.webview.set_focused(false);
+    }
+
     pub fn set_active(&self, active: bool) {
         if active {
             self.webview.show();

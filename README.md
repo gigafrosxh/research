@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.14.0, mit Code- und Markdown-Vorschau, Tracker-Blocker, Downloads, Datei-Uploads und Seitenzoom pro Website.** Vieles ist noch einfach gehalten.
+> Status: **0.15.0, mit geteilter Ansicht, Code- und Markdown-Vorschau, Tracker-Blocker, Downloads, Datei-Uploads und Seitenzoom pro Website.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -17,6 +17,7 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
   Brotkrumen-Pfad, Vorschau mit der Leertaste, Öffnen mit Doppelklick.
   Ab 0.4.0 auch Dateien verwalten: neuer Ordner, Umbenennen direkt in der Liste,
   Kopieren, Ausschneiden, Einfügen und In den Papierkorb, per Tastatur oder Rechtsklick
+- **Geteilte Ansicht** (ab 0.15.0, ⌘\\ oder Rechtsklick auf einen Tab → „Daneben anzeigen“): zwei Tabs nebeneinander, etwa Doku und Explorer. Ein Klick wählt die aktive Hälfte, die Trennlinie lässt sich ziehen, das Verhältnis wird gemerkt
 - **Code- und Markdown-Vorschau** (ab 0.14.0): Die Vorschau mit der Leertaste färbt Quelltext (Rust, Java, Kotlin, Swift, Go, C/C++, Python, JavaScript/TypeScript, Shell, TOML, YAML, JSON, HTML/XML, CSS) mit Zeilennummern und zeigt Markdown formatiert, umschaltbar auf den Quelltext
 - **Befehlspalette** (ab 0.5.0, ⌘K): Befehle, offene Tabs, Lesezeichen, Orte und Verlauf
   in einem Suchfeld, mit unscharfer Suche
@@ -148,6 +149,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.13.1 | Review-Funde der Downloads: nur echte Klicks ohne Rückfrage, Threads und Teildateien, Dateinamen |
 | 0.13.2 | Zweites Review: Klick-Prüfung in Rust, Seite im richtigen Tab, Lese-Timeout, sicheres Umbenennen, www-Regeln und Public-Suffix-Liste im Blocker |
 | 0.14.0 | Code-Vorschau mit Syntaxfarben, Markdown-Vorschau |
+| 0.15.0 | Geteilte Ansicht: zwei Tabs nebeneinander |
 | später | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
