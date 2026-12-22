@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.6.1, mit Rasteransicht, angehefteten Tabs und site:-Suche.** Vieles ist noch einfach gehalten.
+> Status: **0.7.0, mit Seitensuche und Suche in Unterordnern.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -20,6 +20,8 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 - **Befehlspalette** (ab 0.5.0, ⌘K): Befehle, offene Tabs, Lesezeichen, Orte und Verlauf
   in einem Suchfeld, mit unscharfer Suche
 - **Tabs** lassen sich per Ziehen umsortieren; ⌘⇧T holt geschlossene Tabs zurück
+- **Auf der Seite suchen** mit Cmd+F (ab 0.7.0), Treffer markiert, Enter springt weiter
+- **Suche in Unterordnern** im Explorer (ab 0.7.0, Cmd+F zweimal oder Schalter neben dem Filter)
 - **Rasteransicht** im Explorer (ab 0.6.0) mit Miniaturen für Bilder
 - **Angeheftete Tabs** (ab 0.6.0, Rechtsklick auf einen Tab), schmal und links
 - **site:-Filter** in der eigenen Suche (`rust site:rust-lang.org`), Suchwörter hervorgehoben
@@ -121,7 +123,8 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.5.1 | Speichern im Hintergrund, ruhigerer Verlauf, Index aufräumen |
 | 0.6.0 | Rasteransicht, angeheftete Tabs, site:-Filter, Umbenennen ohne Ersetzen |
 | 0.6.1 | Review-Funde: Schutz vor DNS-Rebinding, Miniaturen, Vorschau, site:-Normalisierung |
-| 0.7.0 | Verknüpfung mit Folio |
+| 0.7.0 | Suchen auf der Seite, Suche in Unterordnern |
+| später | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
 
