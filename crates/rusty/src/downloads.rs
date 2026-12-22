@@ -20,17 +20,29 @@ use crate::theme;
 /// Wer den Download angestoßen hat.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
-    /// Der Nutzer selbst (Kontextmenü, Adressleiste, "Trotzdem laden").
+    /// Der Nutzer selbst (Kontextmenü, Adressleiste, "Speichern").
     User,
-    /// Die Seite (Link mit `download`, Link auf eine Datei). Begrenzt.
+    /// Ein echter Klick des Nutzers auf einen Link der Seite (über das
+    /// Nutzerskript mit geheimem Token nachgewiesen). Begrenzt.
+    Click,
+    /// Die Seite ohne nachweisbaren Klick (Skript, Frame, Weiterleitung):
+    /// wartet immer auf Bestätigung.
     Page,
 }
 
-/// So viele Downloads darf eine Seite in [`PAGE_WINDOW`] anstoßen.
-const PAGE_LIMIT: usize = 3;
-const PAGE_WINDOW: Duration = Duration::from_secs(10);
-/// Höchstens so viele Einträge merkt sich die Liste.
+/// So viele Klick-Downloads sind in [`CLICK_WINDOW`] ohne Rückfrage erlaubt.
+const CLICK_LIMIT: usize = 3;
+const CLICK_WINDOW: Duration = Duration::from_secs(10);
+/// Höchstens so viele Einträge merkt sich die Liste (laufende zählen nie).
 const MAX_ITEMS: usize = 200;
+/// Höchstens so viele Downloads warten gleichzeitig auf Bestätigung.
+const MAX_CONFIRM: usize = 20;
+/// Ohne neue Daten so lange, dann gilt der Download als hängend.
+const IDLE_LIMIT: Duration = Duration::from_secs(90);
+/// So viel Platz bleibt mindestens frei.
+const RESERVE: u64 = 1 << 30;
+/// Größte data:-Adresse, die gespeichert wird.
+const MAX_DATA_URL: usize = 64 << 20;
 
 /// Zustand eines Downloads.
 #[derive(Clone, Debug, PartialEq)]
@@ -39,9 +51,10 @@ pub enum State {
     Done,
     Failed(String),
     Cancelled,
-    /// Von der Seite angestoßen, aber über der Begrenzung: wartet auf den
-    /// Nutzer.
-    Blocked,
+    /// Von der Seite angestoßen: wartet auf "Speichern" oder "Verwerfen".
+    Confirm,
+    /// Unter der Datei-Adresse kam eine Webseite: die App zeigt sie.
+    Page,
 }
 
 /// Fortschritt, den der Download-Thread schreibt.
@@ -54,13 +67,38 @@ pub struct Progress {
     pub name: String,
     /// Fertige Datei.
     pub path: Option<PathBuf>,
+    /// Teildatei, solange geschrieben wird.
+    part: Option<PathBuf>,
+    /// Hinweis, etwa wenn das Quarantäne-Merkmal fehlt.
+    pub warning: Option<String>,
+    /// Zeitpunkt der letzten Daten.
+    last_data: Instant,
+}
+
+impl Progress {
+    fn new(state: State, name: String) -> Self {
+        Self {
+            state,
+            received: 0,
+            total: None,
+            name,
+            path: None,
+            part: None,
+            warning: None,
+            last_data: Instant::now(),
+        }
+    }
 }
 
 pub struct Download {
     pub url: Url,
     suggested: Option<String>,
+    /// Nur wegen der Endung in der Adresse ein Download: Kommt eine
+    /// Webseite, wird sie gezeigt statt gespeichert.
+    by_extension: bool,
     progress: Arc<Mutex<Progress>>,
     cancel: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Download {
@@ -71,8 +109,20 @@ impl Download {
             .unwrap_or_else(|e| e.into_inner().clone())
     }
 
+    /// Bricht ab. Die Liste zeigt das sofort, auch wenn der Thread noch in
+    /// einem hängenden Lesevorgang steckt; er räumt seine Teildatei auf,
+    /// sobald er zurückkommt.
     pub fn cancel(&self) {
+        self.fail(State::Cancelled);
+    }
+
+    fn fail(&self, state: State) {
         self.cancel.store(true, Ordering::Relaxed);
+        set(&self.progress, |p| {
+            if p.state == State::Running {
+                p.state = state;
+            }
+        });
     }
 }
 
@@ -81,9 +131,34 @@ pub enum Request {
     ShowInFolder(PathBuf),
 }
 
+/// Ist der Host offensichtlich lokal (localhost, private oder Link-local
+/// Adressen)? Namen, die erst per DNS lokal werden, erkennt das nicht.
+pub fn is_local_host(url: &Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.trim_end_matches('.').to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost") || d.ends_with(".local")
+        }
+        Some(url::Host::Ipv4(ip)) => {
+            ip.is_loopback() || ip.is_unspecified() || ip.is_private() || ip.is_link_local()
+        }
+        Some(url::Host::Ipv6(ip)) => {
+            let seg = ip.segments()[0];
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || (seg & 0xfe00) == 0xfc00
+                || (seg & 0xffc0) == 0xfe80
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_private() || v4.is_loopback() || v4.is_link_local())
+        }
+        None => false,
+    }
+}
+
 pub struct Downloads {
     items: Vec<Download>,
-    page_starts: VecDeque<Instant>,
+    click_starts: VecDeque<Instant>,
     pub open: bool,
     /// Gerade erst geöffnet: Der Klick, der den Download ausgelöst hat
     /// (etwa im Kontextmenü), schließt die Liste nicht gleich wieder.
@@ -102,7 +177,7 @@ impl Downloads {
     pub fn new() -> Self {
         Self {
             items: Vec::new(),
-            page_starts: VecDeque::new(),
+            click_starts: VecDeque::new(),
             open: false,
             just_opened: false,
             anchor: None,
@@ -113,61 +188,110 @@ impl Downloads {
         self.items.is_empty()
     }
 
-    /// Startet einen Download. Seiten dürfen nur wenige in kurzer Zeit
-    /// anstoßen; weitere warten als "Blockiert" auf den Nutzer.
+    /// Startet einen Download. Ohne nachgewiesenen Klick, bei vielen
+    /// Klick-Downloads kurz hintereinander oder bei lokalen Adressen wartet
+    /// er auf Bestätigung.
     pub fn start(
         &mut self,
         ctx: &egui::Context,
         url: Url,
         suggested: Option<String>,
         origin: Origin,
+        by_extension: bool,
     ) {
-        let blocked = origin == Origin::Page && !self.page_allowed(Instant::now());
+        let confirm = match origin {
+            Origin::User => false,
+            Origin::Page => true,
+            Origin::Click => is_local_host(&url) || !self.click_allowed(Instant::now()),
+        };
+        if confirm {
+            let waiting = self
+                .items
+                .iter()
+                .filter(|d| d.progress().state == State::Confirm)
+                .count();
+            if waiting >= MAX_CONFIRM {
+                return;
+            }
+        }
         let name = suggested
             .as_deref()
             .map(sanitize_name)
             .unwrap_or_else(|| name_from_url(&url));
-        let progress = Arc::new(Mutex::new(Progress {
-            state: if blocked {
-                State::Blocked
-            } else {
-                State::Running
-            },
-            received: 0,
-            total: None,
-            name,
-            path: None,
-        }));
-        let item = Download {
+        let state = if confirm {
+            State::Confirm
+        } else {
+            State::Running
+        };
+        let mut item = Download {
             url,
             suggested,
-            progress,
+            by_extension,
+            progress: Arc::new(Mutex::new(Progress::new(state, name))),
             cancel: Arc::new(AtomicBool::new(false)),
+            handle: None,
         };
-        if !blocked {
-            spawn(ctx, &item);
+        if !confirm {
+            spawn(ctx, &mut item);
         }
         self.items.insert(0, item);
-        self.items.truncate(MAX_ITEMS);
+        self.trim();
         // Neue Downloads zeigen sich sofort.
         self.open = true;
         self.just_opened = true;
         ctx.request_repaint();
     }
 
-    fn page_allowed(&mut self, now: Instant) -> bool {
+    fn click_allowed(&mut self, now: Instant) -> bool {
         while self
-            .page_starts
+            .click_starts
             .front()
-            .is_some_and(|t| now.duration_since(*t) > PAGE_WINDOW)
+            .is_some_and(|t| now.duration_since(*t) > CLICK_WINDOW)
         {
-            self.page_starts.pop_front();
+            self.click_starts.pop_front();
         }
-        if self.page_starts.len() >= PAGE_LIMIT {
+        if self.click_starts.len() >= CLICK_LIMIT {
             return false;
         }
-        self.page_starts.push_back(now);
+        self.click_starts.push_back(now);
         true
+    }
+
+    /// Kürzt die Liste, ohne laufende Downloads zu verlieren.
+    fn trim(&mut self) {
+        while self.items.len() > MAX_ITEMS {
+            match self
+                .items
+                .iter()
+                .rposition(|d| d.progress().state != State::Running)
+            {
+                Some(i) => {
+                    self.items.remove(i);
+                }
+                None => break,
+            }
+        }
+    }
+
+    /// Einmal pro Bild: hängende Downloads beenden und Adressen abholen,
+    /// unter denen eine Webseite kam (die App zeigt sie an).
+    pub fn tick(&mut self) -> Vec<Url> {
+        let mut pages = Vec::new();
+        self.items.retain(|d| {
+            let p = d.progress();
+            if p.state == State::Running && p.last_data.elapsed() > IDLE_LIMIT {
+                d.fail(State::Failed(format!(
+                    "keine Daten seit {} s",
+                    IDLE_LIMIT.as_secs()
+                )));
+            }
+            if p.state == State::Page {
+                pages.push(d.url.clone());
+                return false;
+            }
+            true
+        });
+        pages
     }
 
     /// Laufende Downloads und gemeinsamer Fortschritt (falls Größen bekannt).
@@ -307,7 +431,8 @@ impl Downloads {
                 .input(|i| i.pointer.interact_pos())
                 .is_none_or(|p| !anchor.contains(p));
         let just_opened = std::mem::take(&mut self.just_opened);
-        if (pressed_outside && !just_opened) || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        let escape = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if (pressed_outside && !just_opened) || escape {
             self.open = false;
         }
         if let Some(i) = remove {
@@ -315,7 +440,13 @@ impl Downloads {
         }
         if let Some(i) = retry {
             let item = self.items.remove(i);
-            self.start(ctx, item.url, item.suggested, Origin::User);
+            self.start(
+                ctx,
+                item.url,
+                item.suggested,
+                Origin::User,
+                item.by_extension,
+            );
         }
         if clear {
             self.items.retain(|d| d.progress().state == State::Running);
@@ -326,10 +457,25 @@ impl Downloads {
         request
     }
 
-    /// Bricht alle laufenden Downloads ab (beim Beenden).
-    pub fn cancel_all(&self) {
+    /// Beim Beenden: alles abbrechen, kurz auf die Threads warten und
+    /// Teildateien von Threads, die noch hängen, selbst löschen.
+    pub fn shutdown(&mut self, wait: Duration) {
         for item in &self.items {
             item.cancel();
+        }
+        let deadline = Instant::now() + wait;
+        for item in &mut self.items {
+            let Some(handle) = item.handle.take() else {
+                continue;
+            };
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else if let Some(part) = item.progress().part {
+                let _ = fs::remove_file(part);
+            }
         }
     }
 }
@@ -363,13 +509,20 @@ fn row_ui(ui: &mut egui::Ui, item: &Download) -> Option<RowAction> {
                     },
                     theme::text_dim(),
                 ),
-                State::Done => (size(p.received), theme::text_dim()),
+                State::Done => match &p.warning {
+                    Some(w) => (format!("{} · {w}", size(p.received)), theme::amber()),
+                    None => (size(p.received), theme::text_dim()),
+                },
                 State::Failed(e) => (format!("Fehlgeschlagen: {e}"), theme::amber()),
                 State::Cancelled => ("Abgebrochen".to_owned(), theme::text_dim()),
-                State::Blocked => (
-                    "Von der Seite angestoßen, blockiert".to_owned(),
+                State::Confirm => (
+                    format!(
+                        "Von {} angestoßen. Speichern?",
+                        item.url.host_str().unwrap_or("der Seite")
+                    ),
                     theme::amber(),
                 ),
+                State::Page => ("Ist eine Webseite".to_owned(), theme::text_dim()),
             };
             if p.state == State::Running {
                 let fraction = p
@@ -420,13 +573,13 @@ fn row_ui(ui: &mut egui::Ui, item: &Download) -> Option<RowAction> {
                         action = Some(RowAction::Open(path.clone()));
                     }
                 }
-                (State::Blocked, _) => {
+                (State::Confirm, _) => {
                     if ui.add(small(icon::X)).on_hover_text("Verwerfen").clicked() {
                         action = Some(RowAction::Remove);
                     }
                     if ui
                         .add(small(icon::DOWNLOAD_SIMPLE))
-                        .on_hover_text("Trotzdem laden")
+                        .on_hover_text("Speichern")
                         .clicked()
                     {
                         action = Some(RowAction::Retry);
@@ -482,6 +635,11 @@ const DOWNLOAD_EXTENSIONS: &[&str] = &[
     "msi", "deb", "rpm", "apk", "appimage", "jar", "crate", "whl", "bin",
 ];
 
+/// Die Endungen als Alternativen für einen regulären Ausdruck.
+pub fn extension_pattern() -> String {
+    DOWNLOAD_EXTENSIONS.join("|")
+}
+
 /// Sieht die Adresse nach einer Datei aus, die man herunterlädt statt sie
 /// anzuzeigen (z. B. `.zip`, `.dmg`)?
 pub fn looks_like_download(url: &Url) -> bool {
@@ -536,10 +694,34 @@ fn extension_for_mime(mime: &str) -> &'static str {
 }
 
 fn percent_decode(s: &str) -> String {
-    url::form_urlencoded::parse(format!("x={}", s.replace('+', "%2B")).as_bytes())
-        .next()
-        .map(|(_, v)| v.into_owned())
-        .unwrap_or_default()
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+/// Teilt Parameter einer Kopfzeile an `;`, aber nicht in Anführungszeichen.
+fn split_params(header: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let (mut quoted, mut escaped) = (false, false);
+    for c in header.chars() {
+        if escaped {
+            current.push(c);
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if quoted => escaped = true,
+            '"' => {
+                quoted = !quoted;
+                current.push(c);
+            }
+            ';' if !quoted => parts.push(std::mem::take(&mut current)),
+            _ => current.push(c),
+        }
+    }
+    parts.push(current);
+    parts
 }
 
 /// Liest den Dateinamen aus `Content-Disposition` (`filename*` vor
@@ -547,7 +729,7 @@ fn percent_decode(s: &str) -> String {
 pub fn name_from_disposition(header: &str) -> Option<String> {
     let mut plain = None;
     let mut extended = None;
-    for part in header.split(';').skip(1) {
+    for part in split_params(header).iter().skip(1) {
         let Some((key, value)) = part.split_once('=') else {
             continue;
         };
@@ -563,7 +745,8 @@ pub fn name_from_disposition(header: &str) -> Option<String> {
                 extended = Some(percent_decode(encoded));
             }
         } else if key == "filename" {
-            plain = Some(value.trim_matches('"').replace("\\\"", "\""));
+            let value = value.strip_prefix('"').unwrap_or(value);
+            plain = Some(value.strip_suffix('"').unwrap_or(value).to_owned());
         }
     }
     extended.or(plain).map(|n| sanitize_name(&n))
@@ -583,6 +766,9 @@ pub fn sanitize_name(raw: &str) -> String {
                 c
             }
         })
+        // Richtungszeichen könnten die Endung optisch verdrehen
+        // ("rechnung\u{202E}fdp.exe" sieht aus wie "…exe.pdf").
+        .filter(|c| !is_bidi_control(*c))
         .collect();
     let trimmed = cleaned
         .trim()
@@ -615,7 +801,15 @@ pub fn sanitize_name(raw: &str) -> String {
     name
 }
 
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 /// Teilt in Stamm und Endung (mit Punkt); `.tar.gz` und Co. bleiben ganz.
+/// Eine "Endung" über 20 Zeichen gilt als Teil des Namens.
 fn split_ext(name: &str) -> (&str, &str) {
     let lower = name.to_ascii_lowercase();
     for double in [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst"] {
@@ -625,7 +819,7 @@ fn split_ext(name: &str) -> (&str, &str) {
         }
     }
     match name.rfind('.') {
-        Some(at) if at > 0 => (&name[..at], &name[at..]),
+        Some(at) if at > 0 && name.len() - at <= 21 => (&name[..at], &name[at..]),
         _ => (name, ""),
     }
 }
@@ -645,10 +839,11 @@ pub fn unique_path(dir: &Path, name: &str) -> Option<PathBuf> {
     (2..1000).find_map(|i| free(&format!("{stem} ({i}){ext}")))
 }
 
-fn spawn(ctx: &egui::Context, item: &Download) {
+fn spawn(ctx: &egui::Context, item: &mut Download) {
     let ctx = ctx.clone();
     let url = item.url.clone();
     let suggested = item.suggested.clone();
+    let by_extension = item.by_extension;
     let progress = item.progress.clone();
     let cancel = item.cancel.clone();
     let result = std::thread::Builder::new()
@@ -656,44 +851,61 @@ fn spawn(ctx: &egui::Context, item: &Download) {
         .spawn({
             let progress = progress.clone();
             move || {
-                let outcome = run(&ctx, &url, suggested, &progress, &cancel);
-                if let Ok(mut p) = progress.lock() {
+                let outcome = run(&ctx, &url, suggested, by_extension, &progress, &cancel);
+                set(&progress, |p| {
+                    p.part = None;
+                    // Abgebrochen oder abgelaufen: der Zustand steht schon.
+                    if p.state != State::Running {
+                        return;
+                    }
                     p.state = match outcome {
-                        Ok(path) => {
+                        Ok(Outcome::Saved(path)) => {
                             p.path = Some(path);
                             State::Done
                         }
-                        Err(_) if cancel.load(Ordering::Relaxed) => State::Cancelled,
+                        Ok(Outcome::IsPage) => State::Page,
                         Err(e) => State::Failed(e),
                     };
-                }
+                });
                 ctx.request_repaint();
             }
         });
-    if let Err(e) = result
-        && let Ok(mut p) = progress.lock()
-    {
-        p.state = State::Failed(format!("Kein Thread: {e}"));
+    match result {
+        Ok(handle) => item.handle = Some(handle),
+        Err(e) => set(&progress, |p| {
+            p.state = State::Failed(format!("Kein Thread: {e}"))
+        }),
     }
 }
 
 fn set(progress: &Mutex<Progress>, f: impl FnOnce(&mut Progress)) {
-    if let Ok(mut p) = progress.lock() {
-        f(&mut p);
+    match progress.lock() {
+        Ok(mut p) => f(&mut p),
+        Err(e) => f(&mut e.into_inner()),
     }
+}
+
+enum Outcome {
+    Saved(PathBuf),
+    /// Unter der Adresse kam eine Webseite statt einer Datei.
+    IsPage,
 }
 
 fn run(
     ctx: &egui::Context,
     url: &Url,
     suggested: Option<String>,
+    by_extension: bool,
     progress: &Mutex<Progress>,
     cancel: &AtomicBool,
-) -> Result<PathBuf, String> {
+) -> Result<Outcome, String> {
     let dir = download_dir();
     fs::create_dir_all(&dir).map_err(|e| format!("Ordner {}: {e}", dir.display()))?;
     match url.scheme() {
         "data" => {
+            if url.as_str().len() > MAX_DATA_URL {
+                return Err("data-Adresse zu groß".into());
+            }
             let data =
                 data_url::DataUrl::process(url.as_str()).map_err(|_| "ungültige data-Adresse")?;
             let (bytes, _) = data.decode_to_vec().map_err(|_| "ungültige data-Adresse")?;
@@ -706,7 +918,16 @@ fn run(
                 p.name = name.clone();
                 p.total = Some(len);
             });
-            save(&dir, &name, &mut bytes.as_slice(), ctx, progress, cancel)
+            save(
+                &dir,
+                &name,
+                Some(len),
+                &mut bytes.as_slice(),
+                ctx,
+                progress,
+                cancel,
+            )
+            .map(Outcome::Saved)
         }
         "http" | "https" => {
             let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -716,14 +937,32 @@ fn run(
                 .build()
                 .into();
             let response = agent.get(url.as_str()).call().map_err(|e| e.to_string())?;
+            let header = |name: &str| {
+                response
+                    .headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned)
+            };
+            let disposition_header = header("content-disposition");
+            let attachment = disposition_header.as_deref().is_some_and(|d| {
+                d.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("attachment")
+            });
+            let is_html = header("content-type")
+                .is_some_and(|t| t.trim_start().to_ascii_lowercase().starts_with("text/html"));
+            // Nur die Endung sprach für einen Download, aber es kam eine
+            // Webseite (etwa ".../blob/main/foo.zip" oder eine Anmeldung).
+            if by_extension && is_html && !attachment {
+                return Ok(Outcome::IsPage);
+            }
             let final_url = {
                 use ureq::ResponseExt;
                 Url::parse(&response.get_uri().to_string()).unwrap_or_else(|_| url.clone())
             };
-            let disposition = response
-                .headers()
-                .get("content-disposition")
-                .and_then(|v| v.to_str().ok())
+            let disposition = disposition_header
+                .as_deref()
                 .and_then(name_from_disposition);
             // Das download-Attribut der Seite gewinnt, dann der Server,
             // dann die (umgeleitete) Adresse.
@@ -738,10 +977,31 @@ fn run(
                 p.total = total;
             });
             let mut reader = response.into_body().into_reader();
-            save(&dir, &name, &mut reader, ctx, progress, cancel)
+            save(&dir, &name, total, &mut reader, ctx, progress, cancel).map(Outcome::Saved)
         }
         other => Err(format!("{other}: wird nicht unterstützt")),
     }
+}
+
+/// Löscht die Teildatei, wenn der Download nicht bis zum Ende kommt.
+struct PartGuard(Option<PathBuf>);
+
+impl Drop for PartGuard {
+    fn drop(&mut self) {
+        if let Some(part) = self.0.take() {
+            let _ = fs::remove_file(part);
+        }
+    }
+}
+
+fn part_path(target: &Path) -> PathBuf {
+    target.with_file_name(format!(
+        "{}.part",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("download")
+    ))
 }
 
 /// Schreibt in `name.part` und benennt erst am Ende um. Bei Abbruch oder
@@ -749,43 +1009,86 @@ fn run(
 fn save(
     dir: &Path,
     name: &str,
+    total: Option<u64>,
     reader: &mut dyn Read,
     ctx: &egui::Context,
     progress: &Mutex<Progress>,
     cancel: &AtomicBool,
 ) -> Result<PathBuf, String> {
-    let target = unique_path(dir, name).ok_or("kein freier Dateiname")?;
-    let part = target.with_file_name(format!(
-        "{}.part",
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("download")
-    ));
-    let mut file: File = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&part)
-        .map_err(|e| format!("{}: {e}", part.display()))?;
-    let result = copy(reader, &mut file, ctx, progress, cancel);
-    drop(file);
-    if let Err(e) = result {
-        let _ = fs::remove_file(&part);
-        return Err(e);
+    if let (Some(total), Some(free)) = (total, free_space(dir))
+        && total.saturating_add(RESERVE) > free
+    {
+        return Err(format!("nicht genug Platz ({} frei)", size(free)));
     }
-    // Inzwischen könnte der Name belegt sein: dann den nächsten freien.
-    let final_path = if target.symlink_metadata().is_err() {
-        target
-    } else {
-        unique_path(dir, name).ok_or("kein freier Dateiname")?
-    };
-    fs::rename(&part, &final_path).map_err(|e| {
-        let _ = fs::remove_file(&part);
-        e.to_string()
-    })?;
-    quarantine(&final_path);
+    // Ein paralleler Download kann denselben Namen gewählt haben: dann den
+    // nächsten nehmen.
+    let mut opened = None;
+    for _ in 0..5 {
+        let target = unique_path(dir, name).ok_or("kein freier Dateiname")?;
+        let part = part_path(&target);
+        match OpenOptions::new().write(true).create_new(true).open(&part) {
+            Ok(file) => {
+                opened = Some((part, file));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", part.display())),
+        }
+    }
+    let (part, mut file) = opened.ok_or("kein freier Dateiname")?;
+    let mut guard = PartGuard(Some(part.clone()));
+    set(progress, |p| p.part = Some(part.clone()));
+    // Schon die Teildatei markieren: Umbenennen behält das Merkmal.
+    if let Err(e) = quarantine(&part) {
+        set(progress, |p| {
+            p.warning = Some(format!("ohne Quarantäne-Merkmal ({e})"))
+        });
+    }
+    copy(reader, &mut file, dir, ctx, progress, cancel)?;
+    drop(file);
+    let final_path = finish(dir, name, &part)?;
+    guard.0 = None;
     set(progress, |p| p.name = file_name(&final_path));
     Ok(final_path)
+}
+
+/// Gibt der Teildatei ihren endgültigen Namen, ohne eine vorhandene Datei
+/// zu ersetzen: ein harter Link schlägt fehl, wenn das Ziel existiert.
+/// Dateisysteme ohne harte Links (etwa exFAT) bekommen Prüfen und
+/// Umbenennen.
+fn finish(dir: &Path, name: &str, part: &Path) -> Result<PathBuf, String> {
+    for _ in 0..5 {
+        let target = unique_path_ignoring(dir, name, part).ok_or("kein freier Dateiname")?;
+        match fs::hard_link(part, &target) {
+            Ok(()) => {
+                let _ = fs::remove_file(part);
+                return Ok(target);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                if target.symlink_metadata().is_err() {
+                    fs::rename(part, &target).map_err(|e| e.to_string())?;
+                    return Ok(target);
+                }
+            }
+        }
+    }
+    Err("kein freier Dateiname".into())
+}
+
+/// Wie [`unique_path`], aber die eigene Teildatei belegt keinen Namen.
+fn unique_path_ignoring(dir: &Path, name: &str, own_part: &Path) -> Option<PathBuf> {
+    let free = |n: &str| {
+        let p = dir.join(n);
+        let part = dir.join(format!("{n}.part"));
+        let part_free = part == own_part || part.symlink_metadata().is_err();
+        (p.symlink_metadata().is_err() && part_free).then_some(p)
+    };
+    if let Some(p) = free(name) {
+        return Some(p);
+    }
+    let (stem, ext) = split_ext(name);
+    (2..1000).find_map(|i| free(&format!("{stem} ({i}){ext}")))
 }
 
 fn file_name(path: &Path) -> String {
@@ -797,12 +1100,14 @@ fn file_name(path: &Path) -> String {
 fn copy(
     reader: &mut dyn Read,
     file: &mut File,
+    dir: &Path,
     ctx: &egui::Context,
     progress: &Mutex<Progress>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
     let mut buf = vec![0u8; 64 * 1024];
     let mut received = 0u64;
+    let mut checked = 0u64;
     let mut last = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -816,8 +1121,18 @@ fn copy(
         };
         file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         received += n as u64;
+        // Ein endloser Strom darf die Platte nicht füllen.
+        if received - checked > 32 << 20 {
+            checked = received;
+            if free_space(dir).is_some_and(|free| free < RESERVE / 2) {
+                return Err("Platte fast voll".into());
+            }
+        }
         if last.elapsed() > Duration::from_millis(100) {
-            set(progress, |p| p.received = received);
+            set(progress, |p| {
+                p.received = received;
+                p.last_data = Instant::now();
+            });
             ctx.request_repaint();
             last = Instant::now();
         }
@@ -827,10 +1142,28 @@ fn copy(
     Ok(())
 }
 
+/// Freier Platz im Ordner (nur Unix).
+#[cfg(unix)]
+fn free_space(dir: &Path) -> Option<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let path = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `path` ist nullterminiert, `stat` ein gültiger Puffer.
+    let ok = unsafe { libc::statvfs(path.as_ptr(), &mut stat) } == 0;
+    #[allow(clippy::unnecessary_cast)]
+    ok.then(|| stat.f_bavail as u64 * stat.f_frsize as u64)
+}
+
+#[cfg(not(unix))]
+fn free_space(_dir: &Path) -> Option<u64> {
+    None
+}
+
 /// Markiert die Datei unter macOS als aus dem Internet geladen, damit
 /// Gatekeeper beim Öffnen nachfragt.
 #[cfg(target_os = "macos")]
-fn quarantine(path: &Path) {
+fn quarantine(path: &Path) -> Result<(), String> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
     let secs = std::time::SystemTime::now()
@@ -842,11 +1175,11 @@ fn quarantine(path: &Path) {
         CString::new(path.as_os_str().as_bytes()),
         CString::new("com.apple.quarantine"),
     ) else {
-        return;
+        return Err("ungültiger Pfad".into());
     };
     // SAFETY: Beide Zeiger sind gültige, nullterminierte Zeichenketten;
     // der Wert ist ein Puffer der angegebenen Länge.
-    unsafe {
+    let rc = unsafe {
         libc::setxattr(
             path.as_ptr(),
             name.as_ptr(),
@@ -854,12 +1187,19 @@ fn quarantine(path: &Path) {
             value.len(),
             0,
             0,
-        );
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error().to_string())
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn quarantine(_path: &Path) {}
+fn quarantine(_path: &Path) -> Result<(), String> {
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -935,11 +1275,112 @@ mod tests {
     fn seiten_werden_begrenzt() {
         let mut d = Downloads::new();
         let now = Instant::now();
-        assert!(d.page_allowed(now));
-        assert!(d.page_allowed(now));
-        assert!(d.page_allowed(now));
-        assert!(!d.page_allowed(now));
-        assert!(d.page_allowed(now + PAGE_WINDOW + Duration::from_secs(1)));
+        assert!(d.click_allowed(now));
+        assert!(d.click_allowed(now));
+        assert!(d.click_allowed(now));
+        assert!(!d.click_allowed(now));
+        assert!(d.click_allowed(now + CLICK_WINDOW + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn namen_mit_sonderzeichen() {
+        let url = Url::parse("https://e.org/a&b%3Bc.zip").unwrap();
+        assert_eq!(name_from_url(&url), "a&b;c.zip");
+        assert_eq!(
+            name_from_disposition("attachment; filename*=UTF-8''a%26b.zip").as_deref(),
+            Some("a&b.zip")
+        );
+        assert_eq!(
+            name_from_disposition("attachment; filename=\"Bericht; Dezember.pdf\"").as_deref(),
+            Some("Bericht; Dezember.pdf")
+        );
+        assert_eq!(
+            name_from_disposition("attachment; filename=\"sag \\\"hallo\\\".txt\"").as_deref(),
+            Some("sag _hallo_.txt")
+        );
+        // Richtungszeichen fallen weg: die echte Endung bleibt sichtbar.
+        assert_eq!(sanitize_name("rechnung\u{202E}fdp.exe"), "rechnungfdp.exe");
+        // Lange "Endung" zählt zum Namen; die Grenze gilt trotzdem.
+        let long = format!("a.{}", "x".repeat(300));
+        let cut = sanitize_name(&long);
+        assert!(cut.len() <= 200 && cut.starts_with("a."));
+    }
+
+    #[test]
+    fn lokale_adressen() {
+        let local = |s: &str| is_local_host(&Url::parse(s).unwrap());
+        assert!(local("http://localhost:8080/a.zip"));
+        assert!(local("http://192.168.1.1/a.zip"));
+        assert!(local("http://10.0.0.5/a.zip"));
+        assert!(local("http://169.254.1.1/a.zip"));
+        assert!(local("http://[::1]/a.zip"));
+        assert!(local("http://[fd00::1]/a.zip"));
+        assert!(local("http://drucker.local/a.zip"));
+        assert!(!local("https://example.org/a.zip"));
+        assert!(!local("http://8.8.8.8/a.zip"));
+    }
+
+    #[test]
+    fn bestaetigung_und_liste() {
+        let ctx = egui::Context::default();
+        let mut d = Downloads::new();
+        // Ohne Klick wartet alles auf Bestätigung (kein Thread startet).
+        for i in 0..(MAX_CONFIRM + 5) {
+            let url = Url::parse(&format!("https://example.org/{i}.zip")).unwrap();
+            d.start(&ctx, url, None, Origin::Page, true);
+        }
+        assert_eq!(d.items.len(), MAX_CONFIRM);
+        assert!(d.items.iter().all(|i| i.progress().state == State::Confirm));
+        // Lokale Ziele fragen auch nach einem Klick nach.
+        let mut d = Downloads::new();
+        d.start(
+            &ctx,
+            Url::parse("http://192.168.0.1/cfg.bin").unwrap(),
+            None,
+            Origin::Click,
+            true,
+        );
+        assert_eq!(d.items[0].progress().state, State::Confirm);
+    }
+
+    #[test]
+    fn liste_behaelt_laufende() {
+        let mut d = Downloads::new();
+        let item = |state: State| Download {
+            url: Url::parse("https://example.org/a.zip").unwrap(),
+            suggested: None,
+            by_extension: false,
+            progress: Arc::new(Mutex::new(Progress::new(state, "a.zip".into()))),
+            cancel: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        };
+        d.items.push(item(State::Running));
+        for _ in 0..MAX_ITEMS + 10 {
+            d.items.push(item(State::Done));
+        }
+        d.trim();
+        assert_eq!(d.items.len(), MAX_ITEMS);
+        assert_eq!(d.items[0].progress().state, State::Running);
+        // Abbrechen zeigt sofort "Abgebrochen", auch ohne Thread.
+        d.items[0].cancel();
+        assert_eq!(d.items[0].progress().state, State::Cancelled);
+    }
+
+    #[test]
+    fn umbenennen_ersetzt_nichts() {
+        let dir = std::env::temp_dir().join(format!("rusty-dl-fin-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("a.txt.part");
+        fs::write(&part, b"neu").unwrap();
+        // Inzwischen hat jemand "a.txt" angelegt.
+        fs::write(dir.join("a.txt"), b"alt").unwrap();
+        let done = finish(&dir, "a.txt", &part).unwrap();
+        assert_eq!(done, dir.join("a (2).txt"));
+        assert_eq!(fs::read(dir.join("a.txt")).unwrap(), b"alt");
+        assert_eq!(fs::read(&done).unwrap(), b"neu");
+        assert!(!part.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -947,17 +1388,12 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rusty-dl-data-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let progress = Mutex::new(Progress {
-            state: State::Running,
-            received: 0,
-            total: None,
-            name: String::new(),
-            path: None,
-        });
+        let progress = Mutex::new(Progress::new(State::Running, String::new()));
         let ctx = egui::Context::default();
         let path = save(
             &dir,
             "hallo.txt",
+            Some(5),
             &mut &b"Hallo"[..],
             &ctx,
             &progress,
@@ -970,6 +1406,7 @@ mod tests {
         let err = save(
             &dir,
             "weg.txt",
+            None,
             &mut &b"x"[..],
             &ctx,
             &progress,
