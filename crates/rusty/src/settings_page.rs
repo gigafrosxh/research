@@ -20,7 +20,7 @@ pub enum SettingsAction {
     Changed,
     ClearHistory,
     ResetBookmarks,
-    RemoveBookmark(usize),
+    OpenBookmarks,
     OpenDataFolder,
 }
 
@@ -205,37 +205,102 @@ fn page(
     });
     ui.add_space(12.0);
 
+    // Schlüsselwörter
+    card(ui, false, |ui| {
+        heading(ui, icon::KEY, "Schlüsselwörter");
+        hint(
+            ui,
+            "In der Adressleiste sucht „w Rust“ direkt in Wikipedia. %s in der Adresse \
+             steht für den Suchbegriff.",
+        );
+        ui.add_space(4.0);
+        let mut remove = None;
+        egui::Grid::new("keywords")
+            .num_columns(4)
+            .spacing([8.0, 6.0])
+            .show(ui, |ui| {
+                ui.label(RichText::new("Kürzel").small().color(theme::text_dim()));
+                ui.label(RichText::new("Name").small().color(theme::text_dim()));
+                ui.label(RichText::new("Adresse").small().color(theme::text_dim()));
+                ui.end_row();
+                for (i, k) in s.keywords.iter_mut().enumerate() {
+                    let mut changed = false;
+                    changed |= ui
+                        .add_sized([60.0, 22.0], egui::TextEdit::singleline(&mut k.key))
+                        .changed();
+                    changed |= ui
+                        .add_sized([130.0, 22.0], egui::TextEdit::singleline(&mut k.name))
+                        .changed();
+                    changed |= ui
+                        .add_sized([330.0, 22.0], egui::TextEdit::singleline(&mut k.url))
+                        .changed();
+                    ui.horizontal(|ui| {
+                        if !crate::keywords::valid(k) {
+                            ui.label(RichText::new(icon::WARNING).color(theme::amber()))
+                                .on_hover_text(
+                                    "Kürzel ohne Leerzeichen, Adresse mit http(s) und %s",
+                                );
+                        }
+                        if ui
+                            .small_button(icon::TRASH)
+                            .on_hover_text("Schlüsselwort entfernen")
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                    });
+                    ui.end_row();
+                    if changed {
+                        *action = Some(SettingsAction::Changed);
+                    }
+                }
+            });
+        if let Some(i) = remove {
+            s.keywords.remove(i);
+            *action = Some(SettingsAction::Changed);
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    s.keywords.len() < crate::keywords::KEYWORD_LIMIT,
+                    egui::Button::new(format!("{}  Hinzufügen", icon::PLUS)),
+                )
+                .clicked()
+            {
+                s.keywords.push(crate::keywords::Keyword {
+                    key: String::new(),
+                    name: String::new(),
+                    url: "https://".into(),
+                });
+            }
+            if ui.button("Standard wiederherstellen").clicked() {
+                s.keywords = crate::keywords::defaults();
+                *action = Some(SettingsAction::Changed);
+            }
+        });
+    });
+    ui.add_space(12.0);
+
     // Lesezeichen
     card(ui, false, |ui| {
         heading(ui, icon::STAR, "Lesezeichen");
-        if s.bookmarks.is_empty() {
-            hint(
-                ui,
-                &theme::keys(
-                    "Keine Lesezeichen. Der Stern in der Werkzeugleiste oder ⌘D merkt eine Seite.",
-                ),
-            );
-        }
-        for (i, b) in s.bookmarks.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(icon::STAR).color(theme::rust()));
-                ui.label(RichText::new(&b.title).strong());
-                ui.label(RichText::new(&b.address).color(theme::text_dim()));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button(icon::TRASH)
-                        .on_hover_text("Lesezeichen entfernen")
-                        .clicked()
-                    {
-                        *action = Some(SettingsAction::RemoveBookmark(i));
-                    }
-                });
-            });
-        }
+        hint(
+            ui,
+            &theme::keys(&format!(
+                "{} Lesezeichen. Bearbeiten, sortieren, importieren und exportieren auf \
+                 der eigenen Seite (⌥⌘B).",
+                s.bookmarks.len()
+            )),
+        );
         ui.add_space(4.0);
-        if ui.button("Standard-Lesezeichen wiederherstellen").clicked() {
-            *action = Some(SettingsAction::ResetBookmarks);
-        }
+        ui.horizontal(|ui| {
+            if ui.button("Lesezeichen verwalten").clicked() {
+                *action = Some(SettingsAction::OpenBookmarks);
+            }
+            if ui.button("Standard-Lesezeichen ergänzen").clicked() {
+                *action = Some(SettingsAction::ResetBookmarks);
+            }
+        });
     });
     ui.add_space(12.0);
 
