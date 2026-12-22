@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use egui_phosphor::regular as icon;
 
+use crate::bookmarks::{self, BookmarkAction, BookmarksPage};
 use crate::explorer::{self, ExplorerTab};
 use crate::history::{self, History, Source, Suggestion};
 use crate::palette::{Command, Palette, TabInfo, Target};
@@ -32,6 +33,8 @@ enum TabKind {
     Index(Box<IndexTab>),
     /// Einstellungen.
     Settings,
+    /// Lesezeichen verwalten, importieren, exportieren.
+    Bookmarks(Box<BookmarksPage>),
     /// Browserverlauf.
     History(String),
     /// Alle Dateien und Ordner mit einem Tag.
@@ -54,6 +57,7 @@ impl Tab {
             TabKind::Index(_) => "Suchindex".to_owned(),
             TabKind::Settings => "Einstellungen".to_owned(),
             TabKind::History(_) => "Verlauf".to_owned(),
+            TabKind::Bookmarks(_) => "Lesezeichen".to_owned(),
             TabKind::Tagged(tag) => format!("Tag: {tag}"),
         }
     }
@@ -67,6 +71,7 @@ impl Tab {
             TabKind::Index(_) => (icon::DATABASE, theme::rust()),
             TabKind::Settings => (icon::SLIDERS_HORIZONTAL, theme::rust()),
             TabKind::History(_) => (icon::CLOCK_COUNTER_CLOCKWISE, theme::rust()),
+            TabKind::Bookmarks(_) => (icon::BOOKMARKS_SIMPLE, theme::rust()),
             TabKind::Tagged(tag) => (icon::TAG, tags::color(tag)),
         }
     }
@@ -93,6 +98,7 @@ impl Tab {
             TabKind::Index(_) => INDEX_ADDRESS.to_owned(),
             TabKind::Settings => SETTINGS_ADDRESS.to_owned(),
             TabKind::History(_) => HISTORY_ADDRESS.to_owned(),
+            TabKind::Bookmarks(_) => BOOKMARKS_ADDRESS.to_owned(),
             TabKind::Tagged(tag) => format!("{TAG_PREFIX}{tag}"),
         }
     }
@@ -108,6 +114,11 @@ const SEARCH_PREFIX: &str = "rusty:search?q=";
 const TAG_PREFIX: &str = "rusty:tag/";
 /// Interne Adresse des Verlaufs.
 const HISTORY_ADDRESS: &str = "rusty:history";
+/// Interne Adresse der Lesezeichen-Verwaltung.
+const BOOKMARKS_ADDRESS: &str = "rusty:bookmarks";
+/// So viele Lesezeichen zeigt die Seitenleiste, der Rest steht unter
+/// „Alle Lesezeichen“.
+const SIDEBAR_BOOKMARKS: usize = 12;
 /// Höchstzahl Vorschläge unter der Adressleiste.
 const SUGGESTIONS: usize = 8;
 
@@ -115,6 +126,8 @@ const SUGGESTIONS: usize = 8;
 enum Action {
     OpenIndex,
     OpenHistory,
+    OpenBookmarks,
+    Bookmarks(BookmarkAction),
     RemoveVisit(String),
     ClearVisits,
     OpenSettings,
@@ -420,6 +433,7 @@ impl RustyApp {
                 Command::TogglePin => Action::Pin(self.active, !self.tabs[self.active].pinned),
                 Command::Settings => Action::OpenSettings,
                 Command::History => Action::OpenHistory,
+                Command::Bookmarks => Action::OpenBookmarks,
                 Command::Index => Action::OpenIndex,
                 Command::Bookmark => Action::ToggleBookmark,
                 Command::Sidebar => Action::ToggleSidebar,
@@ -748,6 +762,121 @@ impl RustyApp {
         }
     }
 
+    /// Wechselt zur Lesezeichen-Verwaltung oder öffnet sie in einem neuen Tab.
+    fn open_bookmarks(&mut self) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t.kind, TabKind::Bookmarks(_)))
+        {
+            self.select(i);
+            return;
+        }
+        let page = TabKind::Bookmarks(Box::default());
+        if matches!(self.tabs[self.active].kind, TabKind::Start) {
+            self.tabs[self.active].kind = page;
+            self.address = BOOKMARKS_ADDRESS.to_owned();
+            return;
+        }
+        self.tabs.push(Tab {
+            kind: page,
+            pinned: false,
+        });
+        let last = self.tabs.len() - 1;
+        self.select(last);
+    }
+
+    /// Führt aus, was die Lesezeichen-Seite verlangt, und sichert.
+    fn bookmark_action(&mut self, action: BookmarkAction) {
+        let list = &mut self.settings.bookmarks;
+        let note = match action {
+            BookmarkAction::Open(address) => {
+                self.actions.push(Action::NewTab);
+                self.actions.push(Action::Navigate(address));
+                return;
+            }
+            BookmarkAction::Remove(i) => {
+                if i >= list.len() {
+                    return;
+                }
+                list.remove(i);
+                None
+            }
+            BookmarkAction::Update(i, original, bookmark) => {
+                // Nur das Lesezeichen ändern, das bearbeitet wurde, auch
+                // wenn sich die Liste inzwischen verschoben hat.
+                let at = match list.get(i) {
+                    Some(b) if b.address == original => Some(i),
+                    _ => list.iter().position(|b| b.address == original),
+                };
+                let Some(at) = at else {
+                    return;
+                };
+                list[at] = bookmark;
+                None
+            }
+            BookmarkAction::Move(from, to) => {
+                if from >= list.len() || to >= list.len() {
+                    return;
+                }
+                let item = list.remove(from);
+                list.insert(to, item);
+                None
+            }
+            BookmarkAction::Import(path) => Some(match bookmarks::import_file(&path) {
+                Ok(parsed) if parsed.bookmarks.is_empty() && parsed.skipped == 0 => {
+                    "Keine Lesezeichen in der Datei gefunden.".to_owned()
+                }
+                Ok(parsed) => {
+                    let total = parsed.bookmarks.len();
+                    let added = bookmarks::merge(list, parsed.bookmarks);
+                    let mut note = format!("{added} Lesezeichen übernommen.");
+                    if total > added {
+                        note.push_str(&format!(
+                            " {} waren schon da oder über der Grenze von {}.",
+                            total - added,
+                            bookmarks::BOOKMARK_LIMIT
+                        ));
+                    }
+                    if parsed.skipped > 0 {
+                        note.push_str(&format!(
+                            " {} Links übersprungen (keine Web- oder Ordner-Adresse, oder zu lang).",
+                            parsed.skipped
+                        ));
+                    }
+                    note
+                }
+                Err(e) => format!("Import fehlgeschlagen: {e}"),
+            }),
+            BookmarkAction::Export => {
+                let html = bookmarks::export_html(list);
+                let name = format!("Rusty Lesezeichen {}.html", crate::downloads::timestamp());
+                let note = match crate::downloads::write_new_file(
+                    &crate::downloads::download_dir(),
+                    &name,
+                    html.as_bytes(),
+                ) {
+                    Ok(path) => format!("Exportiert nach {}", path.display()),
+                    Err(e) => format!("Export fehlgeschlagen: {e}"),
+                };
+                self.set_bookmarks_note(note);
+                return;
+            }
+        };
+        if let Some(note) = note {
+            self.set_bookmarks_note(note);
+        }
+        self.save_settings();
+    }
+
+    fn set_bookmarks_note(&mut self, note: String) {
+        for tab in &mut self.tabs {
+            if let TabKind::Bookmarks(page) = &mut tab.kind {
+                page.note = Some(note.clone());
+            }
+        }
+    }
+
     /// Wechselt zum Verlauf oder öffnet ihn in einem neuen Tab.
     fn open_history(&mut self) {
         if let Some(i) = self
@@ -1032,6 +1161,10 @@ impl RustyApp {
             self.open_history();
             return;
         }
+        if input == BOOKMARKS_ADDRESS || input == "rusty://bookmarks" {
+            self.open_bookmarks();
+            return;
+        }
         if let Some(tag) = input.strip_prefix(TAG_PREFIX) {
             if let Some((name, _)) = tags::all().into_iter().find(|(n, _)| *n == tag) {
                 if let TabKind::Web(w) = &self.tabs[self.active].kind {
@@ -1164,6 +1297,15 @@ impl RustyApp {
         if address.is_empty() {
             return;
         }
+        // Nur Web-Seiten und Ordner; eine Suche nach „javascript:…“ oder
+        // interne Seiten werden kein Lesezeichen.
+        let known = self.settings.is_bookmarked(&address);
+        if !known
+            && (!bookmarks::valid_address(&address)
+                || self.settings.bookmarks.len() >= bookmarks::BOOKMARK_LIMIT)
+        {
+            return;
+        }
         self.settings.toggle_bookmark(&tab.title(), &address);
         self.save_settings();
     }
@@ -1233,6 +1375,8 @@ impl RustyApp {
             match action {
                 Action::OpenIndex => self.open_index(),
                 Action::OpenHistory => self.open_history(),
+                Action::OpenBookmarks => self.open_bookmarks(),
+                Action::Bookmarks(a) => self.bookmark_action(a),
                 Action::RemoveVisit(url) => {
                     let indexed: Vec<String> = self
                         .history
@@ -1541,6 +1685,9 @@ impl RustyApp {
             if i.consume_key(cmd, egui::Key::Y) {
                 self.actions.push(Action::OpenHistory);
             }
+            if i.consume_key(cmd | egui::Modifiers::ALT, egui::Key::B) {
+                self.actions.push(Action::OpenBookmarks);
+            }
             if i.consume_key(cmd, egui::Key::D) {
                 self.actions.push(Action::ToggleBookmark);
             }
@@ -1590,10 +1737,20 @@ impl RustyApp {
 
                 section(ui, "Favoriten");
                 let here = self.tabs[self.active].address();
-                for b in &self.settings.bookmarks {
+                for b in self.settings.bookmarks.iter().take(SIDEBAR_BOOKMARKS) {
                     let selected = !here.is_empty() && b.address == here;
                     if sidebar_item(ui, bookmark_icon(&b.address), &b.title, selected) {
                         self.actions.push(Action::Navigate(b.address.clone()));
+                    }
+                }
+                if !self.settings.bookmarks.is_empty() {
+                    let on_page = matches!(self.tabs[self.active].kind, TabKind::Bookmarks(_));
+                    let label = match self.settings.bookmarks.len() {
+                        n if n > SIDEBAR_BOOKMARKS => format!("Alle {n} Lesezeichen"),
+                        _ => "Lesezeichen verwalten".to_owned(),
+                    };
+                    if sidebar_item(ui, icon::BOOKMARKS_SIMPLE, &label, on_page) {
+                        self.actions.push(Action::OpenBookmarks);
                     }
                 }
                 if self.settings.bookmarks.is_empty() {
@@ -2279,6 +2436,9 @@ impl RustyApp {
                         TabKind::History(_) => {
                             format!("{} Seiten im Verlauf", self.history.visits.len())
                         }
+                        TabKind::Bookmarks(_) => {
+                            format!("{} Lesezeichen", self.settings.bookmarks.len())
+                        }
                         TabKind::Start | TabKind::Settings | TabKind::Tagged(_) => String::new(),
                     };
                     let flash = self
@@ -2486,6 +2646,11 @@ impl Page<'_> {
             TabKind::History(filter) => {
                 if let Some(a) = history_page(ui, self.history, filter) {
                     actions.push(a);
+                }
+            }
+            TabKind::Bookmarks(page) => {
+                if let Some(a) = page.show(ui, &self.settings.bookmarks) {
+                    actions.push(Action::Bookmarks(a));
                 }
             }
             TabKind::Settings => {

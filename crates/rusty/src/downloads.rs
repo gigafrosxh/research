@@ -1317,6 +1317,27 @@ fn unique_path_ignoring(dir: &Path, name: &str, own_part: &Path) -> Option<PathB
 
 /// Schreibt `image` als PNG unter einem freien Namen in `dir`. Erst in
 /// eine neue Datei (create_new), damit nie etwas überschrieben wird.
+/// Schreibt `bytes` in eine neue Datei `name` in `dir`, ohne etwas zu
+/// überschreiben (bei Namensgleichheit „name 2“ usw.).
+pub fn write_new_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    for _ in 0..5 {
+        let path = unique_path(dir, name).ok_or("kein freier Dateiname")?;
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.to_string()),
+        };
+        if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&path);
+            return Err(e.to_string());
+        }
+        return Ok(path);
+    }
+    Err("kein freier Dateiname".into())
+}
+
 fn write_png(dir: &Path, name: &str, image: &image::RgbaImage) -> Result<PathBuf, String> {
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     for _ in 0..5 {
@@ -1342,7 +1363,7 @@ fn write_png(dir: &Path, name: &str, image: &image::RgbaImage) -> Result<PathBuf
 }
 
 /// Ortszeit als „2026-12-22 um 08.15.03“ (wie macOS-Bildschirmfotos).
-fn timestamp() -> String {
+pub fn timestamp() -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);

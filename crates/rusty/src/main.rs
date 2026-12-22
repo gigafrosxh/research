@@ -5,6 +5,7 @@
 mod app;
 mod archive;
 mod blocker;
+mod bookmarks;
 mod deep_search;
 mod dir_size;
 mod downloads;

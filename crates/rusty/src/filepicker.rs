@@ -93,6 +93,9 @@ pub struct FilePickerState {
     confirm: Option<Vec<PathBuf>>,
     /// Hinweis nach einer abgelehnten Wahl.
     error_note: Option<String>,
+    /// Überschrift und Zusatz statt „Datei hochladen … angefragt von …“,
+    /// wenn Rusty selbst eine Datei braucht (etwa für einen Import).
+    purpose: Option<(String, String)>,
 }
 
 /// Ergebnis eines Bildes mit offener Dateiauswahl.
@@ -128,6 +131,7 @@ impl FilePickerState {
             back: Vec::new(),
             confirm: None,
             error_note: None,
+            purpose: None,
         };
         let selected = std::mem::take(&mut state.selected);
         state.load(start);
@@ -311,6 +315,12 @@ impl FilePickerState {
         PickerOutcome::Chosen(paths)
     }
 
+    /// Für eine Auswahl, die Rusty selbst braucht: eigene Überschrift.
+    pub fn with_purpose(mut self, title: &str, detail: &str) -> Self {
+        self.purpose = Some((title.to_owned(), detail.to_owned()));
+        self
+    }
+
     /// Zeichnet die Auswahl als Sheet oben über der Seite `page`.
     pub fn ui(
         &mut self,
@@ -335,20 +345,19 @@ impl FilePickerState {
                 popup_frame().show(ui, |ui| {
                     ui.set_width(width - 28.0);
                     // Kopf: was gewählt wird und für wen.
-                    let what = match (self.directory, self.multiple) {
-                        (true, _) => "Ordner hochladen",
-                        (false, true) => "Dateien hochladen",
-                        (false, false) => "Datei hochladen",
+                    let what = match (&self.purpose, self.directory, self.multiple) {
+                        (Some((title, _)), _, _) => title.as_str(),
+                        (None, true, _) => "Ordner hochladen",
+                        (None, false, true) => "Dateien hochladen",
+                        (None, false, false) => "Datei hochladen",
+                    };
+                    let detail = match &self.purpose {
+                        Some((_, detail)) => detail.clone(),
+                        None => format!("angefragt von der Seite in diesem Tab ({host})"),
                     };
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(what).strong().size(14.0));
-                        ui.label(
-                            RichText::new(format!(
-                                "angefragt von der Seite in diesem Tab ({host})"
-                            ))
-                            .size(11.5)
-                            .color(theme::text_dim()),
-                        );
+                        ui.label(RichText::new(detail).size(11.5).color(theme::text_dim()));
                     });
                     ui.add_space(6.0);
                     if let Some(paths) = self.confirm.clone() {
@@ -845,6 +854,7 @@ mod tests {
             back: Vec::new(),
             confirm: None,
             error_note: None,
+            purpose: None,
         };
         state.click(1, false, false);
         state.click(3, false, true);
