@@ -32,6 +32,7 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 - **Ordnergröße berechnen** im Explorer (ab 0.9.0, Rechtsklick), Hardlinks einmal gezählt
 - **Leseansicht** (ab 0.8.0, Cmd+Shift+R): Artikel ohne Navigation und Werbung, Schrift einstellbar
 - **ZIP-Archive** im Explorer (ab 0.8.0): Inhalt in der Vorschau, Entpacken per Rechtsklick, geschützt gegen Zip-Slip und Zip-Bomben
+- **Duplizieren und Komprimieren** im Explorer (ab 0.19.0, Rechtsklick): „name Kopie.ext“ wie im Finder; ZIP aus Dateien und Ordnern, ohne je etwas zu überschreiben
 - **Auf der Seite suchen** mit Cmd+F (ab 0.7.0), Treffer markiert, Enter springt weiter
 - **Suche in Unterordnern** im Explorer (ab 0.7.0, Cmd+F zweimal oder Schalter neben dem Filter)
 - **Rasteransicht** im Explorer (ab 0.6.0) mit Miniaturen für Bilder
@@ -164,6 +165,7 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.17.0 | Lesezeichen verwalten, importieren (Safari/Chrome/Firefox/Edge) und exportieren |
 | 0.17.1 | Review-Funde: Dateiauswahl nur in der aktiven Hälfte, genauere Platzplanung, Import im Hintergrund |
 | 0.18.0 | Leseliste: Seiten für später merken |
+| 0.19.0 | Explorer: Duplizieren und Komprimieren |
 | später | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).

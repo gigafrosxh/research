@@ -81,6 +81,40 @@ pub fn unique_path(dir: &Path, name: impl AsRef<std::ffi::OsStr>) -> PathBuf {
         .expect("unendlich viele Kandidaten")
 }
 
+/// Dupliziert Dateien und Ordner neben sich als „name Kopie.ext“ (wie
+/// der Finder), bei Bedarf mit Nummer. Gibt die neuen Pfade zurück.
+pub fn duplicate(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut done = Vec::new();
+    for src in paths {
+        let dir = src.parent().ok_or("Kein übergeordneter Ordner")?;
+        let target = unique_path(dir, copy_name(src));
+        copy_recursive(src, &target).map_err(|e| format!("{}: {e}", src.display()))?;
+        done.push(target);
+    }
+    Ok(done)
+}
+
+/// „bericht.pdf“ → „bericht Kopie.pdf“, „Projekt“ → „Projekt Kopie“,
+/// „.zshrc“ → „.zshrc Kopie“.
+fn copy_name(path: &Path) -> std::ffi::OsString {
+    let name = path.file_name().unwrap_or_default();
+    let as_path = Path::new(name);
+    let hidden_only = name.to_string_lossy().starts_with('.') && as_path.extension().is_none();
+    match (as_path.file_stem(), as_path.extension()) {
+        (Some(stem), Some(ext)) if !path.is_dir() && !hidden_only => {
+            let mut out = stem.to_os_string();
+            out.push(" Kopie.");
+            out.push(ext);
+            out
+        }
+        _ => {
+            let mut out = name.to_os_string();
+            out.push(" Kopie");
+            out
+        }
+    }
+}
+
 /// Legt in `dir` einen neuen Ordner „Neuer Ordner“ (mit freier Nummer) an.
 pub fn new_folder(dir: &Path) -> io::Result<PathBuf> {
     let path = unique_path(dir, "Neuer Ordner");
@@ -363,6 +397,34 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn duplizieren_wie_finder() {
+        let dir = temp("dup");
+        fs::write(dir.join("bericht.pdf"), b"x").unwrap();
+        fs::write(dir.join(".zshrc"), b"y").unwrap();
+        fs::create_dir_all(dir.join("Projekt.v2/sub")).unwrap();
+        fs::write(dir.join("Projekt.v2/sub/f"), b"z").unwrap();
+        let done = duplicate(&[
+            dir.join("bericht.pdf"),
+            dir.join(".zshrc"),
+            dir.join("Projekt.v2"),
+        ])
+        .unwrap();
+        assert_eq!(
+            done,
+            [
+                dir.join("bericht Kopie.pdf"),
+                dir.join(".zshrc Kopie"),
+                dir.join("Projekt.v2 Kopie"),
+            ]
+        );
+        assert_eq!(fs::read(dir.join("Projekt.v2 Kopie/sub/f")).unwrap(), b"z");
+        // Noch einmal: Nummer statt Überschreiben.
+        let again = duplicate(&[dir.join("bericht.pdf")]).unwrap();
+        assert_eq!(again, [dir.join("bericht Kopie 2.pdf")]);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
