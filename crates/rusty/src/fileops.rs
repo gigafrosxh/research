@@ -101,9 +101,59 @@ pub fn rename(path: &Path, new_name: &str) -> Result<PathBuf, String> {
     if target.symlink_metadata().is_ok() && !same_file(path, &target) {
         return Err(format!("„{new_name}“ gibt es hier schon"));
     }
-    fs::rename(path, &target).map_err(|e| e.to_string())?;
+    let result = if same_file(path, &target) {
+        // Nur Schreibweise geändert, dieselbe Datei.
+        fs::rename(path, &target)
+    } else {
+        rename_no_replace(path, &target)
+    };
+    result.map_err(|e| match e.kind() {
+        io::ErrorKind::AlreadyExists => format!("„{new_name}“ gibt es hier schon"),
+        _ => e.to_string(),
+    })?;
     crate::tags::moved(path, &target);
     Ok(target)
+}
+
+/// Umbenennen, das ein vorhandenes Ziel nie ersetzt, auch wenn es erst
+/// nach der Prüfung angelegt wurde (Linux: renameat2, macOS: renamex_np).
+fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let a = CString::new(from.as_os_str().as_bytes())?;
+        let b = CString::new(to.as_os_str().as_bytes())?;
+        #[cfg(target_os = "linux")]
+        // SAFETY: Zwei gültige, nullterminierte Pfade.
+        let rc = unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                a.as_ptr(),
+                libc::AT_FDCWD,
+                b.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(target_os = "macos")]
+        // SAFETY: Zwei gültige, nullterminierte Pfade.
+        let rc = unsafe { libc::renamex_np(a.as_ptr(), b.as_ptr(), libc::RENAME_EXCL) };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        // Dateisysteme ohne diese Funktion: unten wie bisher.
+        if !matches!(
+            err.raw_os_error(),
+            Some(libc::EINVAL | libc::ENOSYS | libc::ENOTSUP)
+        ) {
+            return Err(err);
+        }
+    }
+    if to.symlink_metadata().is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    fs::rename(from, to)
 }
 
 /// Kopiert oder verschiebt `sources` nach `dest_dir`. Gleichnamige Ziele
@@ -398,6 +448,19 @@ mod tests {
             // Keine halbe Kopie bleibt liegen.
             assert!(target.symlink_metadata().is_err());
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rename_refuses_existing_target() {
+        let dir = temp("noreplace");
+        fs::write(dir.join("a.txt"), "a").unwrap();
+        fs::write(dir.join("b.txt"), "b").unwrap();
+        let err = rename_no_replace(&dir.join("a.txt"), &dir.join("b.txt")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "b");
+        rename_no_replace(&dir.join("a.txt"), &dir.join("c.txt")).unwrap();
+        assert!(dir.join("c.txt").exists());
         fs::remove_dir_all(&dir).unwrap();
     }
 

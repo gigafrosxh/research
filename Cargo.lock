@@ -6288,6 +6288,7 @@ dependencies = [
  "egui_extras",
  "euclid",
  "image",
+ "libc",
  "open",
  "rustls",
  "rusty-search",

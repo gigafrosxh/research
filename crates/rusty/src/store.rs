@@ -19,6 +19,43 @@ struct Job {
 }
 
 static WRITER: Mutex<Option<Sender<Job>>> = Mutex::new(None);
+/// Zweites Fenster: nichts schreiben, sonst überschreiben sich zwei
+/// laufende Rusty gegenseitig Verlauf und Tags.
+static READONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Offene Sperrdatei der laufenden Instanz (bleibt bis zum Ende offen).
+static LOCK: std::sync::OnceLock<fs::File> = std::sync::OnceLock::new();
+
+/// Beansprucht das Datenverzeichnis für diese Instanz. `false`, wenn schon
+/// ein anderes Rusty läuft: Dann schreibt diese Instanz nichts.
+pub fn claim_instance(dir: &Path) -> bool {
+    let _ = fs::create_dir_all(dir);
+    let file = match fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("instance.lock"))
+    {
+        Ok(file) => file,
+        // Ohne Sperrdatei (z. B. schreibgeschützt) lieber normal laufen.
+        Err(_) => return true,
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = LOCK.set(file);
+            true
+        }
+        Err(fs::TryLockError::WouldBlock) => {
+            READONLY.store(true, Ordering::Relaxed);
+            false
+        }
+        Err(fs::TryLockError::Error(_)) => true,
+    }
+}
+
+/// Läuft schon ein anderes Rusty (diese Instanz speichert nichts)?
+pub fn readonly() -> bool {
+    READONLY.load(Ordering::Relaxed)
+}
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Schreibt `bytes` atomar nach `path`: eindeutige temporäre Datei,
@@ -49,6 +86,9 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Protokoll; die Daten im Speicher bleiben gültig und werden beim
 /// nächsten Speichern erneut geschrieben.
 pub fn save_later(path: PathBuf, bytes: Vec<u8>) {
+    if readonly() {
+        return;
+    }
     let mut guard = WRITER.lock().unwrap_or_else(|e| e.into_inner());
     let tx = guard.get_or_insert_with(|| {
         let (tx, rx) = mpsc::channel::<Job>();

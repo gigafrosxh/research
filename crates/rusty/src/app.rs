@@ -265,6 +265,16 @@ impl RustyApp {
                 pinned = 0;
             }
         }
+        // Läuft schon ein Rusty, speichert dieses Fenster nichts: Sonst
+        // überschreiben sich beide Verlauf, Tags und Sitzung.
+        let first = History::default_path()
+            .as_deref()
+            .and_then(|p| p.parent())
+            .is_none_or(crate::store::claim_instance);
+        let settings_writable = settings_writable && first;
+        if !first {
+            eprintln!("Rusty: läuft schon, dieses Fenster speichert nichts");
+        }
         settings.clean_exit = false;
         let mut app = Self {
             ctx: cc.egui_ctx.clone(),
@@ -1742,6 +1752,16 @@ impl RustyApp {
                                 .small()
                                 .color(theme::text_dim()),
                         );
+                        if crate::store::readonly() {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  Zweites Fenster: Verlauf, Tags und Sitzung werden nicht gespeichert",
+                                    icon::WARNING
+                                ))
+                                .small()
+                                .color(theme::amber()),
+                            );
+                        }
                         if matches!(self.tabs[self.active].kind, TabKind::Files(_)) {
                             ui.label(RichText::new("Vorschau").small().color(theme::text_dim()));
                             key_cap(ui, "Leertaste");
@@ -1845,7 +1865,8 @@ impl eframe::App for RustyApp {
         self.save_settings();
         // Beim Beenden direkt schreiben: Der Hintergrund-Thread könnte
         // sonst mit dem Programm enden, bevor er fertig ist.
-        if let Some(path) = &self.history_path
+        if !crate::store::readonly()
+            && let Some(path) = &self.history_path
             && let Err(err) = self.history.save(path)
         {
             eprintln!("Rusty: Verlauf nicht gespeichert: {err}");
