@@ -802,11 +802,17 @@ impl RustyApp {
                 list.remove(i);
                 None
             }
-            BookmarkAction::Update(i, bookmark) => {
-                let Some(slot) = list.get_mut(i) else {
+            BookmarkAction::Update(i, original, bookmark) => {
+                // Nur das Lesezeichen ändern, das bearbeitet wurde, auch
+                // wenn sich die Liste inzwischen verschoben hat.
+                let at = match list.get(i) {
+                    Some(b) if b.address == original => Some(i),
+                    _ => list.iter().position(|b| b.address == original),
+                };
+                let Some(at) = at else {
                     return;
                 };
-                *slot = bookmark;
+                list[at] = bookmark;
                 None
             }
             BookmarkAction::Move(from, to) => {
@@ -818,18 +824,27 @@ impl RustyApp {
                 None
             }
             BookmarkAction::Import(path) => Some(match bookmarks::import_file(&path) {
-                Ok(found) if found.is_empty() => {
+                Ok(parsed) if parsed.bookmarks.is_empty() && parsed.skipped == 0 => {
                     "Keine Lesezeichen in der Datei gefunden.".to_owned()
                 }
-                Ok(found) => {
-                    let total = found.len();
-                    let added = bookmarks::merge(list, found);
-                    match total - added {
-                        0 => format!("{added} Lesezeichen übernommen."),
-                        skipped => format!(
-                            "{added} von {total} Lesezeichen übernommen, {skipped} waren schon da oder über der Grenze."
-                        ),
+                Ok(parsed) => {
+                    let total = parsed.bookmarks.len();
+                    let added = bookmarks::merge(list, parsed.bookmarks);
+                    let mut note = format!("{added} Lesezeichen übernommen.");
+                    if total > added {
+                        note.push_str(&format!(
+                            " {} waren schon da oder über der Grenze von {}.",
+                            total - added,
+                            bookmarks::BOOKMARK_LIMIT
+                        ));
                     }
+                    if parsed.skipped > 0 {
+                        note.push_str(&format!(
+                            " {} Links übersprungen (keine Web- oder Ordner-Adresse, oder zu lang).",
+                            parsed.skipped
+                        ));
+                    }
+                    note
                 }
                 Err(e) => format!("Import fehlgeschlagen: {e}"),
             }),
@@ -1280,6 +1295,15 @@ impl RustyApp {
         let tab = &self.tabs[self.active];
         let address = tab.address();
         if address.is_empty() {
+            return;
+        }
+        // Nur Web-Seiten und Ordner; eine Suche nach „javascript:…“ oder
+        // interne Seiten werden kein Lesezeichen.
+        let known = self.settings.is_bookmarked(&address);
+        if !known
+            && (!bookmarks::valid_address(&address)
+                || self.settings.bookmarks.len() >= bookmarks::BOOKMARK_LIMIT)
+        {
             return;
         }
         self.settings.toggle_bookmark(&tab.title(), &address);
