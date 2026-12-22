@@ -18,6 +18,7 @@ mod history;
 mod local_files;
 mod palette;
 mod reader;
+mod readinglist;
 mod search;
 mod settings;
 mod settings_page;

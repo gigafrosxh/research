@@ -93,6 +93,8 @@ pub struct Settings {
     pub tracker_allow: Vec<String>,
     /// Anteil der linken Hälfte in der geteilten Ansicht.
     pub split_ratio: f32,
+    /// Seiten für später, neueste zuerst.
+    pub reading_list: Vec<crate::readinglist::ReadingItem>,
 }
 
 impl Default for Settings {
@@ -118,6 +120,7 @@ impl Default for Settings {
             block_trackers: true,
             tracker_allow: Vec::new(),
             split_ratio: 0.5,
+            reading_list: Vec::new(),
         }
     }
 }

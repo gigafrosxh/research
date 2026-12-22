@@ -23,6 +23,8 @@ pub enum Command {
     Settings,
     History,
     Bookmarks,
+    ReadingList,
+    ReadLater,
     Index,
     Bookmark,
     Sidebar,
@@ -147,6 +149,8 @@ fn commands() -> Vec<Item> {
             Command::Screenshot,
         ),
         c(icon::LINK, "Adresse kopieren", "⌘⇧C", Command::CopyAddress),
+        c(icon::EYEGLASSES, "Später lesen", "⌘⇧L", Command::ReadLater),
+        c(icon::EYEGLASSES, "Leseliste", "", Command::ReadingList),
         c(
             icon::SQUARES_FOUR,
             "Explorer: Raster oder Liste",
