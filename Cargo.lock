@@ -6301,6 +6301,8 @@ name = "rusty-search"
 version = "0.3.0"
 dependencies = [
  "dirs",
+ "ego-tree",
+ "encoding_rs",
  "scraper",
  "tantivy",
  "texting_robots",

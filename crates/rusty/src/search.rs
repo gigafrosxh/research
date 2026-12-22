@@ -4,6 +4,7 @@
 //! die Suchergebnisseite mit Sofortantwort und die Seite „Suchindex“, auf der
 //! man den Crawler startet und anhält.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
@@ -68,6 +69,9 @@ pub struct SearchTab {
     results: Result<Results, String>,
     files: Option<Vec<FileHit>>,
     files_pending: Option<Receiver<Vec<FileHit>>>,
+    /// Bricht die laufende Dateisuche ab, sobald sie nicht mehr gebraucht
+    /// wird (neue Suche oder Tab geschlossen).
+    files_cancel: Option<local_files::Cancel>,
 }
 
 impl SearchTab {
@@ -80,6 +84,7 @@ impl SearchTab {
             results: Ok(Results::default()),
             files: None,
             files_pending: None,
+            files_cancel: None,
         };
         tab.run(service);
         tab
@@ -91,6 +96,7 @@ impl SearchTab {
         self.page = 0;
         self.files = None;
         self.files_pending = None;
+        self.files_cancel = None;
         self.run(service);
         if self.scope == Scope::Files {
             self.start_file_search();
@@ -102,11 +108,10 @@ impl SearchTab {
             return;
         }
         let root = dirs::home_dir().unwrap_or_else(|| std::path::PathBuf::from("/"));
-        self.files_pending = Some(local_files::search_async(
-            root,
-            self.query.clone(),
-            local_files::Limits::default(),
-        ));
+        let (rx, cancel) =
+            local_files::search_async(root, self.query.clone(), local_files::Limits::default());
+        self.files_pending = Some(rx);
+        self.files_cancel = Some(cancel);
     }
 
     fn run(&mut self, service: &SearchService) {
@@ -443,11 +448,14 @@ impl SearchTab {
     }
 }
 
+/// So viele Crawler-Meldungen behält die Seite.
+const LOG_LIMIT: usize = 500;
+
 /// Ein laufender oder beendeter Crawl.
 struct CrawlRun {
     events: Receiver<CrawlEvent>,
     stop: StopHandle,
-    log: Vec<CrawlEvent>,
+    log: VecDeque<CrawlEvent>,
     indexed: usize,
     finished: bool,
 }
@@ -490,13 +498,7 @@ impl IndexTab {
         let seeds: Vec<Url> = self
             .seeds
             .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .filter_map(|l| {
-                Url::parse(l)
-                    .or_else(|_| Url::parse(&format!("https://{l}")))
-                    .ok()
-            })
+            .filter_map(rusty_search::parse_seed)
             .collect();
         if seeds.is_empty() {
             return;
@@ -513,14 +515,25 @@ impl IndexTab {
         let thread_stop = stop.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let result = rusty_search::crawl(&config, &index, &thread_stop, |event| {
-                let _ = tx.send(event);
-                ctx.request_repaint();
-            });
-            if let Err(e) = result {
+            let event_tx = tx.clone();
+            let event_ctx = ctx.clone();
+            // Auch eine Panic im Crawler soll die Seite nicht bei „Läuft“
+            // hängen lassen.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                rusty_search::crawl(&config, &index, &thread_stop, |event| {
+                    let _ = event_tx.send(event);
+                    event_ctx.request_repaint();
+                })
+            }));
+            let error = match result {
+                Ok(Ok(_)) => None,
+                Ok(Err(e)) => Some(format!("Index-Fehler: {e}")),
+                Err(_) => Some("Der Crawler ist abgestürzt".to_owned()),
+            };
+            if let Some(error) = error {
                 let _ = tx.send(CrawlEvent::Failed {
                     url: String::new(),
-                    error: format!("Index-Fehler: {e}"),
+                    error,
                 });
                 let _ = tx.send(CrawlEvent::Finished {
                     indexed: 0,
@@ -532,23 +545,35 @@ impl IndexTab {
         self.run = Some(CrawlRun {
             events: rx,
             stop,
-            log: Vec::new(),
+            log: VecDeque::new(),
             indexed: 0,
             finished: false,
         });
     }
 
-    fn poll(&mut self) {
+    /// Holt neue Meldungen des Crawlers ab. Wird jedes Bild aufgerufen,
+    /// auch wenn der Tab gerade nicht sichtbar ist, damit sich nichts staut.
+    pub fn poll(&mut self) {
         let Some(run) = &mut self.run else { return };
-        while let Ok(event) = run.events.try_recv() {
-            match &event {
-                CrawlEvent::Indexed { count, .. } => run.indexed = *count,
-                CrawlEvent::Finished { .. } => run.finished = true,
-                _ => {}
-            }
-            run.log.push(event);
-            if run.log.len() > 500 {
-                run.log.remove(0);
+        loop {
+            match run.events.try_recv() {
+                Ok(event) => {
+                    match &event {
+                        CrawlEvent::Indexed { count, .. } => run.indexed = *count,
+                        CrawlEvent::Finished { .. } => run.finished = true,
+                        _ => {}
+                    }
+                    run.log.push_back(event);
+                    if run.log.len() > LOG_LIMIT {
+                        run.log.pop_front();
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    // Thread ist weg, ohne „fertig“ zu melden.
+                    run.finished = true;
+                    break;
+                }
             }
         }
     }

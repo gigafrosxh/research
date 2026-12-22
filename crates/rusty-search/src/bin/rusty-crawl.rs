@@ -47,9 +47,9 @@ fn main() -> ExitCode {
                             .unwrap_or(config.max_depth)
                     }
                     "--any-host" => config.same_host = false,
-                    url => match Url::parse(url) {
-                        Ok(u) => seeds.push(u),
-                        Err(e) => eprintln!("Übersprungen: {url} ({e})"),
+                    url => match rusty_search::parse_seed(url) {
+                        Some(u) => seeds.push(u),
+                        None => eprintln!("Übersprungen: {url} (keine gültige http(s)-Adresse)"),
                     },
                 }
             }

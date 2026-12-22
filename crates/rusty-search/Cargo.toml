@@ -11,6 +11,8 @@ tantivy = "0.27"
 ureq = "3"
 texting_robots = "0.2"
 scraper = "0.29"
+ego-tree = "0.11"
+encoding_rs = "0.8"
 url = "2"
 dirs = "6"
 

@@ -96,11 +96,28 @@ impl SearchIndex {
     }
 
     /// Ein Schreiber zum Hinzufügen von Seiten. Es darf nur einen geben.
+    ///
+    /// Hält gerade noch ein anderer Schreiber die Sperre (z. B. ein Crawl,
+    /// der eben erst beendet wurde und noch aufräumt), wird bis zu fünf
+    /// Sekunden erneut versucht, statt sofort mit `LockBusy` zu scheitern.
     pub fn writer(&self) -> tantivy::Result<Writer> {
-        Ok(Writer {
-            writer: self.index.writer(WRITER_HEAP)?,
-            fields: self.fields,
-        })
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match self.index.writer(WRITER_HEAP) {
+                Ok(writer) => {
+                    return Ok(Writer {
+                        writer,
+                        fields: self.fields,
+                    });
+                }
+                Err(tantivy::TantivyError::LockFailure(_, _))
+                    if std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// Anzahl der Seiten im Index.
@@ -201,6 +218,13 @@ impl Writer {
             f.body => page.body.as_str(),
         ))?;
         Ok(())
+    }
+
+    /// Entfernt eine Seite aus dem Index (z. B. weil sie jetzt `noindex`
+    /// verlangt).
+    pub fn remove(&mut self, url: &str) {
+        self.writer
+            .delete_term(Term::from_field_text(self.fields.url, url));
     }
 
     /// Schreibt alles Hinzugefügte dauerhaft weg.

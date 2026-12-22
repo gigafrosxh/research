@@ -87,6 +87,9 @@ enum Action {
     CloseTab(usize),
     Select(usize),
     Navigate(String),
+    /// Immer als Suche behandeln, auch wenn es wie eine Adresse aussieht
+    /// (z. B. „main.rs“ aus „Letzte Suchen“).
+    Search(String),
     OpenFolder(PathBuf),
     OpenFolderNewTab(PathBuf),
     Back,
@@ -260,14 +263,20 @@ impl RustyApp {
         }
         if let Some(url) = web::parse_address(&input) {
             self.open_url(url);
+            self.address = self.tabs[self.active].address();
         } else {
-            if let TabKind::Web(w) = &self.tabs[self.active].kind {
-                w.set_active(false);
-            }
-            self.remember(&input);
-            self.tabs[self.active].kind =
-                TabKind::Search(Box::new(SearchTab::new(&self.search, input)));
+            self.search(input);
         }
+    }
+
+    /// Zeigt Suchergebnisse für `query` im aktuellen Tab.
+    fn search(&mut self, query: String) {
+        if let TabKind::Web(w) = &self.tabs[self.active].kind {
+            w.set_active(false);
+        }
+        self.remember(&query);
+        self.tabs[self.active].kind =
+            TabKind::Search(Box::new(SearchTab::new(&self.search, query)));
         self.address = self.tabs[self.active].address();
     }
 
@@ -432,6 +441,7 @@ impl RustyApp {
                 }
                 Action::Select(i) => self.select(i),
                 Action::Navigate(input) => self.navigate(ctx, input),
+                Action::Search(query) => self.search(query),
                 Action::OpenFolder(p) => self.open_folder(ctx, p, false),
                 Action::OpenFolderNewTab(p) => self.open_folder(ctx, p, true),
                 Action::Back => match &mut self.tabs[self.active].kind {
@@ -576,7 +586,7 @@ impl RustyApp {
                     section(ui, "Letzte Suchen");
                     for query in self.settings.history.iter().take(5) {
                         if sidebar_item(ui, icon::CLOCK_COUNTER_CLOCKWISE, query, false) {
-                            self.actions.push(Action::Navigate(query.clone()));
+                            self.actions.push(Action::Search(query.clone()));
                         }
                     }
                 }
@@ -919,6 +929,12 @@ impl eframe::App for RustyApp {
             engine.spin();
         }
         self.shortcuts(&ctx);
+        // Crawler-Meldungen auch für unsichtbare Tabs abholen.
+        for tab in &mut self.tabs {
+            if let TabKind::Index(i) = &mut tab.kind {
+                i.poll();
+            }
+        }
         if self.settings.sidebar {
             self.sidebar(ui);
         }
@@ -930,18 +946,18 @@ impl eframe::App for RustyApp {
         self.autosave_session();
 
         // Mit RUSTY_TIMING=1 meldet Rusty, wie lange der Start gedauert hat.
-        if let Some(started) = self.started.take() {
-            if std::env::var_os("RUSTY_TIMING").is_some() {
-                eprintln!(
-                    "Rusty: erstes Bild nach {} ms (Servo {})",
-                    started.elapsed().as_millis(),
-                    if self.engine.is_some() {
-                        "gestartet"
-                    } else {
-                        "noch nicht gestartet"
-                    }
-                );
-            }
+        if let Some(started) = self.started.take()
+            && std::env::var_os("RUSTY_TIMING").is_some()
+        {
+            eprintln!(
+                "Rusty: erstes Bild nach {} ms (Servo {})",
+                started.elapsed().as_millis(),
+                if self.engine.is_some() {
+                    "gestartet"
+                } else {
+                    "noch nicht gestartet"
+                }
+            );
         }
 
         // Titel des Fensters folgt dem aktiven Tab.

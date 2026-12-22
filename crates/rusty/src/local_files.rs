@@ -5,6 +5,8 @@
 //! die Suche auch in großen Projekten schnell bleibt.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
@@ -45,19 +47,45 @@ impl Default for Limits {
     }
 }
 
+/// Bricht eine Hintergrundsuche ab, sobald es fallen gelassen wird.
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Drop for Cancel {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Startet eine Suche im Hintergrund. Das Ergebnis kommt einmalig über den
-/// Kanal, sobald die Suche fertig ist oder eine Grenze erreicht wurde.
-pub fn search_async(root: PathBuf, query: String, limits: Limits) -> Receiver<Vec<FileHit>> {
+/// Kanal, sobald die Suche fertig ist oder eine Grenze erreicht wurde. Wird
+/// das zurückgegebene [`Cancel`] fallen gelassen, hört die Suche auf.
+pub fn search_async(
+    root: PathBuf,
+    query: String,
+    limits: Limits,
+) -> (Receiver<Vec<FileHit>>, Cancel) {
     let (tx, rx) = mpsc::channel();
+    let flag = Arc::new(AtomicBool::new(false));
+    let thread_flag = flag.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(search(&root, &query, limits));
+        let _ = tx.send(search_with_cancel(&root, &query, limits, &thread_flag));
     });
-    rx
+    (rx, Cancel(flag))
 }
 
 /// Sucht Dateien und Ordner, deren Name alle Wörter aus `query` enthält
 /// (ohne Groß-/Kleinschreibung).
+#[cfg(test)]
 pub fn search(root: &Path, query: &str, limits: Limits) -> Vec<FileHit> {
+    search_with_cancel(root, query, limits, &AtomicBool::new(false))
+}
+
+fn search_with_cancel(
+    root: &Path,
+    query: &str,
+    limits: Limits,
+    cancel: &AtomicBool,
+) -> Vec<FileHit> {
     let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
     if words.is_empty() {
         return Vec::new();
@@ -66,13 +94,20 @@ pub fn search(root: &Path, query: &str, limits: Limits) -> Vec<FileHit> {
     let mut hits = Vec::new();
     let mut stack = vec![(root.to_path_buf(), 0usize)];
     while let Some((dir, depth)) = stack.pop() {
-        if hits.len() >= limits.max_results || start.elapsed() > limits.timeout {
+        if hits.len() >= limits.max_results
+            || start.elapsed() > limits.timeout
+            || cancel.load(Ordering::Relaxed)
+        {
             break;
         }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
         for entry in entries.flatten() {
+            // Auch innerhalb großer Ordner auf Zeitlimit und Abbruch achten.
+            if start.elapsed() > limits.timeout || cancel.load(Ordering::Relaxed) {
+                break;
+            }
             let name = entry.file_name().to_string_lossy().into_owned();
             if name.starts_with('.') {
                 continue;
