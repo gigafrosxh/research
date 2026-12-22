@@ -147,6 +147,8 @@ enum Action {
     /// Zoom ändern; `None` setzt auf 100 % zurück.
     Zoom(Option<f32>),
     OpenPalette,
+    /// Explorer im aktiven Tab zwischen Raster und Liste umschalten.
+    ToggleGrid,
     Back,
     Forward,
     Up,
@@ -368,6 +370,7 @@ impl RustyApp {
                     Some(home) => Action::OpenFolderNewTab(home),
                     None => return,
                 },
+                Command::ToggleGrid => Action::ToggleGrid,
                 Command::Mode(m) => Action::SetMode(m),
                 Command::ZoomIn => Action::Zoom(Some(0.1)),
                 Command::ZoomOut => Action::Zoom(Some(-0.1)),
@@ -953,6 +956,11 @@ impl RustyApp {
                         None => 1.0,
                     };
                     self.settings_action(SettingsAction::Theme);
+                }
+                Action::ToggleGrid => {
+                    if let TabKind::Files(f) = &mut self.tabs[self.active].kind {
+                        f.grid = !f.grid;
+                    }
                 }
                 Action::OpenPalette => {
                     self.palette = match self.palette {

@@ -29,6 +29,7 @@ pub enum Command {
     Back,
     Forward,
     Files,
+    ToggleGrid,
     Mode(Mode),
     ZoomIn,
     ZoomOut,
@@ -114,6 +115,12 @@ fn commands() -> Vec<Item> {
         c(icon::ARROW_LEFT, "Zurück", "⌘[", Command::Back),
         c(icon::ARROW_RIGHT, "Vorwärts", "⌘]", Command::Forward),
         c(icon::FOLDER, "Dateien öffnen", "⌘E", Command::Files),
+        c(
+            icon::SQUARES_FOUR,
+            "Explorer: Raster oder Liste",
+            "",
+            Command::ToggleGrid,
+        ),
         c(
             icon::MOON,
             "Design: Dunkel",
