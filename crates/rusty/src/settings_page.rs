@@ -93,7 +93,7 @@ fn page(
                 s.zoom = percent / 100.0;
                 *action = Some(SettingsAction::Theme);
             }
-            if ui.button("100 %").clicked() && s.zoom != 1.0 {
+            if ui.button("Zurücksetzen").clicked() && s.zoom != 1.0 {
                 s.zoom = 1.0;
                 *action = Some(SettingsAction::Theme);
             }
