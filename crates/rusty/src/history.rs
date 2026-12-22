@@ -4,7 +4,6 @@
 //! atomar geschrieben. Aus dem Verlauf und den Lesezeichen kommen die
 //! Vorschläge in der Adressleiste.
 
-use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +23,11 @@ pub struct Visit {
     /// Letzter Besuch, Sekunden seit 1970 (UTC).
     pub last: u64,
     pub count: u32,
+    /// Adresse, unter der Rusty die Seite in den eigenen Suchindex
+    /// aufgenommen hat (nach Weiterleitungen); beim Löschen aus dem
+    /// Verlauf wird sie dort ebenfalls entfernt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub indexed: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,12 +54,11 @@ impl History {
     }
 
     pub fn save(&self, path: &Path) -> io::Result<()> {
-        if let Some(dir) = path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-        fs::write(&tmp, serde_json::to_vec(self).map_err(io::Error::other)?)?;
-        fs::rename(&tmp, path)
+        crate::store::write_atomic(path, &self.to_bytes()?)
+    }
+
+    pub fn to_bytes(&self) -> io::Result<Vec<u8>> {
+        serde_json::to_vec(self).map_err(io::Error::other)
     }
 
     /// Merkt sich einen Besuch. Gibt `true` zurück, wenn sich etwas geändert
@@ -80,11 +83,23 @@ impl History {
                     title: title.to_owned(),
                     last: at,
                     count: 1,
+                    indexed: None,
                 },
             );
             self.visits.truncate(LIMIT);
         }
         true
+    }
+
+    /// Merkt, dass die Seite `url` als `indexed` im Suchindex liegt.
+    pub fn set_indexed(&mut self, url: &str, indexed: &str) -> bool {
+        match self.visits.iter_mut().find(|v| v.url == url) {
+            Some(v) if v.indexed.as_deref() != Some(indexed) => {
+                v.indexed = Some(indexed.to_owned());
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Aktualisiert nur den Titel (kommt oft erst nach der Adresse an).
@@ -289,6 +304,6 @@ mod tests {
         assert_eq!(loaded, h);
         assert_eq!(loaded.filtered("web engine").count(), 1);
         assert_eq!(loaded.filtered("gecko").count(), 0);
-        fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

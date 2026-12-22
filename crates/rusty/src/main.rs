@@ -12,6 +12,7 @@ mod palette;
 mod search;
 mod settings;
 mod settings_page;
+mod store;
 mod tags;
 mod theme;
 mod web;

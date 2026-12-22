@@ -52,8 +52,21 @@ impl SearchService {
 /// oder privaten Adressen. So landen keine Inhalte hinter einem Login im
 /// Index. Abrufe laufen nacheinander in einem Thread; dieselbe Adresse
 /// wird höchstens einmal pro Stunde geholt.
+/// Aufträge an den Thread des Besuchsindex.
+enum VisitJob {
+    /// Seite abrufen und indexieren, wenn sie noch zur aktuellen Runde
+    /// gehört (siehe [`VisitIndexer::forget_pending`]).
+    Index(Url, u64),
+    /// Diese Adressen aus dem Index entfernen.
+    Remove(Vec<String>),
+}
+
 pub struct VisitIndexer {
-    tx: mpsc::Sender<Url>,
+    tx: mpsc::Sender<VisitJob>,
+    /// Indexierte Seiten: (besuchte Adresse, Adresse im Index).
+    done: Receiver<(String, String)>,
+    /// Runde: wartende Abrufe älterer Runden fallen weg.
+    round: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Beim Verwerfen gesetzt: wartende Abrufe fallen weg (z. B. nach
     /// „Verlauf löschen“ oder Abschalten in den Einstellungen).
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -68,15 +81,37 @@ impl Drop for VisitIndexer {
 impl VisitIndexer {
     pub fn new(service: &SearchService) -> Option<Self> {
         let index = service.index.clone()?;
-        let (tx, rx) = mpsc::channel::<Url>();
+        use std::sync::atomic::Ordering;
+        let (tx, rx) = mpsc::channel::<VisitJob>();
+        let (done_tx, done) = mpsc::channel();
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let round = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let thread_stop = stop.clone();
+        let thread_round = round.clone();
         std::thread::spawn(move || {
             let mut recent: std::collections::HashMap<String, std::time::Instant> =
                 std::collections::HashMap::new();
-            for url in rx {
-                if thread_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            for job in rx {
+                let (url, job_round) = match job {
+                    VisitJob::Remove(urls) => {
+                        if let Ok(mut writer) = index.writer() {
+                            for u in &urls {
+                                writer.remove(u);
+                            }
+                            if let Err(e) = writer.commit() {
+                                eprintln!("Rusty: Seiten nicht aus dem Index entfernt: {e}");
+                            }
+                            index.refresh();
+                        }
+                        continue;
+                    }
+                    VisitJob::Index(url, r) => (url, r),
+                };
+                if thread_stop.load(Ordering::Relaxed) {
                     break;
+                }
+                if job_round != thread_round.load(Ordering::Relaxed) {
+                    continue;
                 }
                 let key = url.to_string();
                 if recent
@@ -85,7 +120,6 @@ impl VisitIndexer {
                 {
                     continue;
                 }
-                recent.insert(key, std::time::Instant::now());
                 if recent.len() > 2000 {
                     recent.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(3600));
                 }
@@ -101,18 +135,56 @@ impl VisitIndexer {
                     timeout: std::time::Duration::from_secs(10),
                     private_seeds: false,
                 };
-                let _ = rusty_search::crawl(&config, &index, &StopHandle::default(), |_| {});
+                let mut indexed = None;
+                let result = rusty_search::crawl(&config, &index, &StopHandle::default(), |e| {
+                    if let rusty_search::crawler::CrawlEvent::Indexed { url, .. } = e {
+                        indexed = Some(url);
+                    }
+                });
+                // Erst nach einem Abruf eine Stunde Pause für diese Adresse.
+                // Scheitert er (z. B. weil der Crawler gerade den Index
+                // belegt), darf der nächste Besuch es erneut versuchen.
+                if result.is_ok() {
+                    recent.insert(key.clone(), std::time::Instant::now());
+                }
+                if let Some(indexed) = indexed {
+                    let _ = done_tx.send((key, indexed));
+                }
             }
         });
-        Some(Self { tx, stop })
+        Some(Self {
+            tx,
+            done,
+            round,
+            stop,
+        })
     }
 
     pub fn submit(&self, url: &str) {
         if let Ok(url) = Url::parse(url)
             && should_index_visit(&url)
         {
-            let _ = self.tx.send(url);
+            let round = self.round.load(std::sync::atomic::Ordering::Relaxed);
+            let _ = self.tx.send(VisitJob::Index(url, round));
         }
+    }
+
+    /// Wartende Abrufe verwerfen (nach „Verlauf löschen“).
+    pub fn forget_pending(&self) {
+        self.round
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Seiten aus dem Suchindex entfernen, im Hintergrund.
+    pub fn remove(&self, urls: Vec<String>) {
+        if !urls.is_empty() {
+            let _ = self.tx.send(VisitJob::Remove(urls));
+        }
+    }
+
+    /// Fertig indexierte Seiten: (besuchte Adresse, Adresse im Index).
+    pub fn finished(&self) -> Vec<(String, String)> {
+        self.done.try_iter().collect()
     }
 }
 

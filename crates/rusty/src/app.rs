@@ -196,6 +196,9 @@ pub struct RustyApp {
 /// So viele geschlossene Tabs merkt sich Rusty.
 const CLOSED_LIMIT: usize = 25;
 
+/// So lange muss eine Adresse stehen, bevor sie in den Verlauf kommt.
+const VISIT_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Wie oft die Sitzung höchstens gesichert wird.
 const SESSION_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -388,16 +391,25 @@ impl RustyApp {
         let Some(path) = &self.history_path else {
             return;
         };
-        // Nur bei Erfolg als gespeichert merken, sonst beim nächsten
-        // Durchlauf erneut versuchen.
-        match self.history.save(path) {
-            Ok(()) => self.history_dirty = false,
+        // Schreiben im Hintergrund; der Verlauf kann 5.000 Einträge haben.
+        match self.history.to_bytes() {
+            Ok(bytes) => {
+                crate::store::save_later(path.clone(), bytes);
+                self.history_dirty = false;
+            }
             Err(err) => eprintln!("Rusty: Verlauf nicht gespeichert: {err}"),
         }
     }
 
     /// Schreibt neue Seitenbesuche der Web-Tabs in den Verlauf.
     fn record_visits(&mut self) {
+        // Fertig indexierte besuchte Seiten im Verlauf vermerken, damit
+        // „Verlauf löschen“ sie auch aus dem Index nehmen kann.
+        if let Some(indexer) = &self.visit_indexer {
+            for (visited, indexed) in indexer.finished() {
+                self.history_dirty |= self.history.set_indexed(&visited, &indexed);
+            }
+        }
         let now = history::now();
         let mut new_visits = Vec::new();
         for tab in &mut self.tabs {
@@ -409,6 +421,23 @@ impl RustyApp {
             }
             let url = w.url().to_string();
             let title = w.state.title.borrow().clone().unwrap_or_default();
+            // Neue Adresse erst aufnehmen, wenn sie zwei Sekunden steht.
+            let is_new = w.recorded.as_ref().is_none_or(|(u, _)| *u != url);
+            if is_new {
+                match &w.seen {
+                    Some((u, since)) if *u == url => {
+                        if since.elapsed() < VISIT_SETTLE {
+                            self.ctx.request_repaint_after(VISIT_SETTLE);
+                            continue;
+                        }
+                    }
+                    _ => {
+                        w.seen = Some((url, std::time::Instant::now()));
+                        self.ctx.request_repaint_after(VISIT_SETTLE);
+                        continue;
+                    }
+                }
+            }
             match &w.recorded {
                 Some((u, t)) if *u == url && *t == title => {}
                 Some((u, _)) if *u == url => {
@@ -434,6 +463,20 @@ impl RustyApp {
                     indexer.submit(url);
                 }
             }
+        }
+    }
+
+    /// Nimmt Seiten, die Rusty aus dem Verlauf indexiert hat, wieder aus
+    /// dem Suchindex (im Hintergrund).
+    fn remove_from_index(&mut self, urls: Vec<String>) {
+        if urls.is_empty() {
+            return;
+        }
+        if self.visit_indexer.is_none() {
+            self.visit_indexer = VisitIndexer::new(&self.search);
+        }
+        if let Some(indexer) = &self.visit_indexer {
+            indexer.remove(urls);
         }
     }
 
@@ -715,12 +758,30 @@ impl RustyApp {
                 Action::OpenIndex => self.open_index(),
                 Action::OpenHistory => self.open_history(),
                 Action::RemoveVisit(url) => {
+                    let indexed: Vec<String> = self
+                        .history
+                        .visits
+                        .iter()
+                        .filter(|v| v.url == url)
+                        .filter_map(|v| v.indexed.clone())
+                        .collect();
+                    self.remove_from_index(indexed);
                     self.history.remove(&url);
                     self.history_dirty = true;
                 }
                 Action::ClearVisits => {
-                    // Wartende Abrufe besuchter Seiten verwerfen.
-                    self.visit_indexer = None;
+                    // Wartende Abrufe verwerfen und alles, was Rusty aus dem
+                    // Verlauf indexiert hat, wieder aus dem Index nehmen.
+                    if let Some(indexer) = &self.visit_indexer {
+                        indexer.forget_pending();
+                    }
+                    let indexed: Vec<String> = self
+                        .history
+                        .visits
+                        .iter()
+                        .filter_map(|v| v.indexed.clone())
+                        .collect();
+                    self.remove_from_index(indexed);
                     self.history.clear();
                     self.history_dirty = true;
                     self.save_history();
@@ -1619,7 +1680,13 @@ impl eframe::App for RustyApp {
     fn on_exit(&mut self) {
         self.settings.clean_exit = true;
         self.save_settings();
-        self.save_history();
+        // Beim Beenden direkt schreiben: Der Hintergrund-Thread könnte
+        // sonst mit dem Programm enden, bevor er fertig ist.
+        if let Some(path) = &self.history_path
+            && let Err(err) = self.history.save(path)
+        {
+            eprintln!("Rusty: Verlauf nicht gespeichert: {err}");
+        }
         // Web-Ansichten vor der Engine freigeben.
         self.tabs.clear();
         self.engine.take();
@@ -1791,8 +1858,9 @@ fn tagged_page(ui: &mut egui::Ui, tag: &str) -> Option<Action> {
                     );
                     ui.add_space(16.0);
                     for path in &paths {
-                        let exists = path.exists();
-                        let is_dir = path.is_dir();
+                        // Im Hintergrund geprüft: Ein getrenntes Netzlaufwerk
+                        // soll das Fenster nicht einfrieren.
+                        let (exists, is_dir) = tags::status(path, ui.ctx());
                         let (rect, response) = ui.allocate_exact_size(
                             egui::vec2(ui.available_width(), 40.0),
                             egui::Sense::click(),

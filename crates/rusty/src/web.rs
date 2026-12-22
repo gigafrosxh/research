@@ -82,6 +82,7 @@ impl Engine {
             texture: None,
             size,
             recorded: None,
+            seen: None,
         })
     }
 }
@@ -148,6 +149,10 @@ pub struct WebTab {
     size: PhysicalSize<u32>,
     /// Adresse und Titel, die zuletzt in den Verlauf geschrieben wurden.
     pub(crate) recorded: Option<(String, String)>,
+    /// Zuletzt gesehene Adresse und seit wann sie steht. Erst wenn eine
+    /// Adresse eine Weile bleibt, kommt sie in den Verlauf: Seiten wie
+    /// Karten ändern ihre Adresse sonst bei jeder Bewegung.
+    pub(crate) seen: Option<(String, std::time::Instant)>,
 }
 
 impl WebTab {
