@@ -155,7 +155,11 @@ impl SearchTab {
                     ui.set_max_width(780.0);
                     // Kopf wie im Codex-Entwurf: Logo, Suchfeld, Knopf.
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::GEAR_SIX).size(26.0).color(theme::RUST));
+                        ui.label(
+                            RichText::new(icon::GEAR_SIX)
+                                .size(26.0)
+                                .color(theme::rust()),
+                        );
                         ui.label(RichText::new("Rusty").size(22.0).strong());
                         ui.add_space(10.0);
                         let field = ui.add(
@@ -181,7 +185,11 @@ impl SearchTab {
                             (Scope::Files, icon::FOLDER_SIMPLE, "Dateien"),
                         ] {
                             let active = self.scope == scope;
-                            let color = if active { theme::RUST } else { theme::TEXT_DIM };
+                            let color = if active {
+                                theme::rust()
+                            } else {
+                                theme::text_dim()
+                            };
                             let resp = ui.add(
                                 egui::Button::new(
                                     RichText::new(format!("{glyph}  {label}")).color(color),
@@ -195,7 +203,7 @@ impl SearchTab {
                                         r.left_bottom() + egui::vec2(0.0, 3.0),
                                         r.right_bottom() + egui::vec2(0.0, 3.0),
                                     ],
-                                    Stroke::new(2.0, theme::RUST),
+                                    Stroke::new(2.0, theme::rust()),
                                 );
                             }
                             if resp.clicked() && !active {
@@ -214,7 +222,7 @@ impl SearchTab {
                             ui.add_space(12.0);
                             card(ui, false, |ui| {
                                 ui.label(RichText::new("Suche nicht verfügbar").strong());
-                                ui.label(RichText::new(e).color(theme::TEXT_DIM));
+                                ui.label(RichText::new(e).color(theme::text_dim()));
                             });
                             return;
                         }
@@ -226,7 +234,7 @@ impl SearchTab {
                             results.took_ms,
                             service.len()
                         ))
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                     );
                     ui.add_space(14.0);
 
@@ -239,7 +247,7 @@ impl SearchTab {
                                         "Rusty sucht nur in Seiten, die sein eigener Crawler \
                                          besucht hat. Bau den Index einmal auf, dann geht's los.",
                                     )
-                                    .color(theme::TEXT_DIM),
+                                    .color(theme::text_dim()),
                                 );
                             } else {
                                 ui.label(RichText::new("Nichts gefunden").strong());
@@ -248,7 +256,7 @@ impl SearchTab {
                                         "Versuch andere Wörter oder erweitere den Index um \
                                          neue Start-Adressen.",
                                     )
-                                    .color(theme::TEXT_DIM),
+                                    .color(theme::text_dim()),
                                 );
                             }
                             ui.add_space(6.0);
@@ -262,28 +270,28 @@ impl SearchTab {
                     }
 
                     // Sofortantwort: der beste Treffer, hervorgehoben (Idee aus dem Gemini-Entwurf).
-                    if self.page == 0 {
-                        if let Some(best) = results.hits.first() {
-                            card(ui, true, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(icon::SPARKLE).color(theme::RUST));
-                                    ui.label(
-                                        RichText::new("Sofortantwort")
-                                            .strong()
-                                            .color(theme::COPPER),
-                                    );
-                                });
-                                ui.add_space(2.0);
-                                ui.label(RichText::new(&best.snippet).size(15.0));
-                                ui.add_space(4.0);
-                                let link = ui
-                                    .link(RichText::new(format!("Quelle: {}", best.title)).small());
-                                if link.clicked() {
-                                    action = Some(SearchAction::Open(best.url.clone()));
-                                }
+                    if self.page == 0
+                        && let Some(best) = results.hits.first()
+                    {
+                        card(ui, true, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(icon::SPARKLE).color(theme::rust()));
+                                ui.label(
+                                    RichText::new("Sofortantwort")
+                                        .strong()
+                                        .color(theme::copper()),
+                                );
                             });
-                            ui.add_space(16.0);
-                        }
+                            ui.add_space(2.0);
+                            ui.label(RichText::new(&best.snippet).size(15.0));
+                            ui.add_space(4.0);
+                            let link =
+                                ui.link(RichText::new(format!("Quelle: {}", best.title)).small());
+                            if link.clicked() {
+                                action = Some(SearchAction::Open(best.url.clone()));
+                            }
+                        });
+                        ui.add_space(16.0);
                     }
 
                     for hit in &results.hits {
@@ -292,12 +300,12 @@ impl SearchTab {
                             .and_then(|u| u.host_str().map(str::to_owned))
                             .unwrap_or_default();
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(icon::GLOBE).small().color(theme::TEXT_DIM));
-                            ui.label(RichText::new(host).small().color(theme::TEXT_DIM));
+                            ui.label(RichText::new(icon::GLOBE).small().color(theme::text_dim()));
+                            ui.label(RichText::new(host).small().color(theme::text_dim()));
                         });
                         let title = ui.add(
                             egui::Label::new(
-                                RichText::new(&hit.title).size(17.0).color(theme::COPPER),
+                                RichText::new(&hit.title).size(17.0).color(theme::copper()),
                             )
                             .sense(egui::Sense::click()),
                         );
@@ -310,9 +318,9 @@ impl SearchTab {
                         ui.label(
                             RichText::new(&hit.url)
                                 .small()
-                                .color(theme::GREEN.gamma_multiply(0.8)),
+                                .color(theme::green().gamma_multiply(0.8)),
                         );
-                        ui.label(RichText::new(&hit.snippet).color(theme::TEXT));
+                        ui.label(RichText::new(&hit.snippet).color(theme::text()));
                         ui.add_space(14.0);
                     }
 
@@ -330,7 +338,7 @@ impl SearchTab {
                             }
                             ui.label(
                                 RichText::new(format!("Seite {} von {pages}", self.page + 1))
-                                    .color(theme::TEXT_DIM),
+                                    .color(theme::text_dim()),
                             );
                             if ui
                                 .add_enabled(
@@ -366,7 +374,9 @@ impl SearchTab {
         let Some(hits) = &self.files else {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label(RichText::new("Durchsuche deinen Benutzerordner…").color(theme::TEXT_DIM));
+                ui.label(
+                    RichText::new("Durchsuche deinen Benutzerordner…").color(theme::text_dim()),
+                );
             });
             return;
         };
@@ -376,7 +386,7 @@ impl SearchTab {
                 hits.len(),
                 self.query
             ))
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
         );
         ui.add_space(8.0);
         if hits.is_empty() {
@@ -394,10 +404,10 @@ impl SearchTab {
                 icon::FILE
             };
             ui.horizontal(|ui| {
-                ui.label(RichText::new(glyph).size(18.0).color(theme::RUST));
+                ui.label(RichText::new(glyph).size(18.0).color(theme::rust()));
                 ui.vertical(|ui| {
                     let title = ui.add(
-                        egui::Label::new(RichText::new(&name).size(15.0).color(theme::COPPER))
+                        egui::Label::new(RichText::new(&name).size(15.0).color(theme::copper()))
                             .sense(egui::Sense::click()),
                     );
                     if title.hovered() {
@@ -417,7 +427,9 @@ impl SearchTab {
                         .unwrap_or_default();
                     let folder = ui.add(
                         egui::Label::new(
-                            RichText::new(parent.clone()).small().color(theme::TEXT_DIM),
+                            RichText::new(parent.clone())
+                                .small()
+                                .color(theme::text_dim()),
                         )
                         .sense(egui::Sense::click()),
                     );
@@ -550,7 +562,7 @@ impl IndexTab {
                 .show(ui, |ui| {
                     ui.set_max_width(820.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(icon::DATABASE).size(24.0).color(theme::RUST));
+                        ui.label(RichText::new(icon::DATABASE).size(24.0).color(theme::rust()));
                         ui.label(RichText::new("Suchindex").size(24.0).strong());
                     });
                     ui.label(
@@ -559,7 +571,7 @@ impl IndexTab {
                             service.len(),
                             SearchIndex::default_dir().display()
                         ))
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                     );
                     ui.add_space(14.0);
 
@@ -568,7 +580,7 @@ impl IndexTab {
                         ui.label(
                             RichText::new("Eine pro Zeile. Der Crawler folgt Links von dort aus.")
                                 .small()
-                                .color(theme::TEXT_DIM),
+                                .color(theme::text_dim()),
                         );
                         ui.add_enabled(
                             !self.is_crawling(),
@@ -594,11 +606,10 @@ impl IndexTab {
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
                             if self.is_crawling() {
-                                if ui.button(format!("{}  Anhalten", icon::PAUSE)).clicked() {
-                                    if let Some(run) = &self.run {
+                                if ui.button(format!("{}  Anhalten", icon::PAUSE)).clicked()
+                                    && let Some(run) = &self.run {
                                         run.stop.stop();
                                     }
-                                }
                                 ui.spinner();
                             } else if accent_button(ui, &format!("{}  Crawler starten", icon::PLAY)).clicked() {
                                 self.start(&ctx, service);
@@ -608,7 +619,7 @@ impl IndexTab {
                                     "Beachtet robots.txt, wartet pro Website mindestens 1 s zwischen Abrufen.",
                                 )
                                 .small()
-                                .color(theme::TEXT_DIM),
+                                .color(theme::text_dim()),
                             );
                         });
                     });
@@ -626,7 +637,7 @@ impl IndexTab {
                         if self.max_pages > 0 {
                             ui.add(
                                 egui::ProgressBar::new((run.indexed as f32 / self.max_pages as f32).min(1.0))
-                                    .fill(theme::RUST)
+                                    .fill(theme::rust())
                                     .desired_height(6.0),
                             );
                         }
@@ -634,17 +645,17 @@ impl IndexTab {
                         for event in run.log.iter().rev().take(60) {
                             let (glyph, color, text) = match event {
                                 CrawlEvent::Indexed { url, title, .. } => {
-                                    (icon::CHECK, theme::GREEN, format!("{title} – {url}"))
+                                    (icon::CHECK, theme::green(), format!("{title} – {url}"))
                                 }
                                 CrawlEvent::Skipped { url, reason } => {
-                                    (icon::MINUS, theme::TEXT_DIM, format!("{url} ({reason})"))
+                                    (icon::MINUS, theme::text_dim(), format!("{url} ({reason})"))
                                 }
                                 CrawlEvent::Failed { url, error } => {
-                                    (icon::WARNING, theme::AMBER, format!("{url} ({error})"))
+                                    (icon::WARNING, theme::amber(), format!("{url} ({error})"))
                                 }
                                 CrawlEvent::Finished { indexed, stopped } => (
                                     icon::FLAG_CHECKERED,
-                                    theme::RUST,
+                                    theme::rust(),
                                     if *stopped {
                                         format!("Angehalten nach {indexed} Seiten")
                                     } else {
@@ -674,14 +685,14 @@ impl Drop for IndexTab {
     }
 }
 
-fn card(ui: &mut egui::Ui, accent: bool, add: impl FnOnce(&mut egui::Ui)) {
+pub(crate) fn card(ui: &mut egui::Ui, accent: bool, add: impl FnOnce(&mut egui::Ui)) {
     let (fill, stroke) = if accent {
         (
-            theme::RUST.gamma_multiply(0.10),
-            theme::RUST_DEEP.gamma_multiply(0.6),
+            theme::rust().gamma_multiply(0.10),
+            theme::rust_deep().gamma_multiply(0.6),
         )
     } else {
-        (theme::CHROME, theme::HAIRLINE)
+        (theme::chrome(), theme::hairline())
     };
     egui::Frame::new()
         .fill(fill)
@@ -694,10 +705,10 @@ fn card(ui: &mut egui::Ui, accent: bool, add: impl FnOnce(&mut egui::Ui)) {
         });
 }
 
-fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+pub(crate) fn accent_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     ui.add(
         egui::Button::new(RichText::new(text).color(Color32::WHITE).strong())
-            .fill(theme::RUST_DEEP)
+            .fill(theme::rust_deep())
             .corner_radius(CornerRadius::same(8))
             .min_size(egui::vec2(0.0, 30.0)),
     )

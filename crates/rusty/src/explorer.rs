@@ -55,7 +55,7 @@ pub struct ExplorerTab {
     /// die Auswahl nicht auf eine andere Datei verschieben.
     selected: Option<PathBuf>,
     filter: String,
-    show_hidden: bool,
+    pub(crate) show_hidden: bool,
     sort_by: SortBy,
     sort_desc: bool,
     history: Vec<PathBuf>,
@@ -239,14 +239,14 @@ impl ExplorerTab {
                     ui.label(RichText::new(self.title()).size(24.0).strong());
                     if let Some(branch) = &self.branch {
                         egui::Frame::new()
-                            .stroke(egui::Stroke::new(1.0, theme::HAIRLINE))
+                            .stroke(egui::Stroke::new(1.0, theme::hairline()))
                             .corner_radius(egui::CornerRadius::same(6))
                             .inner_margin(egui::Margin::symmetric(8, 2))
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(format!("{}  {branch}", icon::GIT_BRANCH))
                                         .small()
-                                        .color(theme::TEXT_DIM),
+                                        .color(theme::text_dim()),
                                 );
                             });
                     }
@@ -316,7 +316,7 @@ impl ExplorerTab {
             egui::Panel::right("explorer-preview")
                 .resizable(true)
                 .default_size(320.0)
-                .frame(egui::Frame::new().fill(theme::SIDEBAR).inner_margin(12.0))
+                .frame(egui::Frame::new().fill(theme::sidebar()).inner_margin(12.0))
                 .show(ui, |ui| self.preview_ui(ui));
         }
 
@@ -327,7 +327,7 @@ impl ExplorerTab {
                     ui.add_space(24.0);
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new("Ordner kann nicht gelesen werden").strong());
-                        ui.label(RichText::new(err).color(theme::TEXT_DIM));
+                        ui.label(RichText::new(err).color(theme::text_dim()));
                     });
                     return;
                 }
@@ -368,14 +368,14 @@ impl ExplorerTab {
                 ui.label(
                     RichText::new(icon::CARET_RIGHT)
                         .small()
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             }
             let is_last = i + 1 == parts.len();
             let text = if is_last {
                 RichText::new(name).strong()
             } else {
-                RichText::new(name).color(theme::TEXT_DIM)
+                RichText::new(name).color(theme::text_dim())
             };
             if ui.add(egui::Button::new(text).frame(false)).clicked() {
                 target = Some(part.clone());
@@ -408,15 +408,20 @@ impl ExplorerTab {
                     header.col(|ui| {
                         let mut text = label.to_owned();
                         if by == Some(self.sort_by) {
-                            text.push_str(if self.sort_desc { " ↓" } else { " ↑" });
+                            text.push(' ');
+                            text.push_str(if self.sort_desc {
+                                icon::ARROW_DOWN
+                            } else {
+                                icon::ARROW_UP
+                            });
                         }
                         let button =
-                            egui::Button::new(RichText::new(text).color(theme::TEXT_DIM).small())
+                            egui::Button::new(RichText::new(text).color(theme::text_dim()).small())
                                 .frame(false);
-                        if ui.add(button).clicked() {
-                            if let Some(by) = by {
-                                resort = Some(by);
-                            }
+                        if ui.add(button).clicked()
+                            && let Some(by) = by
+                        {
+                            resort = Some(by);
                         }
                     });
                 }
@@ -429,7 +434,7 @@ impl ExplorerTab {
                     row.col(|ui| {
                         let (glyph, color) = file_icon(entry);
                         let name = if entry.hidden {
-                            RichText::new(&entry.name).color(theme::TEXT_DIM)
+                            RichText::new(&entry.name).color(theme::text_dim())
                         } else {
                             RichText::new(&entry.name).size(14.0)
                         };
@@ -443,20 +448,22 @@ impl ExplorerTab {
                         } else {
                             format_size(entry.size)
                         };
-                        ui.label(RichText::new(text).color(theme::TEXT_DIM));
+                        ui.label(RichText::new(text).color(theme::text_dim()));
                     });
                     row.col(|ui| {
-                        ui.label(RichText::new(format_time(entry.modified)).color(theme::TEXT_DIM));
+                        ui.label(
+                            RichText::new(format_time(entry.modified)).color(theme::text_dim()),
+                        );
                     });
                     row.col(|ui| {
                         let (text, color) = match entry.git {
-                            Some('M') => ("M", theme::AMBER),
-                            Some('A') => ("A", theme::GREEN),
+                            Some('M') => ("M", theme::amber()),
+                            Some('A') => ("A", theme::green()),
                             Some('D') => ("D", Color32::from_rgb(0xEF, 0x55, 0x50)),
                             Some('?') => ("?", Color32::from_rgb(0x7A, 0x9C, 0xF0)),
-                            Some('R') => ("R", theme::VIOLET),
-                            Some(_) => ("•", theme::AMBER),
-                            None => ("–", theme::TEXT_DIM),
+                            Some('R') => ("R", theme::violet()),
+                            Some(_) => ("•", theme::amber()),
+                            None => ("–", theme::text_dim()),
                         };
                         ui.label(RichText::new(text).monospace().strong().color(color));
                     });
@@ -522,20 +529,19 @@ impl ExplorerTab {
     }
 
     fn poll_preview(&mut self) {
-        if let Some(preview) = &mut self.preview {
-            if let Some(rx) = &preview.pending {
-                if let Ok(text) = rx.try_recv() {
-                    preview.text = Some(text);
-                    preview.pending = None;
-                }
-            }
+        if let Some(preview) = &mut self.preview
+            && let Some(rx) = &preview.pending
+            && let Ok(text) = rx.try_recv()
+        {
+            preview.text = Some(text);
+            preview.pending = None;
         }
     }
 
     fn preview_ui(&mut self, ui: &mut egui::Ui) {
         let Some(preview) = &self.preview else { return };
         let entry = &preview.entry;
-        ui.label(RichText::new("Vorschau").color(theme::TEXT_DIM));
+        ui.label(RichText::new("Vorschau").color(theme::text_dim()));
         ui.add_space(6.0);
         let (glyph, color) = file_icon(entry);
         ui.label(RichText::new(glyph).size(48.0).color(color));
@@ -545,7 +551,7 @@ impl ExplorerTab {
         } else {
             format!(" · {}", format_size(entry.size))
         };
-        ui.label(RichText::new(format!("{}{size}", kind(entry))).color(theme::TEXT_DIM));
+        ui.label(RichText::new(format!("{}{size}", kind(entry))).color(theme::text_dim()));
         ui.add_space(8.0);
         ui.separator();
         ui.label(RichText::new("Informationen").strong());
@@ -553,10 +559,10 @@ impl ExplorerTab {
             .num_columns(2)
             .spacing([16.0, 4.0])
             .show(ui, |ui| {
-                ui.label(RichText::new("Geändert").color(theme::TEXT_DIM));
+                ui.label(RichText::new("Geändert").color(theme::text_dim()));
                 ui.label(format_time(entry.modified));
                 ui.end_row();
-                ui.label(RichText::new("Ort").color(theme::TEXT_DIM));
+                ui.label(RichText::new("Ort").color(theme::text_dim()));
                 ui.add(
                     egui::Label::new(
                         entry
@@ -569,7 +575,7 @@ impl ExplorerTab {
                 );
                 ui.end_row();
                 if let Some(g) = entry.git {
-                    ui.label(RichText::new("Git").color(theme::TEXT_DIM));
+                    ui.label(RichText::new("Git").color(theme::text_dim()));
                     ui.label(git::describe(g));
                     ui.end_row();
                 }
@@ -585,7 +591,7 @@ impl ExplorerTab {
                 ui.add(egui::Label::new(RichText::new(text).monospace()).selectable(true));
             }
             Some(Err(err)) => {
-                ui.label(RichText::new(err).color(theme::TEXT_DIM));
+                ui.label(RichText::new(err).color(theme::text_dim()));
             }
         });
     }
@@ -736,24 +742,24 @@ fn kind(entry: &Entry) -> String {
 
 fn file_icon(entry: &Entry) -> (&'static str, Color32) {
     if entry.is_dir {
-        return (icon::FOLDER_SIMPLE, theme::RUST);
+        return (icon::FOLDER_SIMPLE, theme::rust());
     }
     let blue = Color32::from_rgb(0x7A, 0x9C, 0xF0);
     match extension(&entry.name).as_str() {
-        "rs" => (icon::GEAR_SIX, theme::RUST),
-        "toml" | "json" | "yaml" | "yml" | "lock" => (icon::FILE_CODE, theme::RUST_DEEP),
+        "rs" => (icon::GEAR_SIX, theme::rust()),
+        "toml" | "json" | "yaml" | "yml" | "lock" => (icon::FILE_CODE, theme::rust_deep()),
         "md" | "txt" => (icon::FILE_TEXT, blue),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "svg" => {
-            (icon::FILE_IMAGE, theme::VIOLET)
+            (icon::FILE_IMAGE, theme::violet())
         }
-        "zip" | "7z" | "rar" | "tar" | "gz" | "zst" | "iso" => (icon::FILE_ZIP, theme::AMBER),
-        "mp3" | "wav" | "flac" | "m4a" => (icon::MUSIC_NOTE, theme::GREEN),
-        "mp4" | "mov" | "mkv" => (icon::FILM_STRIP, theme::GREEN),
+        "zip" | "7z" | "rar" | "tar" | "gz" | "zst" | "iso" => (icon::FILE_ZIP, theme::amber()),
+        "mp3" | "wav" | "flac" | "m4a" => (icon::MUSIC_NOTE, theme::green()),
+        "mp4" | "mov" | "mkv" => (icon::FILM_STRIP, theme::green()),
         "pdf" => (icon::FILE_PDF, Color32::from_rgb(0xEF, 0x55, 0x50)),
         "js" | "ts" | "py" | "java" | "c" | "cpp" | "h" | "html" | "css" | "sh" => {
             (icon::FILE_CODE, blue)
         }
-        _ => (icon::FILE, theme::TEXT_DIM),
+        _ => (icon::FILE, theme::text_dim()),
     }
 }
 

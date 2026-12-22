@@ -6290,6 +6290,8 @@ dependencies = [
  "open",
  "rustls",
  "rusty-search",
+ "serde",
+ "serde_json",
  "servo",
  "url",
 ]
