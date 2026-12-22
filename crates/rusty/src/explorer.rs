@@ -68,6 +68,10 @@ pub struct ExplorerTab {
     history: Vec<PathBuf>,
     future: Vec<PathBuf>,
     preview: Option<Preview>,
+    /// Zähler der Vorschau-Aufträge dieses Tabs; nur der neueste wird
+    /// fertig gelesen. Pro Tab, damit eine Vorschau in einem anderen Tab
+    /// diese nicht abbricht.
+    preview_generation: std::sync::Arc<AtomicU64>,
     /// Eintrag, der gerade umbenannt wird, mit dem bisher getippten Namen.
     renaming: Option<Renaming>,
     /// Laufende Dateioperation im Hintergrund.
@@ -86,10 +90,14 @@ pub struct ExplorerTab {
 }
 
 /// Miniaturen für das Raster: im Hintergrund erzeugt, im Speicher gemerkt.
+/// Schlüssel einer Miniatur: Pfad und Änderungszeit. Ein ersetztes Bild
+/// bekommt so eine neue Miniatur statt der alten.
+type ThumbKey = (PathBuf, Option<SystemTime>);
+
 struct Thumbnails {
-    textures: std::collections::HashMap<PathBuf, Option<egui::TextureHandle>>,
-    requests: Option<mpsc::Sender<PathBuf>>,
-    results: Option<Receiver<(PathBuf, Option<egui::ColorImage>)>>,
+    textures: std::collections::HashMap<ThumbKey, Option<egui::TextureHandle>>,
+    requests: Option<mpsc::Sender<ThumbKey>>,
+    results: Option<Receiver<(ThumbKey, Option<egui::ColorImage>)>>,
 }
 
 /// Kantenlänge einer Miniatur in Pixeln.
@@ -107,24 +115,25 @@ impl Thumbnails {
     }
 
     /// Miniatur für `path`, falls fertig; sonst wird sie angefordert.
-    fn get(&mut self, ctx: &egui::Context, path: &Path) -> Option<egui::TextureHandle> {
+    fn get(&mut self, ctx: &egui::Context, entry: &Entry) -> Option<egui::TextureHandle> {
         self.poll(ctx);
-        if let Some(t) = self.textures.get(path) {
+        let key = (entry.path.clone(), entry.modified);
+        if let Some(t) = self.textures.get(&key) {
             return t.clone();
         }
         if self.textures.len() >= THUMB_LIMIT {
             self.textures.clear();
         }
         // Platzhalter, damit nicht jedes Bild erneut anfragt.
-        self.textures.insert(path.to_path_buf(), None);
+        self.textures.insert(key.clone(), None);
         let tx = self.requests.get_or_insert_with(|| {
-            let (tx, rx) = mpsc::channel::<PathBuf>();
+            let (tx, rx) = mpsc::channel::<ThumbKey>();
             let (done_tx, done_rx) = mpsc::channel();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                for path in rx {
-                    let image = thumbnail(&path);
-                    if done_tx.send((path, image)).is_err() {
+                for key in rx {
+                    let image = thumbnail(&key.0);
+                    if done_tx.send((key, image)).is_err() {
                         break;
                     }
                     ctx.request_repaint();
@@ -133,21 +142,26 @@ impl Thumbnails {
             self.results = Some(done_rx);
             tx
         });
-        let _ = tx.send(path.to_path_buf());
+        let _ = tx.send(key);
         None
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.results else { return };
-        for (path, image) in rx.try_iter() {
-            let texture = image.map(|img| {
+        for (key, image) in rx.try_iter() {
+            // Nur angefragte Miniaturen übernehmen: Wurde der Speicher
+            // inzwischen geleert, fällt ein spätes Ergebnis weg, statt die
+            // Grenze zu umgehen.
+            let Some(slot) = self.textures.get_mut(&key) else {
+                continue;
+            };
+            *slot = image.map(|img| {
                 ctx.load_texture(
-                    format!("thumb:{}", path.display()),
+                    format!("thumb:{}", key.0.display()),
                     img,
                     egui::TextureOptions::LINEAR,
                 )
             });
-            self.textures.insert(path, texture);
         }
     }
 }
@@ -155,7 +169,9 @@ impl Thumbnails {
 /// Kleines Vorschaubild; `None` bei Fehlern oder zu großen Bildern.
 fn thumbnail(path: &Path) -> Option<egui::ColorImage> {
     let meta = std::fs::metadata(path).ok()?;
-    if meta.len() > PREVIEW_IMAGE_LIMIT {
+    // Nur normale Dateien: Eine Pipe namens „bild.png“ würde beim Lesen
+    // den Thread und damit alle weiteren Miniaturen blockieren.
+    if !meta.is_file() || meta.len() > PREVIEW_IMAGE_LIMIT {
         return None;
     }
     let reader = image::ImageReader::open(path)
@@ -215,8 +231,6 @@ enum PreviewData {
     Image(egui::ColorImage, [u32; 2]),
 }
 
-/// Zähler der Vorschau-Aufträge; nur der neueste wird fertig gelesen.
-static PREVIEW_GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Längste Kante eines Vorschaubilds in Pixeln.
 const PREVIEW_PX: u32 = 1024;
 /// Bilder mit mehr Pixeln werden nicht dekodiert (etwa 50 Megapixel).
@@ -243,6 +257,7 @@ impl ExplorerTab {
             history: Vec::new(),
             future: Vec::new(),
             preview: None,
+            preview_generation: std::sync::Arc::new(AtomicU64::new(0)),
             renaming: None,
             op: None,
             pending_select: None,
@@ -1118,7 +1133,7 @@ impl ExplorerTab {
                                 egui::vec2(72.0, 64.0),
                             );
                             let thumb = (!entry.is_dir && is_image(&entry.path))
-                                .then(|| self.thumbs.get(&ctx, &entry.path))
+                                .then(|| self.thumbs.get(&ctx, entry))
                                 .flatten();
                             let entry = &self.entries[index];
                             let painter = ui.painter();
@@ -1305,9 +1320,10 @@ impl ExplorerTab {
         let path = entry.path.clone();
         // Jede neue Vorschau macht ältere überflüssig: Ihre Threads brechen
         // vor dem teuren Dekodieren ab, statt Speicher zu belegen.
-        let generation = PREVIEW_GENERATION.fetch_add(1, AtomicOrdering::Relaxed) + 1;
+        let counter = self.preview_generation.clone();
+        let generation = counter.fetch_add(1, AtomicOrdering::Relaxed) + 1;
         std::thread::spawn(move || {
-            let wanted = || PREVIEW_GENERATION.load(AtomicOrdering::Relaxed) == generation;
+            let wanted = || counter.load(AtomicOrdering::Relaxed) == generation;
             if wanted() {
                 let _ = tx.send(read_preview(&path, &wanted));
             }
@@ -1323,8 +1339,15 @@ impl ExplorerTab {
     fn poll_preview(&mut self, ctx: &egui::Context) {
         if let Some(preview) = &mut self.preview
             && let Some(rx) = &preview.pending
-            && let Ok(data) = rx.try_recv()
         {
+            let data = match rx.try_recv() {
+                Ok(data) => data,
+                Err(mpsc::TryRecvError::Empty) => return,
+                // Thread ohne Ergebnis beendet: nicht endlos laden.
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err("Vorschau nicht verfügbar".to_owned())
+                }
+            };
             if let Ok(PreviewData::Image(image, _)) = &data {
                 preview.texture = Some(ctx.load_texture(
                     format!("preview:{}", preview.entry.path.display()),

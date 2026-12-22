@@ -128,6 +128,9 @@ impl VisitIndexer {
                 };
                 let (url, job_round) = match job {
                     VisitJob::Remove(urls) => {
+                        // Gelöschte Seiten dürfen beim nächsten Besuch
+                        // gleich wieder aufgenommen werden.
+                        recent.retain(|k, _| !urls.contains(k));
                         to_remove.extend(urls);
                         flush(&mut to_remove);
                         continue;
@@ -153,6 +156,12 @@ impl VisitIndexer {
                     recent.retain(|_, t| t.elapsed() < std::time::Duration::from_secs(3600));
                 }
                 if rusty_search::crawler::is_private_url(&url) {
+                    continue;
+                }
+                // Schon im Index (z. B. bewusst gecrawlt): nicht als
+                // „aus dem Verlauf“ vermerken, sonst nähme „Verlauf
+                // löschen“ sie mit.
+                if index.contains(url.as_str()) {
                     continue;
                 }
                 let config = CrawlConfig {

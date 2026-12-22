@@ -35,6 +35,10 @@ pub struct Visit {
 pub struct History {
     /// Neueste zuerst.
     pub visits: Vec<Visit>,
+    /// Indexierte Adressen von Einträgen, die über [`LIMIT`] hinaus
+    /// weggefallen sind; die App nimmt sie aus dem Suchindex.
+    #[serde(skip)]
+    pub evicted: Vec<String>,
 }
 
 pub fn now() -> u64 {
@@ -87,7 +91,10 @@ impl History {
                     indexed: None,
                 },
             );
-            self.visits.truncate(LIMIT);
+            if self.visits.len() > LIMIT {
+                self.evicted
+                    .extend(self.visits.drain(LIMIT..).filter_map(|v| v.indexed));
+            }
         }
         true
     }

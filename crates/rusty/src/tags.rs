@@ -109,17 +109,28 @@ pub fn status(path: &Path, ctx: &eframe::egui::Context) -> (bool, bool) {
     if stale {
         let (exists, is_dir) = entry.map_or((true, false), |(e, d, _, _)| (e, d));
         cache.insert(path.to_path_buf(), (exists, is_dir, Instant::now(), true));
-        let path = path.to_path_buf();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let meta = std::fs::metadata(&path);
-            let result = (meta.is_ok(), meta.is_ok_and(|m| m.is_dir()));
-            let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cache) = guard.as_mut() {
-                cache.insert(path, (result.0, result.1, Instant::now(), false));
-            }
-            ctx.request_repaint();
+        // Ein Arbeits-Thread mit Warteschlange statt eines Threads pro
+        // Pfad: Bei Tausenden getaggten Pfaden könnte spawn sonst scheitern.
+        static WORKER: Mutex<Option<std::sync::mpsc::Sender<(PathBuf, eframe::egui::Context)>>> =
+            Mutex::new(None);
+        let mut worker = WORKER.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = worker.get_or_insert_with(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<(PathBuf, eframe::egui::Context)>();
+            std::thread::spawn(move || {
+                for (path, ctx) in rx {
+                    let meta = std::fs::metadata(&path);
+                    let result = (meta.is_ok(), meta.is_ok_and(|m| m.is_dir()));
+                    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(cache) = guard.as_mut() {
+                        cache.insert(path, (result.0, result.1, Instant::now(), false));
+                    }
+                    drop(guard);
+                    ctx.request_repaint();
+                }
+            });
+            tx
         });
+        let _ = tx.send((path.to_path_buf(), ctx.clone()));
     }
     entry.map_or((true, false), |(e, d, _, _)| (e, d))
 }
