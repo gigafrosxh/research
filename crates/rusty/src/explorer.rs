@@ -233,6 +233,13 @@ struct Preview {
     pending: Option<Receiver<Result<PreviewData, String>>>,
     /// Textur eines Bildes, sobald es auf der Grafikkarte liegt.
     texture: Option<egui::TextureHandle>,
+    /// Gefärbter Quelltext, zusammen mit der Textfarbe, für die er gebaut
+    /// wurde (wechselt das Design, wird neu gefärbt).
+    code: Option<(egui::Color32, egui::text::LayoutJob)>,
+    /// Markdown-Blöcke, falls die Datei Markdown ist.
+    markdown: Option<Vec<crate::highlight::Block>>,
+    /// Markdown als Quelltext statt formatiert zeigen.
+    raw: bool,
 }
 
 /// Gelesener Inhalt für die Vorschau.
@@ -1573,6 +1580,9 @@ impl ExplorerTab {
                 )))),
                 pending: None,
                 texture: None,
+                code: None,
+                markdown: None,
+                raw: false,
                 entry,
             });
             return;
@@ -1596,6 +1606,9 @@ impl ExplorerTab {
             text: None,
             pending: Some(rx),
             texture: None,
+            code: None,
+            markdown: None,
+            raw: false,
         });
     }
 
@@ -1623,12 +1636,29 @@ impl ExplorerTab {
                     egui::TextureOptions::LINEAR,
                 ));
             }
+            if let Ok(PreviewData::Text(text)) = &data
+                && crate::highlight::is_markdown(&preview.entry.path)
+            {
+                preview.markdown = Some(crate::highlight::markdown_blocks(text));
+            }
             preview.text = Some(data);
             preview.pending = None;
         }
     }
 
     fn preview_ui(&mut self, ui: &mut egui::Ui) {
+        // Färben nur einmal, nicht in jedem Bild.
+        if let Some(preview) = &mut self.preview
+            && let Some(Ok(PreviewData::Text(text))) = &preview.text
+            && preview
+                .code
+                .as_ref()
+                .is_none_or(|(c, _)| *c != theme::text())
+        {
+            let lang = crate::highlight::lang_for(&preview.entry.path);
+            let job = crate::highlight::code_job(text, lang, 12.0);
+            preview.code = Some((theme::text(), job));
+        }
         let Some(preview) = &self.preview else { return };
         let entry = &preview.entry;
         ui.label(RichText::new("Vorschau").color(theme::text_dim()));
@@ -1688,22 +1718,57 @@ impl ExplorerTab {
                     ui.label(git::describe(g));
                     ui.end_row();
                 }
+                if let Some(lang) = crate::highlight::lang_for(&entry.path)
+                    && matches!(preview.text, Some(Ok(PreviewData::Text(_))))
+                {
+                    ui.label(RichText::new("Sprache").color(theme::text_dim()));
+                    ui.label(lang.name);
+                    ui.end_row();
+                }
             });
+        let mut toggle_raw = false;
+        if preview.markdown.is_some() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Markdown").color(theme::text_dim()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if preview.raw {
+                        "Formatiert"
+                    } else {
+                        "Quelltext"
+                    };
+                    toggle_raw = ui.small_button(label).clicked();
+                });
+            });
+        }
         ui.separator();
+        // Markdown bricht in der Panelbreite um, Quelltext scrollt seitlich.
+        let wrap_width = ui.available_width();
         egui::ScrollArea::both().show(ui, |ui| match &preview.text {
             None => {
                 ui.spinner();
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(50));
             }
-            Some(Ok(PreviewData::Text(text))) => {
-                ui.add(egui::Label::new(RichText::new(text).monospace()).selectable(true));
-            }
+            Some(Ok(PreviewData::Text(text))) => match (&preview.markdown, &preview.code) {
+                (Some(blocks), _) if !preview.raw => {
+                    ui.set_max_width(wrap_width);
+                    crate::highlight::markdown_ui(ui, blocks);
+                }
+                (_, Some((_, job))) => {
+                    ui.add(egui::Label::new(job.clone()).selectable(true).extend());
+                }
+                _ => {
+                    ui.add(egui::Label::new(RichText::new(text).monospace()).selectable(true));
+                }
+            },
             Some(Ok(PreviewData::Image(..))) => {}
             Some(Err(err)) => {
                 ui.label(RichText::new(err).color(theme::text_dim()));
             }
         });
+        if toggle_raw && let Some(preview) = &mut self.preview {
+            preview.raw = !preview.raw;
+        }
     }
 }
 
