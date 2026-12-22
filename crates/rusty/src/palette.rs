@@ -22,6 +22,7 @@ pub enum Command {
     TogglePin,
     Settings,
     History,
+    Bookmarks,
     Index,
     Bookmark,
     Sidebar,
@@ -104,6 +105,12 @@ fn commands() -> Vec<Item> {
             Command::History,
         ),
         c(icon::DATABASE, "Suchindex", "", Command::Index),
+        c(
+            icon::BOOKMARKS_SIMPLE,
+            "Lesezeichen verwalten, importieren, exportieren",
+            "⌥⌘B",
+            Command::Bookmarks,
+        ),
         c(
             icon::STAR,
             "Lesezeichen setzen oder entfernen",
