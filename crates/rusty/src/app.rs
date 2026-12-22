@@ -10,11 +10,12 @@ use eframe::egui::{self, Color32, CornerRadius, RichText, Stroke};
 use egui_phosphor::regular as icon;
 
 use crate::explorer::{self, ExplorerTab};
-use crate::search::{IndexTab, SearchAction, SearchService, SearchTab};
+use crate::history::{self, History, Source, Suggestion};
+use crate::search::{IndexTab, SearchAction, SearchService, SearchTab, VisitIndexer};
 use crate::settings::{Settings, Startup};
 use crate::settings_page::{self, SettingsAction};
-use crate::theme;
 use crate::web::{self, Engine, WebTab};
+use crate::{tags, theme};
 
 /// Was ein Tab zeigt.
 enum TabKind {
@@ -30,6 +31,10 @@ enum TabKind {
     Index(Box<IndexTab>),
     /// Einstellungen.
     Settings,
+    /// Browserverlauf.
+    History(String),
+    /// Alle Dateien und Ordner mit einem Tag.
+    Tagged(String),
 }
 
 struct Tab {
@@ -45,6 +50,8 @@ impl Tab {
             TabKind::Search(s) => format!("{} – Suche", s.query),
             TabKind::Index(_) => "Suchindex".to_owned(),
             TabKind::Settings => "Einstellungen".to_owned(),
+            TabKind::History(_) => "Verlauf".to_owned(),
+            TabKind::Tagged(tag) => format!("Tag: {tag}"),
         }
     }
 
@@ -56,6 +63,8 @@ impl Tab {
             TabKind::Search(_) => (icon::MAGNIFYING_GLASS, theme::rust()),
             TabKind::Index(_) => (icon::DATABASE, theme::rust()),
             TabKind::Settings => (icon::SLIDERS_HORIZONTAL, theme::rust()),
+            TabKind::History(_) => (icon::CLOCK_COUNTER_CLOCKWISE, theme::rust()),
+            TabKind::Tagged(tag) => (icon::TAG, tags::color(tag)),
         }
     }
 
@@ -80,6 +89,8 @@ impl Tab {
             TabKind::Search(s) => s.query.clone(),
             TabKind::Index(_) => INDEX_ADDRESS.to_owned(),
             TabKind::Settings => SETTINGS_ADDRESS.to_owned(),
+            TabKind::History(_) => HISTORY_ADDRESS.to_owned(),
+            TabKind::Tagged(tag) => format!("{TAG_PREFIX}{tag}"),
         }
     }
 }
@@ -90,10 +101,19 @@ const INDEX_ADDRESS: &str = "rusty:index";
 const SETTINGS_ADDRESS: &str = "rusty:settings";
 /// Interne Adresse einer Suche in der gespeicherten Sitzung.
 const SEARCH_PREFIX: &str = "rusty:search?q=";
+/// Interne Adresse einer Tag-Übersicht, gefolgt vom Namen des Tags.
+const TAG_PREFIX: &str = "rusty:tag/";
+/// Interne Adresse des Verlaufs.
+const HISTORY_ADDRESS: &str = "rusty:history";
+/// Höchstzahl Vorschläge unter der Adressleiste.
+const SUGGESTIONS: usize = 8;
 
 /// Aktionen, die nach dem Zeichnen ausgeführt werden.
 enum Action {
     OpenIndex,
+    OpenHistory,
+    RemoveVisit(String),
+    ClearVisits,
     OpenSettings,
     ToggleBookmark,
     Settings(SettingsAction),
@@ -141,6 +161,20 @@ pub struct RustyApp {
     session_checked: std::time::Instant,
     /// Startzeitpunkt des Programms; wird nach dem ersten Bild geleert.
     started: Option<std::time::Instant>,
+    history: History,
+    history_path: Option<PathBuf>,
+    history_dirty: bool,
+    /// Nimmt besuchte Seiten in den Suchindex auf; startet beim ersten Besuch.
+    visit_indexer: Option<VisitIndexer>,
+    /// Vorschläge für die aktuelle Eingabe (Eingabe, Liste).
+    suggestions: (String, Vec<Suggestion>),
+    /// Markierter Vorschlag (Pfeiltasten).
+    suggestion_index: Option<usize>,
+    /// Maus war im letzten Bild über der Vorschlagsliste: Liste offen
+    /// lassen, auch wenn das Feld beim Klicken den Fokus verliert.
+    suggestions_hovered: bool,
+    /// Seit dem Fokussieren wurde in der Adressleiste getippt.
+    address_typed: bool,
 }
 
 /// Wie oft die Sitzung höchstens gesichert wird.
@@ -209,6 +243,17 @@ impl RustyApp {
             actions: Vec::new(),
             session_checked: std::time::Instant::now(),
             started: Some(started),
+            history: History::default_path()
+                .as_deref()
+                .map(History::load)
+                .unwrap_or_default(),
+            history_path: History::default_path(),
+            history_dirty: false,
+            visit_indexer: None,
+            suggestions: (String::new(), Vec::new()),
+            suggestion_index: None,
+            suggestions_hovered: false,
+            address_typed: false,
         };
         for (i, target) in targets.into_iter().enumerate() {
             if i > 0 {
@@ -257,6 +302,84 @@ impl RustyApp {
         }
     }
 
+    fn save_history(&mut self) {
+        if !self.history_dirty {
+            return;
+        }
+        let Some(path) = &self.history_path else {
+            return;
+        };
+        // Nur bei Erfolg als gespeichert merken, sonst beim nächsten
+        // Durchlauf erneut versuchen.
+        match self.history.save(path) {
+            Ok(()) => self.history_dirty = false,
+            Err(err) => eprintln!("Rusty: Verlauf nicht gespeichert: {err}"),
+        }
+    }
+
+    /// Schreibt neue Seitenbesuche der Web-Tabs in den Verlauf.
+    fn record_visits(&mut self) {
+        let now = history::now();
+        let mut new_visits = Vec::new();
+        for tab in &mut self.tabs {
+            let TabKind::Web(w) = &mut tab.kind else {
+                continue;
+            };
+            if w.state.loading.get() && w.recorded.is_some() {
+                continue;
+            }
+            let url = w.url().to_string();
+            let title = w.state.title.borrow().clone().unwrap_or_default();
+            match &w.recorded {
+                Some((u, t)) if *u == url && *t == title => {}
+                Some((u, _)) if *u == url => {
+                    self.history_dirty |= self.history.set_title(&url, &title);
+                    w.recorded = Some((url, title));
+                }
+                _ => {
+                    let recorded = self.history.record(&url, &title, now);
+                    self.history_dirty |= recorded;
+                    if recorded && self.settings.index_visits {
+                        new_visits.push(url.clone());
+                    }
+                    w.recorded = Some((url, title));
+                }
+            }
+        }
+        if !new_visits.is_empty() {
+            if self.visit_indexer.is_none() {
+                self.visit_indexer = VisitIndexer::new(&self.search);
+            }
+            if let Some(indexer) = &self.visit_indexer {
+                for url in &new_visits {
+                    indexer.submit(url);
+                }
+            }
+        }
+    }
+
+    /// Wechselt zum Verlauf oder öffnet ihn in einem neuen Tab.
+    fn open_history(&mut self) {
+        if let Some(i) = self
+            .tabs
+            .iter()
+            .position(|t| matches!(t.kind, TabKind::History(_)))
+        {
+            self.select(i);
+            return;
+        }
+        if matches!(self.tabs[self.active].kind, TabKind::Start) {
+            self.tabs[self.active].kind = TabKind::History(String::new());
+            self.address = HISTORY_ADDRESS.to_owned();
+            return;
+        }
+        self.tabs.push(Tab {
+            kind: TabKind::History(String::new()),
+        });
+        let last = self.tabs.len() - 1;
+        self.select(last);
+    }
+
     /// Sichert die Sitzung, wenn sich Tabs geändert haben oder das letzte
     /// Speichern fehlschlug, höchstens alle [`SESSION_SAVE_INTERVAL`].
     fn autosave_session(&mut self) {
@@ -264,6 +387,7 @@ impl RustyApp {
             return;
         }
         self.session_checked = std::time::Instant::now();
+        self.save_history();
         let session: Vec<String> = self.tabs.iter().map(Tab::session_address).collect();
         let current = Some((session, self.active));
         if current != self.session_saved {
@@ -315,6 +439,20 @@ impl RustyApp {
         }
         if input == SETTINGS_ADDRESS || input == "rusty://settings" {
             self.open_settings();
+            return;
+        }
+        if input == HISTORY_ADDRESS || input == "rusty://history" {
+            self.open_history();
+            return;
+        }
+        if let Some(tag) = input.strip_prefix(TAG_PREFIX) {
+            if let Some((name, _)) = tags::all().into_iter().find(|(n, _)| *n == tag) {
+                if let TabKind::Web(w) = &self.tabs[self.active].kind {
+                    w.set_active(false);
+                }
+                self.tabs[self.active].kind = TabKind::Tagged(name.to_owned());
+                self.address = self.tabs[self.active].address();
+            }
             return;
         }
         // Lokale Pfade öffnen den Datei-Explorer.
@@ -492,6 +630,16 @@ impl RustyApp {
         for action in std::mem::take(&mut self.actions) {
             match action {
                 Action::OpenIndex => self.open_index(),
+                Action::OpenHistory => self.open_history(),
+                Action::RemoveVisit(url) => {
+                    self.history.remove(&url);
+                    self.history_dirty = true;
+                }
+                Action::ClearVisits => {
+                    self.history.clear();
+                    self.history_dirty = true;
+                    self.save_history();
+                }
                 Action::OpenSettings => self.open_settings(),
                 Action::ToggleBookmark => self.toggle_bookmark(),
                 Action::Settings(a) => self.settings_action(a),
@@ -594,6 +742,9 @@ impl RustyApp {
             if i.consume_key(cmd, egui::Key::Comma) {
                 self.actions.push(Action::OpenSettings);
             }
+            if i.consume_key(cmd, egui::Key::Y) {
+                self.actions.push(Action::OpenHistory);
+            }
             if i.consume_key(cmd, egui::Key::D) {
                 self.actions.push(Action::ToggleBookmark);
             }
@@ -668,6 +819,10 @@ impl RustyApp {
                 if sidebar_item(ui, icon::DATABASE, "Suchindex", on_index) {
                     self.actions.push(Action::OpenIndex);
                 }
+                let on_history = matches!(self.tabs[self.active].kind, TabKind::History(_));
+                if sidebar_item(ui, icon::CLOCK_COUNTER_CLOCKWISE, "Verlauf", on_history) {
+                    self.actions.push(Action::OpenHistory);
+                }
                 if !self.settings.history.is_empty() {
                     ui.add_space(12.0);
                     section(ui, "Letzte Suchen");
@@ -691,13 +846,13 @@ impl RustyApp {
                 }
                 ui.add_space(12.0);
                 section(ui, "Tags");
-                for (color, name) in [
-                    (Color32::from_rgb(0xEF, 0x55, 0x50), "Wichtig"),
-                    (theme::amber(), "Arbeit"),
-                    (theme::green(), "Privat"),
-                    (theme::violet(), "Design"),
-                ] {
-                    tag_item(ui, color, name);
+                for (name, color) in tags::all() {
+                    let selected =
+                        matches!(&self.tabs[self.active].kind, TabKind::Tagged(t) if t == name);
+                    if tag_item(ui, color, name, selected) {
+                        self.actions
+                            .push(Action::Navigate(format!("{TAG_PREFIX}{name}")));
+                    }
                 }
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -924,21 +1079,68 @@ impl RustyApp {
         };
         ui.label(RichText::new(glyph).color(color));
 
+        // Pfeiltasten und Escape steuern die Vorschlagsliste, bevor das
+        // Textfeld sie sieht.
+        let list_open = self.address_typed && !self.suggestions.1.is_empty();
+        if self.address_editing && list_open {
+            let count = self.suggestions.1.len();
+            ui.input_mut(|i| {
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                    self.suggestion_index =
+                        Some(self.suggestion_index.map_or(0, |n| (n + 1).min(count - 1)));
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                    self.suggestion_index = self.suggestion_index.and_then(|n| n.checked_sub(1));
+                }
+                if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+                    self.address_typed = false;
+                    self.suggestion_index = None;
+                }
+            });
+        }
+
         let edit = egui::TextEdit::singleline(&mut self.address)
             .hint_text("Suchen, Adresse oder Ordner eingeben")
             .desired_width(ui.available_width() - 34.0)
             .frame(egui::Frame::NONE)
             .font(egui::FontId::proportional(13.5));
-        let response = ui.add(edit);
+        let mut output = edit.show(ui);
+        let response = output.response.clone();
         if self.address_focus {
             response.request_focus();
             self.address_focus = false;
         }
+        // Wie in jedem Browser: Beim Fokussieren ist alles markiert, damit
+        // man sofort Neues tippen kann.
+        if response.gained_focus() || (response.has_focus() && !self.address_editing) {
+            let len = self.address.chars().count();
+            output
+                .state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(len),
+                )));
+            output.state.store(ui.ctx(), response.id);
+        }
+        if response.changed() {
+            self.address_typed = true;
+            self.suggestion_index = None;
+        }
         self.address_editing = response.has_focus();
         if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-            self.actions.push(Action::Navigate(self.address.clone()));
+            let picked = self
+                .suggestion_index
+                .and_then(|i| self.suggestions.1.get(i))
+                .cloned();
+            match picked {
+                Some(s) => self.pick_suggestion(s),
+                None => self.actions.push(Action::Navigate(self.address.clone())),
+            }
             self.address_editing = false;
+            self.address_typed = false;
         }
+        self.suggestions_ui(ui, rect, response.has_focus());
         let reload = if loading {
             icon::X
         } else {
@@ -946,6 +1148,144 @@ impl RustyApp {
         };
         if icon_button(ui, reload, true, "Neu laden (⌘R)") {
             self.actions.push(Action::Reload);
+        }
+    }
+
+    fn pick_suggestion(&mut self, s: Suggestion) {
+        self.address = s.target.clone();
+        self.actions.push(match s.source {
+            Source::Search => Action::Search(s.target),
+            _ => Action::Navigate(s.target),
+        });
+        self.address_typed = false;
+        self.suggestion_index = None;
+    }
+
+    /// Liste mit Vorschlägen unter der Adressleiste.
+    fn suggestions_ui(&mut self, ui: &mut egui::Ui, field: egui::Rect, focused: bool) {
+        let open = (focused || self.suggestions_hovered)
+            && self.address_typed
+            && !self.address.trim().is_empty();
+        if !open {
+            self.suggestions_hovered = false;
+            if !focused {
+                self.address_typed = false;
+            }
+            return;
+        }
+        if self.suggestions.0 != self.address {
+            self.suggestions = (
+                self.address.clone(),
+                history::suggest(
+                    &self.address,
+                    &self.settings.bookmarks,
+                    &self.history,
+                    history::now(),
+                    SUGGESTIONS,
+                ),
+            );
+        }
+        let mut picked = None;
+        let area = egui::Area::new(ui.scope_id().with("address-suggestions"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(field.left_bottom() + egui::vec2(0.0, 4.0))
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(theme::chrome())
+                    .stroke(Stroke::new(1.0, theme::hairline()))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(6.0)
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 6],
+                        blur: 18,
+                        spread: 0,
+                        color: Color32::from_black_alpha(90),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(field.width() - 12.0);
+                        for (i, s) in self.suggestions.1.iter().enumerate() {
+                            let (rect, response) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 34.0),
+                                egui::Sense::click(),
+                            );
+                            let selected = self.suggestion_index == Some(i);
+                            if selected || response.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    CornerRadius::same(7),
+                                    theme::rust().gamma_multiply(0.20),
+                                );
+                            }
+                            let (glyph, label) = match s.source {
+                                Source::Search => (icon::MAGNIFYING_GLASS, "Suchen"),
+                                Source::Bookmark => (icon::STAR, "Lesezeichen"),
+                                Source::History => (icon::CLOCK_COUNTER_CLOCKWISE, "Verlauf"),
+                            };
+                            let painter = ui.painter();
+                            painter.text(
+                                rect.left_center() + egui::vec2(10.0, 0.0),
+                                egui::Align2::LEFT_CENTER,
+                                glyph,
+                                egui::FontId::proportional(15.0),
+                                theme::rust(),
+                            );
+                            let title = match s.source {
+                                Source::Search => format!("„{}“ mit Rusty suchen", s.title),
+                                _ => s.title.clone(),
+                            };
+                            let width = rect.width() - 150.0;
+                            let mut job = egui::text::LayoutJob::simple_singleline(
+                                title,
+                                egui::FontId::proportional(13.5),
+                                theme::text(),
+                            );
+                            job.wrap = egui::text::TextWrapping::truncate_at_width(width * 0.55);
+                            let title_galley = painter.layout_job(job);
+                            let title_w = title_galley.size().x;
+                            painter.galley(
+                                egui::pos2(
+                                    rect.left() + 34.0,
+                                    rect.center().y - title_galley.size().y / 2.0,
+                                ),
+                                title_galley,
+                                theme::text(),
+                            );
+                            if s.source != Source::Search {
+                                let mut job = egui::text::LayoutJob::simple_singleline(
+                                    format!("  –  {}", s.target),
+                                    egui::FontId::proportional(12.5),
+                                    theme::text_dim(),
+                                );
+                                job.wrap = egui::text::TextWrapping::truncate_at_width(
+                                    (width - title_w).max(40.0),
+                                );
+                                let galley = painter.layout_job(job);
+                                painter.galley(
+                                    egui::pos2(
+                                        rect.left() + 34.0 + title_w,
+                                        rect.center().y - galley.size().y / 2.0,
+                                    ),
+                                    galley,
+                                    theme::text_dim(),
+                                );
+                            }
+                            painter.text(
+                                rect.right_center() - egui::vec2(10.0, 0.0),
+                                egui::Align2::RIGHT_CENTER,
+                                label,
+                                egui::FontId::proportional(11.5),
+                                theme::text_dim(),
+                            );
+                            if response.clicked() {
+                                picked = Some(s.clone());
+                            }
+                        }
+                    });
+            });
+        self.suggestions_hovered = area.response.contains_pointer();
+        if let Some(s) = picked {
+            self.pick_suggestion(s);
+            self.suggestions_hovered = false;
         }
     }
 
@@ -965,7 +1305,10 @@ impl RustyApp {
                         TabKind::Web(_) => "Fertig".to_owned(),
                         TabKind::Search(s) => s.status_text(),
                         TabKind::Index(i) => i.status_text(&self.search),
-                        TabKind::Start | TabKind::Settings => String::new(),
+                        TabKind::History(_) => {
+                            format!("{} Seiten im Verlauf", self.history.visits.len())
+                        }
+                        TabKind::Start | TabKind::Settings | TabKind::Tagged(_) => String::new(),
                     };
                     ui.label(RichText::new(text).small().color(theme::text_dim()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -999,6 +1342,16 @@ impl RustyApp {
                     None => {}
                 },
                 TabKind::Index(i) => i.show(ui, search),
+                TabKind::Tagged(tag) => {
+                    if let Some(a) = tagged_page(ui, tag) {
+                        actions.push(a);
+                    }
+                }
+                TabKind::History(filter) => {
+                    if let Some(a) = history_page(ui, &self.history, filter) {
+                        actions.push(a);
+                    }
+                }
                 TabKind::Settings => {
                     let path = self.settings_path.as_deref();
                     if let Some(a) = settings_page::show(ui, &mut self.settings, path) {
@@ -1038,6 +1391,7 @@ impl eframe::App for RustyApp {
         self.status_bar(ui);
         self.content(ui);
         self.run_actions(&ctx);
+        self.record_visits();
         self.autosave_session();
 
         // Mit RUSTY_TIMING=1 meldet Rusty, wie lange der Start gedauert hat.
@@ -1063,6 +1417,7 @@ impl eframe::App for RustyApp {
     fn on_exit(&mut self) {
         self.settings.clean_exit = true;
         self.save_settings();
+        self.save_history();
         // Web-Ansichten vor der Engine freigeben.
         self.tabs.clear();
         self.engine.take();
@@ -1167,9 +1522,17 @@ fn sidebar_item(ui: &mut egui::Ui, glyph: &str, name: &str, selected: bool) -> b
     response.clicked()
 }
 
-fn tag_item(ui: &mut egui::Ui, color: Color32, name: &str) {
+fn tag_item(ui: &mut egui::Ui, color: Color32, name: &str, selected: bool) -> bool {
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width, 28.0), egui::Sense::click());
+    let fill = if selected {
+        theme::rust().gamma_multiply(0.22)
+    } else if response.hovered() {
+        theme::hover()
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
     ui.painter()
         .circle_filled(rect.left_center() + egui::vec2(15.0, 0.0), 5.0, color);
     ui.painter().text(
@@ -1179,6 +1542,115 @@ fn tag_item(ui: &mut egui::Ui, color: Color32, name: &str) {
         egui::FontId::proportional(14.0),
         theme::text(),
     );
+    response.clicked()
+}
+
+/// Die Seite `rusty:tag/<Name>`: alles mit diesem Tag.
+fn tagged_page(ui: &mut egui::Ui, tag: &str) -> Option<Action> {
+    let mut action = None;
+    let paths = tags::tagged(tag);
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let width = ui.available_width().min(820.0);
+            let margin = ((ui.available_width() - width) / 2.0).max(16.0);
+            ui.add_space(28.0);
+            ui.horizontal(|ui| {
+                ui.add_space(margin);
+                ui.vertical(|ui| {
+                    ui.set_max_width(width);
+                    ui.horizontal(|ui| {
+                        let (dot, _) =
+                            ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot.center(), 9.0, tags::color(tag));
+                        ui.label(RichText::new(tag).size(26.0).strong());
+                    });
+                    ui.label(
+                        RichText::new(format!(
+                            "{} Objekte. Tags setzt du im Datei-Explorer per Rechtsklick.",
+                            paths.len()
+                        ))
+                        .color(theme::text_dim()),
+                    );
+                    ui.add_space(16.0);
+                    for path in &paths {
+                        let exists = path.exists();
+                        let is_dir = path.is_dir();
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 40.0),
+                            egui::Sense::click(),
+                        );
+                        if response.hovered() {
+                            ui.painter()
+                                .rect_filled(rect, CornerRadius::same(7), theme::hover());
+                        }
+                        let glyph = if is_dir {
+                            icon::FOLDER_SIMPLE
+                        } else {
+                            icon::FILE
+                        };
+                        let painter = ui.painter();
+                        painter.text(
+                            rect.left_center() + egui::vec2(12.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            glyph,
+                            egui::FontId::proportional(17.0),
+                            if exists {
+                                theme::rust()
+                            } else {
+                                theme::text_dim()
+                            },
+                        );
+                        let name = path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        let name = if exists {
+                            name
+                        } else {
+                            format!("{name} (nicht gefunden)")
+                        };
+                        painter.text(
+                            rect.left_top() + egui::vec2(38.0, 4.0),
+                            egui::Align2::LEFT_TOP,
+                            name,
+                            egui::FontId::proportional(14.0),
+                            if exists {
+                                theme::text()
+                            } else {
+                                theme::text_dim()
+                            },
+                        );
+                        painter.text(
+                            rect.left_top() + egui::vec2(38.0, 22.0),
+                            egui::Align2::LEFT_TOP,
+                            path.parent()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default(),
+                            egui::FontId::proportional(12.0),
+                            theme::text_dim(),
+                        );
+                        if response.clicked() && exists {
+                            action = Some(if is_dir {
+                                Action::OpenFolder(path.clone())
+                            } else {
+                                // Dateien im Ordner zeigen, wie „Im Finder zeigen“.
+                                Action::OpenFolder(
+                                    path.parent().map(PathBuf::from).unwrap_or_default(),
+                                )
+                            });
+                        }
+                    }
+                    if paths.is_empty() {
+                        ui.label(
+                            RichText::new("Noch nichts mit diesem Tag.").color(theme::text_dim()),
+                        );
+                    }
+                });
+            });
+        });
+    action
 }
 
 fn start_page(ui: &mut egui::Ui, actions: &mut Vec<Action>) {
@@ -1279,4 +1751,150 @@ fn expand_home(input: &str) -> PathBuf {
         return home.join(rest);
     }
     PathBuf::from(input)
+}
+
+/// Die Seite `rusty:history`: Verlauf nach Zeitraum gruppiert, mit Filter.
+fn history_page(ui: &mut egui::Ui, history: &History, filter: &mut String) -> Option<Action> {
+    let mut action = None;
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let width = ui.available_width().min(820.0);
+            let margin = ((ui.available_width() - width) / 2.0).max(16.0);
+            ui.add_space(28.0);
+            ui.horizontal_top(|ui| {
+                ui.add_space(margin);
+                ui.vertical(|ui| {
+                    ui.set_max_width(width);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(icon::CLOCK_COUNTER_CLOCKWISE)
+                                .size(28.0)
+                                .color(theme::rust()),
+                        );
+                        ui.label(RichText::new("Verlauf").size(26.0).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !history.visits.is_empty(),
+                                    egui::Button::new(format!("{}  Verlauf löschen", icon::TRASH)),
+                                )
+                                .clicked()
+                            {
+                                action = Some(Action::ClearVisits);
+                            }
+                            ui.add(
+                                egui::TextEdit::singleline(filter)
+                                    .hint_text(format!("{}  Verlauf durchsuchen", icon::MAGNIFYING_GLASS))
+                                    .desired_width(240.0),
+                            );
+                        });
+                    });
+                    ui.label(
+                        RichText::new("Nur auf diesem Rechner gespeichert. Lokale Dateien und interne Seiten landen nicht im Verlauf.")
+                            .color(theme::text_dim()),
+                    );
+                    ui.add_space(16.0);
+
+                    if history.visits.is_empty() {
+                        ui.label(RichText::new("Noch keine Seiten besucht.").color(theme::text_dim()));
+                        return;
+                    }
+                    let now = history::now();
+                    let mut current_group = "";
+                    let mut shown = 0;
+                    for visit in history.filtered(filter).take(500) {
+                        let group = age_group(now.saturating_sub(visit.last));
+                        if group != current_group {
+                            current_group = group;
+                            ui.add_space(10.0);
+                            section(ui, group);
+                        }
+                        shown += 1;
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(ui.available_width(), 40.0),
+                            egui::Sense::click(),
+                        );
+                        if response.hovered() {
+                            ui.painter().rect_filled(rect, CornerRadius::same(7), theme::hover());
+                        }
+                        let painter = ui.painter();
+                        painter.text(
+                            rect.left_center() + egui::vec2(12.0, 0.0),
+                            egui::Align2::LEFT_CENTER,
+                            icon::GLOBE,
+                            egui::FontId::proportional(16.0),
+                            theme::rust(),
+                        );
+                        let title = if visit.title.is_empty() { &visit.url } else { &visit.title };
+                        let text_width = rect.width() - 220.0;
+                        let mut job = egui::text::LayoutJob::simple_singleline(
+                            title.clone(),
+                            egui::FontId::proportional(14.0),
+                            theme::text(),
+                        );
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+                        let galley = painter.layout_job(job);
+                        painter.galley(rect.left_top() + egui::vec2(38.0, 3.0), galley, theme::text());
+                        let mut job = egui::text::LayoutJob::simple_singleline(
+                            visit.url.clone(),
+                            egui::FontId::proportional(12.0),
+                            theme::text_dim(),
+                        );
+                        job.wrap = egui::text::TextWrapping::truncate_at_width(text_width);
+                        let galley = painter.layout_job(job);
+                        painter.galley(rect.left_top() + egui::vec2(38.0, 22.0), galley, theme::text_dim());
+                        let when = crate::explorer::format_time(Some(
+                            std::time::UNIX_EPOCH + std::time::Duration::from_secs(visit.last),
+                        ));
+                        let count = if visit.count > 1 {
+                            format!("{} · {}×", when, visit.count)
+                        } else {
+                            when
+                        };
+                        painter.text(
+                            rect.right_center() - egui::vec2(44.0, 0.0),
+                            egui::Align2::RIGHT_CENTER,
+                            count,
+                            egui::FontId::proportional(12.0),
+                            theme::text_dim(),
+                        );
+                        let remove = egui::Rect::from_center_size(
+                            rect.right_center() - egui::vec2(20.0, 0.0),
+                            egui::vec2(24.0, 24.0),
+                        );
+                        let remove_resp = ui
+                            .interact(remove, ui.scope_id().with(("remove", &visit.url)), egui::Sense::click())
+                            .on_hover_text("Aus dem Verlauf entfernen");
+                        if response.hovered() || remove_resp.hovered() {
+                            ui.painter().text(
+                                remove.center(),
+                                egui::Align2::CENTER_CENTER,
+                                icon::X,
+                                egui::FontId::proportional(13.0),
+                                if remove_resp.hovered() { theme::rust() } else { theme::text_dim() },
+                            );
+                        }
+                        if remove_resp.clicked() {
+                            action = Some(Action::RemoveVisit(visit.url.clone()));
+                        } else if response.clicked() {
+                            action = Some(Action::Navigate(visit.url.clone()));
+                        }
+                    }
+                    if shown == 0 {
+                        ui.label(RichText::new("Nichts gefunden.").color(theme::text_dim()));
+                    }
+                });
+            });
+        });
+    action
+}
+
+fn age_group(age_secs: u64) -> &'static str {
+    match age_secs / 86_400 {
+        0 => "Letzte 24 Stunden",
+        1..=6 => "Letzte 7 Tage",
+        7..=29 => "Letzte 30 Tage",
+        _ => "Älter",
+    }
 }

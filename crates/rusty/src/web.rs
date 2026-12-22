@@ -81,6 +81,7 @@ impl Engine {
             state,
             texture: None,
             size,
+            recorded: None,
         })
     }
 }
@@ -145,6 +146,8 @@ pub struct WebTab {
     pub state: Rc<PageState>,
     texture: Option<TextureHandle>,
     size: PhysicalSize<u32>,
+    /// Adresse und Titel, die zuletzt in den Verlauf geschrieben wurden.
+    pub(crate) recorded: Option<(String, String)>,
 }
 
 impl WebTab {

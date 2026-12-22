@@ -74,6 +74,8 @@ pub struct Settings {
     /// beim Start `false`, ist Rusty abgestürzt, und Webseiten der letzten
     /// Sitzung werden nicht automatisch neu geladen.
     pub clean_exit: bool,
+    /// Besuchte Seiten in den eigenen Suchindex aufnehmen.
+    pub index_visits: bool,
 }
 
 impl Default for Settings {
@@ -91,6 +93,7 @@ impl Default for Settings {
             session_active: 0,
             bookmarks: default_bookmarks(),
             clean_exit: true,
+            index_visits: true,
         }
     }
 }

@@ -45,6 +45,59 @@ impl SearchService {
     }
 }
 
+/// Nimmt besuchte Seiten im Hintergrund in den eigenen Index auf (#20).
+///
+/// Die Seite wird dafür ein zweites Mal abgerufen, ohne Cookies und mit
+/// denselben Regeln wie beim Crawlen: robots.txt, noindex, keine lokalen
+/// oder privaten Adressen. So landen keine Inhalte hinter einem Login im
+/// Index. Abrufe laufen nacheinander in einem Thread; dieselbe Adresse
+/// wird höchstens einmal pro Stunde geholt.
+pub struct VisitIndexer {
+    tx: mpsc::Sender<Url>,
+}
+
+impl VisitIndexer {
+    pub fn new(service: &SearchService) -> Option<Self> {
+        let index = service.index.clone()?;
+        let (tx, rx) = mpsc::channel::<Url>();
+        std::thread::spawn(move || {
+            let mut recent: std::collections::HashMap<String, std::time::Instant> =
+                std::collections::HashMap::new();
+            for url in rx {
+                let key = url.to_string();
+                if recent
+                    .get(&key)
+                    .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(3600))
+                {
+                    continue;
+                }
+                recent.insert(key, std::time::Instant::now());
+                if rusty_search::crawler::is_private_url(&url) {
+                    continue;
+                }
+                let config = CrawlConfig {
+                    seeds: vec![url],
+                    max_pages: 1,
+                    max_depth: 0,
+                    same_host: true,
+                    delay: std::time::Duration::ZERO,
+                    timeout: std::time::Duration::from_secs(10),
+                };
+                let _ = rusty_search::crawl(&config, &index, &StopHandle::default(), |_| {});
+            }
+        });
+        Some(Self { tx })
+    }
+
+    pub fn submit(&self, url: &str) {
+        if let Ok(url) = Url::parse(url)
+            && matches!(url.scheme(), "http" | "https")
+        {
+            let _ = self.tx.send(url);
+        }
+    }
+}
+
 /// Was die Ergebnisseite dem Fenster mitteilt.
 pub enum SearchAction {
     Open(String),
@@ -67,6 +120,8 @@ pub struct SearchTab {
     scope: Scope,
     page: usize,
     results: Result<Results, String>,
+    /// Laufende Suche im Hintergrund; ihr Ergebnis ersetzt `results`.
+    results_pending: Option<Receiver<Result<Results, String>>>,
     files: Option<Vec<FileHit>>,
     files_pending: Option<Receiver<Vec<FileHit>>>,
     /// Bricht die laufende Dateisuche ab, sobald sie nicht mehr gebraucht
@@ -82,6 +137,7 @@ impl SearchTab {
             scope: Scope::Web,
             page: 0,
             results: Ok(Results::default()),
+            results_pending: None,
             files: None,
             files_pending: None,
             files_cancel: None,
@@ -114,16 +170,46 @@ impl SearchTab {
         self.files_cancel = Some(cancel);
     }
 
+    /// Startet die Websuche in einem eigenen Thread, damit ein großer Index
+    /// das Fenster nie anhält.
     fn run(&mut self, service: &SearchService) {
-        self.results = match &service.index {
-            Some(index) => index
-                .search(&self.query, self.page * PAGE_SIZE, PAGE_SIZE)
-                .map_err(|e| e.to_string()),
-            None => Err(service
+        let Some(index) = service.index.clone() else {
+            self.results = Err(service
                 .error
                 .clone()
-                .unwrap_or_else(|| "Index nicht verfügbar".into())),
+                .unwrap_or_else(|| "Index nicht verfügbar".into()));
+            return;
         };
+        let (tx, rx) = mpsc::channel();
+        let query = self.query.clone();
+        let offset = self.page * PAGE_SIZE;
+        std::thread::spawn(move || {
+            let _ = tx.send(
+                index
+                    .search(&query, offset, PAGE_SIZE)
+                    .map_err(|e| e.to_string()),
+            );
+        });
+        self.results_pending = Some(rx);
+    }
+
+    fn poll_results(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.results_pending else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(results) => {
+                self.results = results;
+                self.results_pending = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.results = Err("Die Suche ist abgebrochen".into());
+                self.results_pending = None;
+            }
+        }
     }
 
     pub fn status_text(&self) -> String {
@@ -133,6 +219,9 @@ impl SearchTab {
                 None => "Durchsuche Dateien…".into(),
             };
         }
+        if self.results_pending.is_some() {
+            return "Suche…".into();
+        }
         match &self.results {
             Ok(r) => format!("{} Treffer in {} ms · eigener Index", r.total, r.took_ms),
             Err(_) => "Suche nicht verfügbar".into(),
@@ -140,6 +229,7 @@ impl SearchTab {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, service: &SearchService) -> Option<SearchAction> {
+        self.poll_results(ui.ctx());
         let mut action = None;
         let mut new_page = None;
         let mut new_query = None;
@@ -219,6 +309,16 @@ impl SearchTab {
                     ui.separator();
                     if self.scope == Scope::Files {
                         self.files_ui(ui, &mut action);
+                        return;
+                    }
+                    if self.results_pending.is_some()
+                        && self.results.as_ref().is_ok_and(|r| r.hits.is_empty())
+                    {
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new("Suche…").color(theme::text_dim()));
+                        });
                         return;
                     }
                     let results = match &self.results {

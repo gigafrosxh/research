@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.3.1, mit Einstellungen, hellem Design und Lesezeichen.** Vieles ist noch einfach gehalten.
+> Status: **0.4.0, mit Dateioperationen, Verlauf und Tags.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -14,7 +14,13 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 - **Webseiten** über Servo (Software-Rendering, Maus, Scrollen, Tastatur)
 - **Datei-Explorer** nach dem Vorbild von rustyfiles: Ordner werden im Hintergrund
   gelesen, damit die Oberfläche nie hängt. Sortieren, Filtern, versteckte Dateien,
-  Brotkrumen-Pfad, Vorschau mit der Leertaste, Öffnen mit Doppelklick
+  Brotkrumen-Pfad, Vorschau mit der Leertaste, Öffnen mit Doppelklick.
+  Ab 0.4.0 auch Dateien verwalten: neuer Ordner, Umbenennen direkt in der Liste,
+  Kopieren, Ausschneiden, Einfügen und In den Papierkorb, per Tastatur oder Rechtsklick
+- **Tags** (ab 0.4.0) für Dateien und Ordner per Rechtsklick; ein Klick auf einen Tag in
+  der Seitenleiste zeigt alles mit diesem Tag
+- **Verlauf** (ab 0.4.0, `rusty:history` oder ⌘Y) und **Vorschläge** in der Adressleiste
+  aus Lesezeichen und Verlauf
 - **Seitenleiste** mit Favoriten, Orten, Tags und letzten Suchen
 - **Eigene Suchmaschine** (ab 0.2.0): ein höflicher Crawler (beachtet `robots.txt`
   und `Crawl-delay`, wartet pro Website mindestens 1 s, respektiert `noindex`/`nofollow`)
@@ -22,7 +28,8 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
   Suchbegriffe in der Adressleiste landen auf Rustys Ergebnisseite mit Sofortantwort,
   Seitenwechsel und einem Reiter **Dateien** für die Suche im Benutzerordner.
   Den Crawler steuerst du auf der Seite **Suchindex** (`rusty:index`).
-  Es werden keine Suchanfragen an fremde Dienste geschickt.
+  Es werden keine Suchanfragen an fremde Dienste geschickt. Öffentliche Seiten, die du
+  besuchst, nimmt Rusty (abschaltbar) ebenfalls in den Index auf.
 - **Einstellungen** (ab 0.3.0, `rusty:settings` oder ⌘,): Dunkel, Hell oder wie das
   System, Akzentfarben Rost, Kupfer, Ferris und Patina, Zoom der Oberfläche,
   Startverhalten, versteckte Dateien, Suchverlauf
@@ -46,6 +53,11 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 | ⌘⇧S | Seitenleiste ein/aus |
 | ⌘, | Einstellungen |
 | ⌘D | Lesezeichen setzen/entfernen |
+| ⌘Y | Verlauf |
+| F2 | Umbenennen im Datei-Explorer |
+| ⌘C / ⌘X / ⌘V | Kopieren / Ausschneiden / Einfügen im Datei-Explorer |
+| ⌘⌫ | In den Papierkorb |
+| ⌘⇧N | Neuer Ordner |
 | ⌘+ / ⌘− / ⌘0 | Zoom größer / kleiner / 100 % |
 | Leertaste | Vorschau im Datei-Explorer |
 
@@ -91,7 +103,8 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.1.0 | Prototyp: Fenster, Tabs, Servo, Datei-Explorer, Release-Builds |
 | 0.2.0 | Eigene Suchmaschine: Crawler, lokaler Index, Suche in der Adressleiste |
 | 0.3.0 | Einstellungen, helles Design, Akzentfarben, Lesezeichen, Sitzung, Tempo-Messung |
-| 0.4.0 | Verknüpfung mit Folio |
+| 0.4.0 | Dateioperationen, Verlauf mit Vorschlägen, Tags, besuchte Seiten im Index |
+| 0.5.0 | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
 

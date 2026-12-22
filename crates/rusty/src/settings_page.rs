@@ -153,6 +153,18 @@ fn page(
                 *action = Some(SettingsAction::Changed);
             }
         });
+        row(ui, "Eigener Index", |ui| {
+            if ui
+                .checkbox(&mut s.index_visits, "besuchte Seiten aufnehmen")
+                .on_hover_text(
+                    "Holt öffentliche Seiten, die du besuchst, noch einmal ohne Cookies ab \
+                     und nimmt sie in Rustys Suchindex auf. robots.txt und noindex gelten.",
+                )
+                .changed()
+            {
+                *action = Some(SettingsAction::Changed);
+            }
+        });
         row(ui, "Gespeichert", |ui| {
             ui.label(format!("{} Suchanfragen", s.history.len()));
             if ui
