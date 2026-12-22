@@ -5,7 +5,7 @@ einem Fenster vereint. Webseiten zeigt Rusty über die unabhängige
 [Servo-Engine](https://servo.org), nicht über Chromium oder Firefox.
 Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern.
 
-> Status: **0.4.0, mit Dateioperationen, Verlauf und Tags.** Vieles ist noch einfach gehalten.
+> Status: **0.5.0, mit Befehlspalette, besseren Tabs und Bildvorschau.** Vieles ist noch einfach gehalten.
 
 ## Funktionen
 
@@ -17,6 +17,10 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
   Brotkrumen-Pfad, Vorschau mit der Leertaste, Öffnen mit Doppelklick.
   Ab 0.4.0 auch Dateien verwalten: neuer Ordner, Umbenennen direkt in der Liste,
   Kopieren, Ausschneiden, Einfügen und In den Papierkorb, per Tastatur oder Rechtsklick
+- **Befehlspalette** (ab 0.5.0, ⌘K): Befehle, offene Tabs, Lesezeichen, Orte und Verlauf
+  in einem Suchfeld, mit unscharfer Suche
+- **Tabs** lassen sich per Ziehen umsortieren; ⌘⇧T holt geschlossene Tabs zurück
+- **Mehrfachauswahl** im Explorer (⌘-Klick, ⇧-Klick, ⌘A) und **Bildvorschau** mit der Leertaste
 - **Tags** (ab 0.4.0) für Dateien und Ordner per Rechtsklick; ein Klick auf einen Tag in
   der Seitenleiste zeigt alles mit diesem Tag
 - **Verlauf** (ab 0.4.0, `rusty:history` oder ⌘Y) und **Vorschläge** in der Adressleiste
@@ -54,6 +58,11 @@ Die Oberfläche ist im Stil von macOS gehalten, mit Farben, die an Rust erinnern
 | ⌘, | Einstellungen |
 | ⌘D | Lesezeichen setzen/entfernen |
 | ⌘Y | Verlauf |
+| ⌘K | Befehlspalette |
+| ⌘1 … ⌘8, ⌘9 | Zu Tab 1 bis 8, zum letzten Tab |
+| Ctrl+Tab / Ctrl+⇧Tab | Nächster / vorheriger Tab |
+| ⌘⇧T | Geschlossenen Tab wieder öffnen |
+| ⌘A, ⌘-Klick, ⇧-Klick | Mehrere Dateien auswählen |
 | F2 | Umbenennen im Datei-Explorer |
 | ⌘C / ⌘X / ⌘V | Kopieren / Ausschneiden / Einfügen im Datei-Explorer |
 | ⌘⌫ | In den Papierkorb |
@@ -104,7 +113,8 @@ cargo run --release -p rusty-search --example bench  # Auswertung, Index, Suche
 | 0.2.0 | Eigene Suchmaschine: Crawler, lokaler Index, Suche in der Adressleiste |
 | 0.3.0 | Einstellungen, helles Design, Akzentfarben, Lesezeichen, Sitzung, Tempo-Messung |
 | 0.4.0 | Dateioperationen, Verlauf mit Vorschlägen, Tags, besuchte Seiten im Index |
-| 0.5.0 | Verknüpfung mit Folio |
+| 0.5.0 | Befehlspalette, Tabs, Mehrfachauswahl, Bildvorschau |
+| 0.6.0 | Verknüpfung mit Folio |
 
 Details stehen in den [Milestones](https://github.com/gigafrosxh/research/milestones).
 
