@@ -13,7 +13,7 @@ use crate::explorer::{self, ExplorerTab};
 use crate::history::{self, History, Source, Suggestion};
 use crate::palette::{Command, Palette, TabInfo, Target};
 use crate::search::{IndexTab, SearchAction, SearchService, SearchTab, VisitIndexer};
-use crate::settings::{Settings, Startup};
+use crate::settings::{self, Settings, Startup};
 use crate::settings_page::{self, SettingsAction};
 use crate::web::{self, Engine, WebTab};
 use crate::{tags, theme};
@@ -695,6 +695,24 @@ impl RustyApp {
             .unwrap_or_default();
     }
 
+    /// Setzt den gemerkten Seitenzoom, sobald ein Web-Tab auf einem neuen
+    /// Host landet.
+    fn apply_page_zoom(&mut self) {
+        for tab in &mut self.tabs {
+            let TabKind::Web(w) = &mut tab.kind else {
+                continue;
+            };
+            let host = w.url().host_str().unwrap_or_default().to_owned();
+            if w.zoom_host.as_deref() != Some(host.as_str()) {
+                let zoom = self.settings.page_zoom_for(&host);
+                if (w.page_zoom() - zoom).abs() > 0.001 {
+                    w.set_page_zoom(zoom);
+                }
+                w.zoom_host = Some(host);
+            }
+        }
+    }
+
     /// Übernimmt Tabs, die Webseiten geöffnet haben (`window.open`,
     /// `target=_blank`, „Link in neuem Tab öffnen“). Sie kommen direkt
     /// rechts neben ihren Ursprung, hinter die angehefteten Tabs.
@@ -1047,6 +1065,20 @@ impl RustyApp {
                 Action::SetMode(mode) => {
                     self.settings.mode = mode;
                     self.settings_action(SettingsAction::Theme);
+                }
+                // Im Web-Tab zoomt Cmd +/− die Seite, sonst die Oberfläche.
+                Action::Zoom(delta) if matches!(self.tabs[self.active].kind, TabKind::Web(_)) => {
+                    if let TabKind::Web(w) = &mut self.tabs[self.active].kind {
+                        let zoom = match delta {
+                            Some(d) => settings::next_page_zoom(w.page_zoom(), d > 0.0),
+                            None => 1.0,
+                        };
+                        w.set_page_zoom(zoom);
+                        let host = w.url().host_str().unwrap_or_default().to_owned();
+                        w.zoom_host = Some(host.clone());
+                        self.settings.set_page_zoom(&host, zoom);
+                        self.save_settings();
+                    }
                 }
                 Action::Zoom(delta) => {
                     self.settings.zoom = match delta {
@@ -1580,7 +1612,14 @@ impl RustyApp {
                         &self.tabs[self.active].kind,
                         TabKind::Web(w) if w.reader.is_some()
                     );
-                    let right_icons = (3.0 + f32::from(u8::from(is_web))) * 38.0 + 12.0;
+                    let page_zoom = match &self.tabs[self.active].kind {
+                        TabKind::Web(w) if w.reader.is_none() => w.page_zoom(),
+                        _ => 1.0,
+                    };
+                    let zoomed = (page_zoom - 1.0).abs() > 0.001;
+                    let right_icons = (3.0 + f32::from(u8::from(is_web))) * 38.0
+                        + 12.0
+                        + if zoomed { 62.0 } else { 0.0 };
                     let width = (ui.available_width() - right_icons).max(160.0);
                     self.address_field(ui, width, loading);
 
@@ -1609,6 +1648,19 @@ impl RustyApp {
                                 .clicked()
                             {
                                 self.actions.push(Action::ToggleReader);
+                            }
+                        }
+                        if zoomed {
+                            let label =
+                                RichText::new(format!("{} %", (page_zoom * 100.0).round() as i32))
+                                    .size(12.0)
+                                    .color(theme::rust());
+                            if ui
+                                .add(egui::Button::new(label).min_size(egui::vec2(54.0, 24.0)))
+                                .on_hover_text(theme::keys("Seitenzoom zurücksetzen (⌘0)"))
+                                .clicked()
+                            {
+                                self.actions.push(Action::Zoom(None));
                             }
                         }
                         let (star, hint) = if marked {
@@ -1995,6 +2047,7 @@ impl eframe::App for RustyApp {
         self.status_bar(ui);
         self.content(ui);
         self.adopt_new_tabs();
+        self.apply_page_zoom();
         self.run_actions(&ctx);
         self.record_visits();
         self.autosave_session();
