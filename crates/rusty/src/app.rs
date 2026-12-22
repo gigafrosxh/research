@@ -154,6 +154,10 @@ enum Action {
     /// Geteilte Ansicht: Tab neben dem aktiven zeigen (`None` beendet sie,
     /// `Some(None)` wählt selbst einen Nachbarn).
     Split(Option<Option<usize>>),
+    /// Sichtbaren Teil der Seite als PNG speichern.
+    Screenshot,
+    /// Adresse bzw. Pfad des aktiven Tabs kopieren.
+    CopyAddress,
     /// Host nicht mehr als Kachel auf der Startseite zeigen.
     HideSite(String),
     /// Ordner aus „Zuletzt geöffnet“ nehmen.
@@ -195,6 +199,8 @@ pub struct RustyApp {
     blocker_open: bool,
     /// Zweiter sichtbarer Tab der geteilten Ansicht (neben `active`).
     split: Option<usize>,
+    /// Kurze Bestätigung in der Statusleiste („Adresse kopiert“).
+    flash: Option<(String, std::time::Instant)>,
     blocker_anchor: Option<(egui::Rect, egui::Id)>,
     /// Zeitpunkt der letzten Prüfung, ob sich die offenen Tabs geändert
     /// haben (für das Sichern der Sitzung nach einem Absturz).
@@ -328,6 +334,7 @@ impl RustyApp {
             downloads: crate::downloads::Downloads::new(),
             blocker_open: false,
             split: None,
+            flash: None,
             blocker_anchor: None,
             session_checked: std::time::Instant::now(),
             started: Some(started),
@@ -431,6 +438,8 @@ impl RustyApp {
                 } else {
                     Some(None)
                 }),
+                Command::Screenshot => Action::Screenshot,
+                Command::CopyAddress => Action::CopyAddress,
                 Command::Mode(m) => Action::SetMode(m),
                 Command::ZoomIn => Action::Zoom(Some(0.1)),
                 Command::ZoomOut => Action::Zoom(Some(-0.1)),
@@ -438,6 +447,32 @@ impl RustyApp {
             },
         };
         self.actions.push(action);
+    }
+
+    /// Bildschirmfoto des aktiven Tabs.
+    fn screenshot(&mut self, ctx: &egui::Context) {
+        self.screenshot_tab(ctx, self.active);
+    }
+
+    /// Speichert den sichtbaren Teil der Webseite in Tab `i` als PNG.
+    fn screenshot_tab(&mut self, ctx: &egui::Context, i: usize) {
+        let Some(TabKind::Web(w)) = self.tabs.get(i).map(|t| &t.kind) else {
+            self.flash = Some((
+                "Bildschirmfotos gibt es nur für Webseiten".into(),
+                std::time::Instant::now(),
+            ));
+            return;
+        };
+        let title = self.tabs[i].title();
+        match w.snapshot() {
+            Some(image) => self.downloads.save_screenshot(ctx, image, &title),
+            None => {
+                self.flash = Some((
+                    "Bildschirmfoto nicht möglich".into(),
+                    std::time::Instant::now(),
+                ))
+            }
+        }
     }
 
     /// Schaltet die geteilte Ansicht. `None` beendet sie; `Some(None)`
@@ -791,6 +826,21 @@ impl RustyApp {
     /// Startet die Downloads, die Seiten angestoßen haben, und zeigt die
     /// Download-Liste.
     fn start_downloads(&mut self, ctx: &egui::Context) {
+        // Wünsche aus dem Kontextmenü einer Seite (gilt für den Tab selbst).
+        for i in 0..self.tabs.len() {
+            let TabKind::Web(w) = &self.tabs[i].kind else {
+                continue;
+            };
+            for request in w.take_requests() {
+                match request {
+                    web::PageRequest::Screenshot => self.screenshot_tab(ctx, i),
+                    web::PageRequest::CopyAddress => {
+                        ctx.copy_text(self.tabs[i].address());
+                        self.flash = Some(("Adresse kopiert".into(), std::time::Instant::now()));
+                    }
+                }
+            }
+        }
         for tab in &self.tabs {
             if let TabKind::Web(w) = &tab.kind {
                 for request in w.take_downloads() {
@@ -1323,6 +1373,14 @@ impl RustyApp {
                     self.save_settings();
                 }
                 Action::Split(target) => self.set_split(target),
+                Action::Screenshot => self.screenshot(ctx),
+                Action::CopyAddress => {
+                    let address = self.tabs[self.active].address();
+                    if !address.is_empty() {
+                        ctx.copy_text(address);
+                        self.flash = Some(("Adresse kopiert".into(), std::time::Instant::now()));
+                    }
+                }
                 Action::ToggleReader => {
                     if let TabKind::Web(w) = &mut self.tabs[self.active].kind {
                         w.toggle_reader();
@@ -1437,6 +1495,12 @@ impl RustyApp {
             }
             if i.consume_key(cmd, egui::Key::R) {
                 self.actions.push(Action::Reload);
+            }
+            if i.consume_key(cmd | egui::Modifiers::SHIFT, egui::Key::B) {
+                self.actions.push(Action::Screenshot);
+            }
+            if i.consume_key(cmd | egui::Modifiers::SHIFT, egui::Key::C) {
+                self.actions.push(Action::CopyAddress);
             }
             if i.consume_key(cmd, egui::Key::Backslash) {
                 self.actions.push(Action::Split(if self.split.is_some() {
@@ -2216,7 +2280,22 @@ impl RustyApp {
                         }
                         TabKind::Start | TabKind::Settings | TabKind::Tagged(_) => String::new(),
                     };
-                    ui.label(RichText::new(text).small().color(theme::text_dim()));
+                    let flash = self
+                        .flash
+                        .as_ref()
+                        .filter(|(_, at)| at.elapsed() < std::time::Duration::from_secs(3));
+                    if let Some((message, at)) = flash {
+                        ui.label(
+                            RichText::new(format!("{}  {message}", icon::CHECK_CIRCLE))
+                                .small()
+                                .color(theme::green()),
+                        );
+                        ui.ctx().request_repaint_after(
+                            std::time::Duration::from_secs(3).saturating_sub(at.elapsed()),
+                        );
+                    } else {
+                        ui.label(RichText::new(text).small().color(theme::text_dim()));
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(concat!("Rusty ", env!("CARGO_PKG_VERSION"), " · Servo"))
